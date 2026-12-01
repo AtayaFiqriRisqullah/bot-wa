@@ -13,6 +13,7 @@ import config
 from ai_input import (InputAIGagal, analisis_struk, parse_bahasa_natural_ai,
                       parse_bahasa_natural_lokal, transkrip_audio)
 from catatan import MAKS_CATATAN, CatatanGagal, ambil_entri, tambah_catatan
+from cuaca import CUACA_WMO, ambil_cuaca_singkat, perintah_cuaca
 from grafik import GrafikGagal, buat_grafik_bulanan, buat_grafik_mingguan
 from kalender import (GAGAL_KALENDER, TugasGagal, event_hari_ini, hapus_event,
                       tambah_event, tambah_penanda_deadline, tambah_tugas)
@@ -121,27 +122,13 @@ MORGANA_OVERDUE_SIMPAN_JAM = 24  # simpan tugas lewat deadline selama 24 jam aga
 # baru hidup setelah JAM_PAGI_BATAS, pesan hari itu dilewati. /pagi menampilkannya kapan saja.
 JAM_PAGI = 7
 JAM_PAGI_BATAS = 12
-LOKASI_CUACA = ('Yogyakarta', -7.80, 110.37)      # nama, lintang, bujur
+LOKASI_CUACA = ('Yogyakarta', -7.80, 110.37)      # fallback koordinat bawaan
 JUMLAH_DEADLINE_PAGI = 3
 
 NAMA_HARI = ('Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu')
 HARI_PENDEK = ('Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min')
 HARI_KATA = {'senin': 0, 'selasa': 1, 'rabu': 2, 'kamis': 3, 'jumat': 4, "jum'at": 4,
              'sabtu': 5, 'minggu': 6, 'ahad': 6}
-
-# Kode cuaca WMO dari Open-Meteo -> (deskripsi, ikon).
-CUACA_WMO = {
-    0: ('cerah', '☀️'), 1: ('cerah berawan', '🌤️'), 2: ('berawan sebagian', '⛅'),
-    3: ('mendung', '☁️'), 45: ('berkabut', '🌫️'), 48: ('berkabut', '🌫️'),
-    51: ('gerimis ringan', '🌦️'), 53: ('gerimis', '🌦️'), 55: ('gerimis lebat', '🌦️'),
-    56: ('gerimis dingin', '🌦️'), 57: ('gerimis dingin', '🌦️'),
-    61: ('hujan ringan', '🌧️'), 63: ('hujan sedang', '🌧️'), 65: ('hujan lebat', '🌧️'),
-    66: ('hujan dingin', '🌧️'), 67: ('hujan dingin', '🌧️'),
-    80: ('hujan lokal ringan', '🌦️'), 81: ('hujan lokal', '🌧️'),
-    82: ('hujan lokal deras', '🌧️'),
-    95: ('badai petir', '⛈️'), 96: ('badai petir dan hujan es', '⛈️'),
-    99: ('badai petir dan hujan es', '⛈️'),
-}
 
 PETUNJUK_DEADLINE = ('Tambah: /deadline <judul> <tanggal> <jam> [--lokal]\n'
                      'Contoh: /deadline DML 3 jumat 23:59\n'
@@ -2175,34 +2162,12 @@ def teks_agenda_hari_ini():
 
 
 def ambil_cuaca():
-    """Ringkasan cuaca hari ini dari Open-Meteo (gratis, tanpa API key), atau None kalau gagal."""
-    if requests is None:
-        return None
-    nama, lintang, bujur = LOKASI_CUACA
+    """Ringkasan cuaca hari ini (hybrid BMKG + Open-Meteo, gratis tanpa API key), atau None kalau gagal."""
     try:
-        r = requests.get('https://api.open-meteo.com/v1/forecast', timeout=10, params={
-            'latitude': lintang, 'longitude': bujur, 'timezone': 'Asia/Jakarta',
-            'forecast_days': 1,
-            'daily': 'weather_code,temperature_2m_max,temperature_2m_min,'
-                     'precipitation_probability_max'})
-        r.raise_for_status()
-        harian = r.json()['daily']
-        kode = harian['weather_code'][0]
-        suhu_min = harian['temperature_2m_min'][0]
-        suhu_maks = harian['temperature_2m_max'][0]
-        hujan = harian['precipitation_probability_max'][0]
-    except (requests.exceptions.RequestException, KeyError, IndexError, TypeError, ValueError):
+        return ambil_cuaca_singkat()
+    except Exception:
         traceback.print_exc()
         return None
-    deskripsi, ikon = CUACA_WMO.get(kode, ('cuaca tidak diketahui', '🌡️'))
-    teks = ikon + ' Cuaca ' + nama + ': ' + deskripsi
-    if suhu_min is not None and suhu_maks is not None:
-        teks += ', ' + str(round(suhu_min)) + '–' + str(round(suhu_maks)) + '°C'
-    if hujan is not None:
-        teks += ', peluang hujan ' + str(round(hujan)) + '%'
-        if hujan >= 50:
-            teks += ' (bawa payung)'
-    return teks
 
 
 def teks_deadline_pagi():
@@ -2437,6 +2402,7 @@ def perintah_bantuan(argumen):
             '• /deadline <judul> <tgl> <jam> (otomatis sinkron ke Google Calendar)\n'
             '• /morgana [sync | selesai <no/judul>] (tugas Morgana via Sheets, alias /tugas)\n'
             '• /todo <tgl> <jam> <judul>\n'
+            '• /cuaca [kota/kelurahan | set <lokasi>] (BMKG + Open-Meteo)\n'
             '• /pagi · /malam\n'
             '• /catat (alias /ide) · /catatan · /cari\n\n'
             '✨ Input Cerdas:\n'
@@ -2473,6 +2439,8 @@ PERINTAH = {
     '/deadline': perintah_deadline,
     '/morgana': perintah_morgana,
     '/tugas': perintah_morgana,
+    '/cuaca': perintah_cuaca,
+    '/weather': perintah_cuaca,
     '/pagi': perintah_pagi,
     '/malam': perintah_malam,
     '/catat': perintah_catat,
@@ -2486,8 +2454,8 @@ PERINTAH = {
 # Perintah hanya-baca (aman dijalankan langsung dari voice note tanpa perlu konfirmasi ya/batal).
 _PERINTAH_BACA = {
     '/saldo', '/rekap', '/hariini', '/riwayat', '/grafik', '/chart',
-    '/cari_transaksi', '/caritransaksi', '/transaksi', '/pagi', '/malam',
-    '/catatan', '/cari', '/bantuan',
+    '/cari_transaksi', '/caritransaksi', '/transaksi', '/cuaca', '/weather',
+    '/pagi', '/malam', '/catatan', '/cari', '/bantuan',
 }
 
 
