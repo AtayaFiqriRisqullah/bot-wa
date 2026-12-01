@@ -4,7 +4,9 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    downloadMediaMessage
+    downloadMediaMessage,
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const pino = require('pino');
@@ -86,7 +88,14 @@ const WHITELIST = muatWhitelist();
 let jidTujuanPengingat = WHITELIST.nomorUtama ? `${WHITELIST.nomorUtama}@s.whatsapp.net` : '';
 let timerPengingat = null;
 let timerAwalPengingat = null;
+let timerReconnect = null;
 let sedangCekPengingat = false;
+let percobaanReconnect = 0;
+let sudahLogWhitelist = false;
+let versiWACache = null;
+let waktuAmbilVersiWA = 0;
+const CACHE_VERSI_WA_MS = 6 * 60 * 60 * 1000; // 6 jam
+const JEDA_RECONNECT_MS = [3000, 6000, 12000, 20000];
 
 function apakahDiizinkan(msg) {
     const remoteJid = msg.key?.remoteJid || '';
@@ -202,36 +211,120 @@ function mulaiPenjadwalPengingat(sock) {
     timerPengingat = setInterval(periksa, INTERVAL_PENGINGAT_MS);
 }
 
-async function connectToWhatsApp() {
-    if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
-        console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
-    } else {
-        console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor, ${WHITELIST.grupSet.size} grup).`);
+let utamakanWaWeb = false;
+
+async function ambilVersiWA(paksaRefresh = false) {
+    if (!paksaRefresh && versiWACache && (Date.now() - waktuAmbilVersiWA) < CACHE_VERSI_WA_MS) {
+        return versiWACache;
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info');
-    const silentLogger = pino({ level: 'silent' });
+    const sumber = utamakanWaWeb
+        ? ['waweb', 'baileys']
+        : ['baileys', 'waweb'];
 
-    const sock = makeWASocket({
+    let versi = null;
+    for (const nama of sumber) {
+        try {
+            if (nama === 'baileys') {
+                const res = await fetchLatestBaileysVersion();
+                if (res?.isLatest && Array.isArray(res.version)) {
+                    versi = res.version;
+                    break;
+                }
+            } else {
+                const wa = await fetchLatestWaWebVersion({});
+                if (Array.isArray(wa?.version)) {
+                    versi = wa.version;
+                    break;
+                }
+            }
+        } catch (error) {
+            console.warn(`[Baileys] Gagal mengambil versi (${nama}):`, error.message);
+        }
+    }
+
+    if (versi) {
+        versiWACache = versi;
+        waktuAmbilVersiWA = Date.now();
+    }
+    return versi;
+}
+
+function jadwalkanReconnect(jedaKhususMs = null) {
+    if (timerReconnect) return;
+    const jeda = jedaKhususMs ?? JEDA_RECONNECT_MS[Math.min(percobaanReconnect, JEDA_RECONNECT_MS.length - 1)];
+    percobaanReconnect += 1;
+    console.log(`⏳ Menghubungkan kembali dalam ${Math.round(jeda / 1000)} detik...`);
+    timerReconnect = setTimeout(() => {
+        timerReconnect = null;
+        connectToWhatsApp().catch((err) => {
+            console.error('[Baileys] Gagal memulai ulang koneksi:', err.message);
+            jadwalkanReconnect();
+        });
+    }, jeda);
+}
+
+async function connectToWhatsApp() {
+    if (!sudahLogWhitelist) {
+        sudahLogWhitelist = true;
+        if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
+            console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
+        } else {
+            console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor, ${WHITELIST.grupSet.size} grup).`);
+        }
+    }
+
+    const folderAuth = fs.existsSync('auth_info') ? 'auth_info' : path.resolve(__dirname, 'auth_info');
+    const { state, saveCreds } = await useMultiFileAuthState(folderAuth);
+    const silentLogger = pino({ level: 'silent' });
+    const version = await ambilVersiWA();
+    if (version) {
+        console.log(`📡 Menggunakan protokol WA Web v${version.join('.')}`);
+    }
+
+    const opsiSocket = {
         auth: state,
-        printQRInTerminal: false,
         logger: silentLogger
-    });
+    };
+    if (version) {
+        opsiSocket.version = version;
+    }
+    const sock = makeWASocket(opsiSocket);
 
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
+            percobaanReconnect = 0;
             console.log('\n--- SCAN QR CODE INI DENGAN WHATSAPP NOMOR KEDUA ---');
             qrcode.generate(qr, { small: true });
         }
 
         if (connection === 'close') {
             hentikanPenjadwalPengingat();
-            const shouldReconnect = (lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut);
-            console.log('Koneksi terputus. Mencoba menghubungkan kembali...');
-            if (shouldReconnect) connectToWhatsApp();
+            const err = lastDisconnect?.error;
+            const statusCode = err?.output?.statusCode;
+            const alasan = err?.message || 'alasan tidak diketahui';
+            console.log(`Koneksi terputus (kode ${statusCode ?? '-'}): ${alasan}.`);
+
+            if (statusCode === DisconnectReason.loggedOut) {
+                console.warn(`⚠️ Sesi WhatsApp keluar (loggedOut). Hapus folder "${folderAuth}" lalu jalankan ulang bot untuk scan QR.`);
+                return;
+            }
+            if (statusCode === 405) {
+                // Versi WA Web ditolak server -> paksa ambil ulang dari sumber alternatif saat reconnect
+                versiWACache = null;
+                waktuAmbilVersiWA = 0;
+                utamakanWaWeb = !utamakanWaWeb;
+            }
+            if (statusCode === DisconnectReason.connectionReplaced) {
+                console.warn('⚠️ Koneksi digantikan sesi lain (kemungkinan ada proses node lama yang masih aktif). Jalankan: pkill -f node');
+                jadwalkanReconnect(15000);
+                return;
+            }
+            jadwalkanReconnect();
         } else if (connection === 'open') {
+            percobaanReconnect = 0;
             console.log('✅ Bot WhatsApp Baileys berhasil terhubung!');
             mulaiPenjadwalPengingat(sock);
         }
@@ -353,4 +446,7 @@ async function connectToWhatsApp() {
     });
 }
 
-connectToWhatsApp();
+connectToWhatsApp().catch((err) => {
+    console.error('[Baileys] Gagal menghubungkan ke WhatsApp:', err.message);
+    jadwalkanReconnect();
+});
