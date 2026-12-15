@@ -1193,6 +1193,66 @@ class TestBotWA(unittest.TestCase):
         finally:
             ask_srv.set_engine(None)
 
+    def test_media_bridge_dan_perintah_lagu(self):
+        import threading
+        from fastapi import HTTPException
+        import media_hub
+
+        hub_uji = media_hub.MediaHub()
+        with patch.object(config, 'MEDIA_BRIDGE_TOKEN', 'tok-media-123'), \
+             patch.object(config, 'MEDIA_DEFAULT_PLAYER', 'youtube'), \
+             patch.object(api_lokal, 'hub_media', hub_uji), \
+             patch.object(otak, 'hub_media', hub_uji):
+            # Token salah ditolak 401
+            with self.assertRaises(HTTPException):
+                api_lokal.media_status(x_media_token='salah')
+
+            # Saat PC belum terhubung -> pesan offline jelas
+            self.assertIn('offline', otak.proses_pesan('/pause').lower())
+            self.assertIn('offline', otak.proses_pesan('/lagu status').lower())
+
+            # Simulasikan Morgana Companion di Windows melakukan outbound long-poll + kirim hasil
+            diterima = []
+
+            def worker_pc():
+                for _ in range(3):
+                    res_poll = api_lokal.media_poll(wait=2.0, device='Laptop-Win11', x_media_token='tok-media-123')
+                    cmd = res_poll.get('cmd')
+                    if not cmd:
+                        continue
+                    diterima.append(cmd)
+                    api_lokal.media_result(
+                        api_lokal.MediaResultBody(
+                            id=cmd['id'],
+                            ok=True,
+                            message=f"Executed {cmd['action']} {cmd.get('query', '')}".strip(),
+                            now_playing='Persona 5 - Beneath the Mask',
+                        ),
+                        x_media_token='tok-media-123',
+                    )
+
+            t = threading.Thread(target=worker_pc, daemon=True)
+            t.start()
+            # Tunggu sampai PC tercatat online oleh long-poll
+            for _ in range(40):
+                if hub_uji.apakah_online():
+                    break
+                import time
+                time.sleep(0.02)
+            self.assertTrue(hub_uji.apakah_online())
+
+            r_play = otak.proses_pesan('/play spotify: beneath the mask')
+            self.assertIn('Beneath the Mask', r_play)
+            r_pause = otak.proses_pesan('/pause')
+            self.assertIn('Executed pause', r_pause)
+            r_next = otak.proses_pesan('/next')
+            self.assertIn('Executed next', r_next)
+            t.join(timeout=3.0)
+
+            self.assertEqual([c['action'] for c in diterima], ['play', 'pause', 'next'])
+            self.assertEqual(diterima[0]['player'], 'spotify')
+            self.assertEqual(diterima[0]['query'], 'beneath the mask')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

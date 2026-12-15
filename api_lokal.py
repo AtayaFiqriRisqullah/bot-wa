@@ -1,10 +1,12 @@
+import asyncio
 from typing import Any
 
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 import config
+from media_hub import hub_media
 from otak import pengingat_berkala, proses_media, proses_pesan_lengkap
 
 app = FastAPI(title='Bot WA Keuangan & Produktivitas')
@@ -203,3 +205,77 @@ def ask_approve(body: AskApproveBody):
 @app.post('/ask/persona')
 def ask_persona(body: AskPersonaBody):
     return _panggil_ask_worker('/persona', body.model_dump(), timeout=15)
+
+
+# ---------------------------------------------------------------------------
+# Bridge Kontrol Lagu Windows PC (Morgana Companion -> VPS)
+# ---------------------------------------------------------------------------
+
+class MediaResultBody(BaseModel):
+    id: str
+    ok: bool = True
+    message: str = ''
+    now_playing: str = ''
+
+
+def _cek_token_media(x_media_token: str):
+    if not hub_media.verifikasi_token(x_media_token):
+        raise HTTPException(status_code=401, detail='Token Media Bridge tidak valid')
+
+
+@app.get('/media/status')
+def media_status(x_media_token: str = Header(default='')):
+    _cek_token_media(x_media_token)
+    return hub_media.status_ringkas()
+
+
+@app.get('/media/poll')
+def media_poll(wait: float = 25.0, device: str = 'Windows PC', x_media_token: str = Header(default='')):
+    _cek_token_media(x_media_token)
+    cmd = hub_media.ambil_perintah_berikutnya(wait_detik=wait, device_name=device)
+    return {'cmd': cmd}
+
+
+@app.post('/media/result')
+def media_result(body: MediaResultBody, x_media_token: str = Header(default='')):
+    _cek_token_media(x_media_token)
+    diterima = hub_media.terima_hasil(body.id, body.ok, message=body.message, now_playing=body.now_playing)
+    return {'ok': diterima}
+
+
+@app.websocket('/ws/media')
+async def ws_media(websocket: WebSocket):
+    token = websocket.headers.get('x-media-token') or websocket.query_params.get('token') or ''
+    if not hub_media.verifikasi_token(token):
+        await websocket.close(code=4401)
+        return
+    device = websocket.query_params.get('device') or 'Windows PC'
+    await websocket.accept()
+    hub_media.catat_koneksi_mulai(device_name=device, via_ws=True)
+    stop_ev = asyncio.Event()
+
+    async def pengirim():
+        while not stop_ev.is_set():
+            cmd = await asyncio.to_thread(hub_media.ambil_perintah_berikutnya, 1.0, device)
+            if cmd is not None:
+                await websocket.send_json({'type': 'cmd', 'cmd': cmd})
+
+    task_kirim = asyncio.create_task(pengirim())
+    try:
+        while True:
+            data = await websocket.receive_json()
+            if isinstance(data, dict) and data.get('type') == 'result' and data.get('id'):
+                hub_media.terima_hasil(
+                    data['id'],
+                    bool(data.get('ok', True)),
+                    message=str(data.get('message') or ''),
+                    now_playing=str(data.get('now_playing') or ''),
+                )
+            elif isinstance(data, dict) and data.get('type') == 'ping':
+                await websocket.send_json({'type': 'pong'})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        stop_ev.set()
+        task_kirim.cancel()
+        hub_media.catat_koneksi_selesai(via_ws=True)

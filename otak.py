@@ -18,6 +18,7 @@ from gmail_monitor import gmail_tersedia, periksa_email_bank
 from grafik import GrafikGagal, buat_grafik_bulanan, buat_grafik_mingguan
 from kalender import (GAGAL_KALENDER, TugasGagal, event_hari_ini, hapus_event,
                       tambah_event, tambah_penanda_deadline, tambah_tugas)
+from media_hub import hub_media
 from penyimpanan import (BULAN, GAGAL_JARINGAN, RIWAYAT_MAKS, WIB, RiwayatBerubah,
                          TabelPenuh, TabTidakAda,
                          ambil_konfirmasi, ambil_pengeluaran_hari_ini, ambil_riwayat,
@@ -2409,10 +2410,102 @@ def perintah_bantuan(argumen):
             '• /cuaca [kota/kelurahan | set <lokasi>] (BMKG + Open-Meteo)\n'
             '• /pagi · /malam\n'
             '• /catat (alias /ide) · /catatan · /cari\n\n'
+            '🎵 Kontrol Lagu PC & AI VPS:\n'
+            '• /play [judul/link] · /pause · /stop · /next · /prev · /lagu\n'
+            '• /ask <pertanyaan> · /ask on|off · /clear [n] · /persona\n\n'
             '✨ Input Cerdas:\n'
             '• Kirim foto struk belanja untuk scan otomatis\n'
             '• Kirim voice note untuk catat/tanya lewat suara\n'
             '• Ketik kalimat santai (contoh: "tadi bayar parkir 5rb qris")')
+
+
+def _format_hasil_media(ikon, judul_aksi, res):
+    if not res.get('ok'):
+        return res.get('message') or f'⚠️ Gagal menjalankan perintah musik ({judul_aksi}).'
+    baris = [f'{ikon} {res.get("message") or judul_aksi}']
+    if res.get('now_playing'):
+        baris.append(f'🎶 Sedang diputar: {res["now_playing"]}')
+    return '\n'.join(baris)
+
+
+def perintah_play(argumen):
+    """/play [judul atau link] -> lanjutkan musik atau buka lagu baru di Windows PC."""
+    teks = (argumen or '').strip()
+    player = ''
+    if teks.lower().startswith('spotify:'):
+        if teks.lower().startswith('spotify:track:') or teks.lower().startswith('spotify:playlist:') or teks.lower().startswith('spotify:album:'):
+            player = 'spotify'
+        else:
+            player = 'spotify'
+            teks = teks[8:].strip()
+    elif teks.lower().startswith(('yt:', 'youtube:')):
+        player = 'youtube'
+        teks = teks.split(':', 1)[1].strip()
+    elif teks.lower().startswith('--spotify '):
+        player = 'spotify'
+        teks = teks[10:].strip()
+    elif teks.lower().startswith('--yt '):
+        player = 'youtube'
+        teks = teks[5:].strip()
+    res = hub_media.kirim_perintah('play', query=teks, player=player)
+    return _format_hasil_media('▶️', 'Play', res)
+
+
+def perintah_pause(argumen):
+    """/pause -> jeda musik di Windows PC."""
+    res = hub_media.kirim_perintah('pause')
+    return _format_hasil_media('⏸️', 'Pause', res)
+
+
+def perintah_stop(argumen):
+    """/stop -> hentikan pemutaran musik di Windows PC."""
+    res = hub_media.kirim_perintah('stop')
+    return _format_hasil_media('⏹️', 'Stop', res)
+
+
+def perintah_next(argumen):
+    """/next (alias /skip) -> lagu berikutnya di Windows PC."""
+    res = hub_media.kirim_perintah('next')
+    return _format_hasil_media('⏭️', 'Next', res)
+
+
+def perintah_prev(argumen):
+    """/prev -> lagu sebelumnya di Windows PC."""
+    res = hub_media.kirim_perintah('prev')
+    return _format_hasil_media('⏮️', 'Previous', res)
+
+
+def perintah_lagu(argumen):
+    """/lagu [status | play ... | pause | stop | next | prev]"""
+    bagian = (argumen or '').strip().split(None, 1)
+    if not bagian or bagian[0].lower() in ('status', 'info', 'now'):
+        st = hub_media.status_ringkas()
+        if not st['token_terkonfigurasi']:
+            return '🎵 Media Bridge belum dikonfigurasi (`MEDIA_BRIDGE_TOKEN` kosong di `.env`).'
+        if not st['online']:
+            return f'💻 Media Bridge offline ({st["device_name"]} tidak terhubung).'
+        res = hub_media.kirim_perintah('status', timeout=8.0)
+        if res.get('ok'):
+            np = res.get('now_playing') or st.get('now_playing') or 'Tidak ada lagu terdeteksi'
+            return f'🎵 Media Bridge online ({st["device_name"]})\n🎶 {np}'
+        return f'🎵 Media Bridge online ({st["device_name"]})\n• {res.get("message", "")}'
+    sub = bagian[0].lower()
+    sisa = bagian[1] if len(bagian) > 1 else ''
+    peta = {
+        'play': perintah_play,
+        'putar': perintah_play,
+        'pause': perintah_pause,
+        'jeda': perintah_pause,
+        'stop': perintah_stop,
+        'berhenti': perintah_stop,
+        'next': perintah_next,
+        'skip': perintah_next,
+        'prev': perintah_prev,
+        'back': perintah_prev,
+    }
+    if sub in peta:
+        return peta[sub](sisa)
+    return perintah_play(argumen)
 
 
 def perintah_gmail(argumen):
@@ -2552,6 +2645,15 @@ PERINTAH = {
     '/rutin': perintah_tagihan,
     '/gmail': perintah_gmail,
     '/koreksi': perintah_koreksi,
+    '/play': perintah_play,
+    '/pause': perintah_pause,
+    '/stop': perintah_stop,
+    '/next': perintah_next,
+    '/skip': perintah_next,
+    '/prev': perintah_prev,
+    '/lagu': perintah_lagu,
+    '/musik': perintah_lagu,
+    '/music': perintah_lagu,
     '/pintasan': perintah_pintasan,
     '/batas': perintah_batas,
     '/hariini': perintah_hariini,
