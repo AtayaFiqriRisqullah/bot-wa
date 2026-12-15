@@ -26,6 +26,9 @@ const {
     apakahOwner,
     identitasBot,
     apakahTagBot,
+    apakahReplyKeBot,
+    deteksiBalasanKontekstual,
+    apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
     siapkanMentionTeks,
     ambilInfoPesan,
@@ -51,19 +54,71 @@ assert.strictEqual(
     false
 );
 
-// 2. Cek deteksi @tag bot lewat phone ID maupun LID Baileys v7
+// 2. Cek deteksi @tag bot & reply ke pesan bot (PN, LID, dan jejak stanzaId)
 const sockFake = { user: { id: '628777888999:14@s.whatsapp.net', lid: '44556677:2@lid' } };
 assert.deepStrictEqual(identitasBot(sockFake).phoneDigits, '628777888999');
 assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['628777888999@s.whatsapp.net'] }), true);
 assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['44556677@lid'] }), true);
 assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['628111111111@s.whatsapp.net'] }), false);
 
-// 3. Pembersihan pemicu /ask dan @tag bot
+const jejakFake = new Set(['BOT_MSG_99']);
+assert.strictEqual(
+    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '628777888999@s.whatsapp.net' }, jejakFake),
+    true
+);
+assert.strictEqual(
+    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '44556677@lid' }, jejakFake),
+    true
+);
+assert.strictEqual(
+    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, stanzaId: 'BOT_MSG_99', participant: '' }, jejakFake),
+    true
+);
+assert.strictEqual(
+    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '628111111111@s.whatsapp.net' }, jejakFake),
+    false
+);
+
+// 3. Aksi kontekstual via Reply (approval, koreksi bank #gN, hapus pesan AI)
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('gas', '🛡️ *Persetujuan Outbox Fairy (A12)*\nReply ok/tolak', true, true),
+    { tipe: 'approve', code: 'A12', setuju: true }
+);
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('tolak', 'Balas */setuju A7* atau */tolak A7*', true, true),
+    { tipe: 'approve', code: 'A7', setuju: false }
+);
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('jajan', '🏦 Transaksi BNI #g3 Rp40.000 (Alat)', true, true),
+    { tipe: 'proses', teks: '/koreksi #g3 jajan' }
+);
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('ganti ke makan', '🏦 Transaksi BNI #g4 Rp20.000 (Alat)', true, true),
+    { tipe: 'proses', teks: '/koreksi #g4 jajan' }
+);
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('hapus', 'Afirmatif, Master.', true, true),
+    { tipe: 'clear_quoted' }
+);
+// Non-owner tidak boleh memicu aksi kontekstual owner
+assert.strictEqual(
+    deteksiBalasanKontekstual('ok', '🛡️ *Persetujuan Outbox Fairy (A12)*', false, true),
+    null
+);
+
+// 4. Deteksi caption foto untuk Fairy AI vs Scan Struk
+assert.strictEqual(apakahCaptionUntukAsk(''), false);
+assert.strictEqual(apakahCaptionUntukAsk('struk indomaret qris'), false);
+assert.strictEqual(apakahCaptionUntukAsk('jelaskan error di screenshot ini'), true);
+assert.strictEqual(apakahCaptionUntukAsk('ini tanaman apa?'), true);
+assert.strictEqual(apakahCaptionUntukAsk('! analisis grafik ini'), true);
+
+// 5. Pembersihan pemicu /ask dan @tag bot
 assert.strictEqual(bersihkanPemicuAsk('/ask siapa penemu python?', sockFake), 'siapa penemu python?');
 assert.strictEqual(bersihkanPemicuAsk('@628777888999 jelaskan hukum newton', sockFake), 'jelaskan hukum newton');
 assert.strictEqual(bersihkanPemicuAsk('@44556677 /ask ringkas grup', sockFake), 'ringkas grup');
 
-// 4. Konversi @Nama menjadi mention asli + proteksi email & code block
+// 6. Konversi @Nama menjadi mention asli + proteksi email & code block
 const peserta = [
     { jid: '628111111@s.whatsapp.net', display_name: 'Budi Santoso', push_name: 'Budi' },
     { jid: '778899@lid', display_name: 'Andi Wijaya', push_name: 'Andi' }
@@ -81,7 +136,7 @@ assert.deepStrictEqual(
     ['628111111@s.whatsapp.net', '778899@lid'].sort()
 );
 
-// 5. Unwrapping ephemeral / quoted text
+// 7. Unwrapping ephemeral / quoted text
 const pesanWrapped = bukaIsiPesan({
     ephemeralMessage: {
         message: {

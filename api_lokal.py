@@ -15,6 +15,7 @@ app = FastAPI(title='Bot WA Keuangan & Produktivitas')
 class PesanMasuk(BaseModel):
     teks: str
     pengirim: str = 'default'
+    mode_dm_ask: bool = False
 
 
 class MediaMasuk(BaseModel):
@@ -162,12 +163,18 @@ def health():
 
 @app.post('/proses')
 def proses(pesan: PesanMasuk):
-    # Memasukkan teks dari Node.js ke otak botmu
-    hasil = proses_pesan_lengkap(pesan.teks, pengirim=pesan.pengirim)
+    # Memasukkan teks dari Node.js ke otak botmu (teruskan ke Fairy AI jika mode_dm_ask aktif & bukan perintah lokal)
+    boleh_fallback_ask = bool(pesan.mode_dm_ask and getattr(config, 'ASK_AKTIF', False))
+    hasil = proses_pesan_lengkap(
+        pesan.teks,
+        pengirim=pesan.pengirim,
+        izinkan_fallback_ai_chat=boleh_fallback_ask,
+    )
     return {
         'balasan': hasil['teks'],
         'gambar_base64': hasil.get('gambar_base64'),
         'caption': hasil.get('caption'),
+        'teruskan_ke_ask': bool(hasil.get('teruskan_ke_ask', False)),
     }
 
 

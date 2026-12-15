@@ -264,27 +264,36 @@ def parse_bahasa_natural_lokal(teks, pintasan=None):
     norm = _ubah_kata_angka_id(asli)
     low = norm.lower().strip()
 
-    # 1. Pertanyaan / perintah baca (read-only)
-    if re.search(r'\b(cek|lihat|berapa|info|tampilkan)?\s*(saldo|sisa uang|sisa duit|total saldo)\b', low):
-        if not _ekstrak_nominal_token(norm):
-            return '/saldo'
-    if re.search(r'\b(grafik|chart|diagram)\b', low):
-        if re.search(r'\b(minggu|mingguan|7\s*hari|pekan)\b', low):
-            return '/grafik mingguan'
-        return '/grafik'
-    if re.search(r'\b(pengeluaran|habis|keluar|jajan).*(hari ini|hariini)\b|\b(hari ini|hariini).*(habis|keluar|pengeluaran)\b', low):
-        if not _ekstrak_nominal_token(norm):
-            return '/hariini'
-    if re.search(r'\b(rekap|laporan|ringkasan)\b.*\b(bulan|bulanan|pengeluaran)\b', low):
-        return '/rekap'
-    if re.search(r'\b(daftar|lihat|cek|apa aja)\b.*\b(deadline|tenggat)\b', low):
-        return '/deadline'
-    if re.search(r'\b(daftar|lihat|cek)\b.*\b(tagihan|rutin)\b', low):
-        return '/tagihan'
-    if re.search(r'\b(daftar|lihat|cek)\b.*\b(pengingat|reminder)\b', low):
-        return '/ingatkan'
-    if re.search(r'\b(lihat|cek)\s+riwayat\b', low):
-        return '/riwayat'
+    # 1. Pertanyaan / perintah baca (read-only) — abaikan pertanyaan edukatif/pembuatan umum agar bisa dijawab Fairy AI
+    tanya_umum = bool(re.search(
+        r'\b(apa\s+(?:itu|arti|artinya|beda|perbedaan|maksud)|jelaskan|jelasin|buat(?:kan)?|bikin(?:kan)?|'
+        r'gambar(?:kan)?|bagaimana\s+cara|gimana\s+cara|kenapa|mengapa)\b',
+        low,
+    ))
+    if not tanya_umum:
+        if re.search(r'\b(cek|lihat|berapa|info|tampilkan)?\s*(saldo|sisa uang|sisa duit|total saldo)\b', low):
+            if not _ekstrak_nominal_token(norm):
+                return '/saldo'
+        if re.search(r'\b(grafik|chart)\b', low) or (
+            re.search(r'\bdiagram\b', low)
+            and (len(low.split()) <= 3 or re.search(r'\b(pengeluaran|keuangan|jajan|bulanan|mingguan)\b', low))
+        ):
+            if re.search(r'\b(minggu|mingguan|7\s*hari|pekan)\b', low):
+                return '/grafik mingguan'
+            return '/grafik'
+        if re.search(r'\b(pengeluaran|habis|keluar|jajan).*(hari ini|hariini)\b|\b(hari ini|hariini).*(habis|keluar|pengeluaran)\b', low):
+            if not _ekstrak_nominal_token(norm):
+                return '/hariini'
+        if re.search(r'\b(rekap|laporan|ringkasan)\b.*\b(bulan|bulanan|pengeluaran)\b', low):
+            return '/rekap'
+        if re.search(r'\b(daftar|lihat|cek|apa aja)\b.*\b(deadline|tenggat)\b', low):
+            return '/deadline'
+        if re.search(r'\b(daftar|lihat|cek)\b.*\b(tagihan|rutin)\b', low):
+            return '/tagihan'
+        if re.search(r'\b(daftar|lihat|cek)\b.*\b(pengingat|reminder)\b', low):
+            return '/ingatkan'
+        if re.search(r'\b(lihat|cek)\s+riwayat\b', low):
+            return '/riwayat'
 
     # 2. Pengingat cepat & deadline dari kalimat natural
     cocok_ingat = re.match(

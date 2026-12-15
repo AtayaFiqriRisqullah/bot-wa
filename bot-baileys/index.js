@@ -166,6 +166,19 @@ function bukaIsiPesan(message) {
     return isi;
 }
 
+const pesanBotTerkirim = new Set();
+const MAKS_JEJAK_PESAN_BOT = 500;
+
+function catatPesanBotTerkirim(sentMsg) {
+    const id = sentMsg?.key?.id;
+    if (!id) return;
+    if (!pesanBotTerkirim.has(id) && pesanBotTerkirim.size >= MAKS_JEJAK_PESAN_BOT) {
+        const terlama = pesanBotTerkirim.values().next().value;
+        if (terlama !== undefined) pesanBotTerkirim.delete(terlama);
+    }
+    pesanBotTerkirim.add(id);
+}
+
 function identitasBot(sock) {
     const idRaw = sock?.user?.id || '';
     const lidRaw = sock?.user?.lid || '';
@@ -185,6 +198,73 @@ function apakahTagBot(sock, contextInfo) {
         if (bot.lidBase && base === bot.lidBase) return true;
     }
     return false;
+}
+
+function apakahReplyKeBot(sock, contextInfo, jejakBot = pesanBotTerkirim) {
+    if (!contextInfo?.quotedMessage) return false;
+    if (contextInfo.stanzaId && jejakBot && jejakBot.has(contextInfo.stanzaId)) {
+        return true;
+    }
+    const participant = contextInfo.participant || '';
+    if (!participant) return false;
+    const bot = identitasBot(sock);
+    const base = participant.split('@')[0].split(':')[0];
+    if (bot.phoneDigits && normalisasiNomor(participant) === bot.phoneDigits) return true;
+    if (bot.lidBase && base === bot.lidBase) return true;
+    return false;
+}
+
+function deteksiBalasanKontekstual(teks, quotedText, isOwner, replyKeBot) {
+    if (!isOwner || !quotedText) return null;
+    const low = String(teks || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!low) return null;
+
+    // 1. Reply DM persetujuan outbox ("ok"/"gas" atau "tolak") tanpa perlu ketik "/setuju A12"
+    const mApp = quotedText.match(/\/setuju\s+(A\d+)\b/i) || quotedText.match(/Outbox[^(]*\((A\d+)\)/i);
+    if (mApp) {
+        const code = mApp[1].toUpperCase();
+        if (/^(?:ok|oke|ya|gas|acc|setuju|approve|lanjut)$/.test(low)) {
+            return { tipe: 'approve', code, setuju: true };
+        }
+        if (/^(?:tolak|tidak|no|batal|ga|gak|nggak|reject)$/.test(low)) {
+            return { tipe: 'approve', code, setuju: false };
+        }
+    }
+
+    // 2. Reply notifikasi transaksi Gmail Bank (#g12) untuk koreksi kategori / undo langsung
+    const mBank = quotedText.match(/#(g\d+)\b/i);
+    if (mBank) {
+        const ref = '#' + mBank[1].toLowerCase();
+        if (/^(?:undo|batal|hapus)$/.test(low)) {
+            return { tipe: 'proses', teks: '/undo' };
+        }
+        const mKat = low.match(/^(?:(?:ganti|ubah|pindah|koreksi)(?:\s+ke)?\s+)?(jajan|makan|alat|mingguan|bulanan|rutin|transport|hiburan)$/);
+        if (mKat) {
+            const petaKat = { makan: 'jajan', rutin: 'bulanan', transport: 'bulanan' };
+            const kat = petaKat[mKat[1]] || mKat[1];
+            return { tipe: 'proses', teks: `/koreksi ${ref} ${kat}` };
+        }
+    }
+
+    // 3. Reply pesan jawaban AI bot dengan "hapus"/"del" (tanpa perlu ketik "/clear")
+    if (replyKeBot && /^(?:hapus|del|delete)$/.test(low)) {
+        return { tipe: 'clear_quoted' };
+    }
+
+    return null;
+}
+
+function apakahCaptionUntukAsk(caption) {
+    const teks = String(caption || '').trim();
+    if (!teks) return false;
+    if (/^(\/ask\b|!)/i.test(teks)) return true;
+    const low = teks.toLowerCase();
+    // Jika jelas terkait struk/belanja tanpa tanda tanya -> tetap masuk scan struk
+    if (!teks.includes('?') && /\b(struk|nota|bon|kwitansi|kuitansi|qris|tunai|belanja|catat|bayar)\b/.test(low)) {
+        return false;
+    }
+    if (teks.includes('?') || teks.length > 35) return true;
+    return /\b(jelaskan|jelasin|apa\s+ini|apa\s+itu|translate|terjemah|ringkas|baca|koreksi|cek|kode|code|error|tolong|bantu|jawab|hitung|cari|fairy|analisis)\b/.test(low);
 }
 
 function bersihkanPemicuAsk(teks, sockOrBot) {
@@ -344,14 +424,16 @@ async function kirimBalasan(sock, tujuan, data) {
     if (!data) return;
     if (data.gambar_base64) {
         const buffer = Buffer.from(data.gambar_base64, 'base64');
-        await sock.sendMessage(tujuan, {
+        const sentImg = await sock.sendMessage(tujuan, {
             image: buffer,
             caption: data.caption || data.balasan || ''
         });
+        catatPesanBotTerkirim(sentImg);
         return;
     }
     if (data.balasan) {
-        await sock.sendMessage(tujuan, { text: data.balasan });
+        const sentTxt = await sock.sendMessage(tujuan, { text: data.balasan });
+        catatPesanBotTerkirim(sentTxt);
     }
 }
 
@@ -370,6 +452,7 @@ async function kirimBalasanAsk(sock, chatId, hasil, quotedMsg, promptMsgId, isGr
             mentions.length ? { text, mentions } : { text },
             opsiQuoted
         );
+        catatPesanBotTerkirim(sent);
         if (sent?.key?.id) {
             postApiJson('/ask/track_ai', {
                 chat_id: chatId,
@@ -394,6 +477,7 @@ async function kirimBalasanAsk(sock, chatId, hasil, quotedMsg, promptMsgId, isGr
             ? { image: buffer, caption: capText, ...(mentions.length ? { mentions } : {}) }
             : { document: buffer, mimetype: mime, fileName: file.filename || 'output.pdf', caption: capText, ...(mentions.length ? { mentions } : {}) };
         const sentFile = await sock.sendMessage(chatId, payload, opsiQuoted);
+        catatPesanBotTerkirim(sentFile);
         if (sentFile?.key?.id) {
             postApiJson('/ask/track_ai', {
                 chat_id: chatId,
@@ -433,7 +517,8 @@ function mulaiPenjadwalPengingat(sock) {
             const data = await response.json();
             if (data.pesan) {
                 console.log(`[Pengingat Proaktif -> ${jidTujuanPengingat}] Mengirim pengingat...`);
-                await sock.sendMessage(jidTujuanPengingat, { text: data.pesan });
+                const sentNotif = await sock.sendMessage(jidTujuanPengingat, { text: data.pesan });
+                catatPesanBotTerkirim(sentNotif);
             }
         } catch (error) {
             console.error('[Pengingat] Gagal memeriksa pengingat:', error.message);
@@ -612,7 +697,8 @@ async function connectToWhatsApp() {
                     });
                 }
 
-                const taggedBot = isGroup && apakahTagBot(sock, contextInfo);
+                const taggedBot = apakahTagBot(sock, contextInfo);
+                const replyKeBot = apakahReplyKeBot(sock, contextInfo);
                 const botIds = identitasBot(sock);
                 let tanpaTagAwal = (teks || '').trim();
                 if (botIds.phoneDigits) {
@@ -622,32 +708,12 @@ async function connectToWhatsApp() {
                     tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
                 }
 
-                // Perintah admin /ask off|on, /clear [n], /persona, /setuju, /tolak (khusus Owner)
-                if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokToggle = tanpaTagAwal.match(/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i);
-                    try {
-                        const resToggle = await postApiJson('/ask/toggle', {
-                            chat_id: from,
-                            enabled: cocokToggle[1].toLowerCase() === 'on',
-                            is_global: Boolean(cocokToggle[2])
-                        }, 15000);
-                        await sock.sendMessage(from, { text: resToggle.teks || 'Status /ask diperbarui.' }, { quoted: msg });
-                    } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal mengubah status /ask: ${err.message}` }, { quoted: msg });
-                    }
-                    continue;
-                }
-
-                if (/^\/clear(?:\s+(\d+))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokClear = tanpaTagAwal.match(/^\/clear(?:\s+(\d+))?$/i);
-                    const jumlah = cocokClear[1] ? parseInt(cocokClear[1], 10) : 1;
+                const jalaniClear = async (jumlah, targetMsgId) => {
                     try {
                         const resLookup = await postApiJson('/ask/clear_lookup', {
                             chat_id: from,
                             jumlah,
-                            target_wa_msg_id: contextInfo?.stanzaId || ''
+                            target_wa_msg_id: targetMsgId || ''
                         }, 15000);
                         const items = Array.isArray(resLookup.items) ? resLookup.items : [];
                         const terhapusIds = [];
@@ -661,45 +727,18 @@ async function connectToWhatsApp() {
                         }
                         if (terhapusIds.length) {
                             await postApiJson('/ask/mark_cleared', { ids: terhapusIds }, 10000);
-                            await sock.sendMessage(from, { text: `🧹 Dihapus ${terhapusIds.length} pesan jawaban AI.` }, { quoted: msg });
+                            const sClr = await sock.sendMessage(from, { text: `🧹 Dihapus ${terhapusIds.length} pesan jawaban AI.` }, { quoted: msg });
+                            catatPesanBotTerkirim(sClr);
                         } else {
-                            await sock.sendMessage(from, { text: 'ℹ️ Tidak ditemukan pesan jawaban AI yang bisa dihapus.' }, { quoted: msg });
+                            const sInfo = await sock.sendMessage(from, { text: 'ℹ️ Tidak ditemukan pesan jawaban AI yang bisa dihapus.' }, { quoted: msg });
+                            catatPesanBotTerkirim(sInfo);
                         }
                     } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal menjalankan /clear: ${err.message}` }, { quoted: msg });
+                        await sock.sendMessage(from, { text: `⚠️ Gagal menghapus pesan AI: ${err.message}` }, { quoted: msg });
                     }
-                    continue;
-                }
+                };
 
-                if (/^\/persona(?:\s+([\s\S]+))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokPersona = tanpaTagAwal.match(/^\/persona(?:\s+([\s\S]+))?$/i);
-                    const argP = (cocokPersona[1] || '').trim();
-                    let aksi = 'get';
-                    let teksP = '';
-                    if (/^reset$/i.test(argP)) {
-                        aksi = 'reset';
-                    } else if (/^set\s+([\s\S]+)$/i.test(argP)) {
-                        aksi = 'set';
-                        teksP = argP.replace(/^set\s+/i, '').trim();
-                    } else if (argP) {
-                        aksi = 'set';
-                        teksP = argP;
-                    }
-                    try {
-                        const resP = await postApiJson('/ask/persona', { aksi, teks: teksP }, 15000);
-                        await sock.sendMessage(from, { text: resP.teks || '' }, { quoted: msg });
-                    } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses /persona: ${err.message}` }, { quoted: msg });
-                    }
-                    continue;
-                }
-
-                if (/^\/(setuju|tolak)\s+(\S+)/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokApp = tanpaTagAwal.match(/^\/(setuju|tolak)\s+(\S+)/i);
-                    const setuju = cocokApp[1].toLowerCase() === 'setuju';
-                    const code = cocokApp[2];
+                const jalaniApproval = async (code, setuju) => {
                     try {
                         await sock.sendPresenceUpdate('composing', from).catch(() => {});
                         const resApp = await postApiJson('/ask/approve', { code, setuju }, ASK_TIMEOUT_MS);
@@ -726,32 +765,30 @@ async function connectToWhatsApp() {
                                 String(resApp.chat_id).endsWith('@g.us')
                             );
                         }
-                        await sock.sendMessage(from, { text: resApp.pesan || 'Selesai.' }, { quoted: msg });
+                        const sApp = await sock.sendMessage(from, { text: resApp.pesan || 'Selesai.' }, { quoted: msg });
+                        catatPesanBotTerkirim(sApp);
                     } catch (err) {
                         const pesanErr = err?.name === 'AbortError'
-                            ? '⏱️ Permintaan persetujuan melewati batas waktu tunggu. Silakan ulangi /setuju sebentar lagi.'
+                            ? '⏱️ Permintaan persetujuan melewati batas waktu tunggu. Silakan ulangi sebentar lagi.'
                             : `⚠️ Gagal memproses persetujuan: ${err.message}`;
                         await sock.sendMessage(from, { text: pesanErr }, { quoted: msg });
                     } finally {
                         await sock.sendPresenceUpdate('paused', from).catch(() => {});
                     }
-                    continue;
-                }
+                };
 
-                // Trigger /ask (semua grup/DM) atau @tag bot (grup)
-                const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
-                if (isAskSlash || taggedBot) {
+                const jalaniAsk = async (promptOverride = null) => {
                     const aktifDiChat = sedangAskPerChat.get(from) || 0;
                     if (aktifDiChat >= MAKS_ASK_SERENTAK_CHAT) {
                         await sock.sendMessage(
                             from,
-                            { text: '⏳ Masih ada permintaan /ask yang sedang diproses di chat ini. Tunggu sebentar ya.' },
+                            { text: '⏳ Masih ada permintaan yang sedang diproses di chat ini. Tunggu sebentar.' },
                             { quoted: msg }
                         );
-                        continue;
+                        return;
                     }
 
-                    const promptAsk = bersihkanPemicuAsk(teks, sock);
+                    const promptAsk = promptOverride !== null ? promptOverride : bersihkanPemicuAsk(teks, sock);
                     const inboxFiles = [];
                     const mediaObj = isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage;
                     if (mediaObj) {
@@ -764,7 +801,7 @@ async function connectToWhatsApp() {
                             );
                             if (buffer.length > MAKS_MEDIA_ASK_BYTE) {
                                 await sock.sendMessage(from, { text: '⚠️ Ukuran file inbox terlalu besar (maksimal 15 MB).' }, { quoted: msg });
-                                continue;
+                                return;
                             }
                             const defaultName = isiPesan.imageMessage
                                 ? 'gambar.jpg'
@@ -784,10 +821,10 @@ async function connectToWhatsApp() {
                     if (!promptAsk && !inboxFiles.length && !quotedText) {
                         await sock.sendMessage(
                             from,
-                            { text: 'Ketik pertanyaan setelah /ask atau tag bot (contoh: `/ask jelaskan teori relativitas`).' },
+                            { text: 'Afirmatif. Kirim pertanyaan, lampiran, atau balas pesan saya untuk mulai berbicara dengan Fairy.' },
                             { quoted: msg }
                         );
-                        continue;
+                        return;
                     }
 
                     sedangAskPerChat.set(from, (sedangAskPerChat.get(from) || 0) + 1);
@@ -807,19 +844,21 @@ async function connectToWhatsApp() {
                         }, ASK_TIMEOUT_MS);
 
                         if (resAsk.status === 'disabled') {
-                            continue;
+                            return;
                         }
                         await kirimBalasanAsk(sock, from, resAsk, msg, msg.key.id || '', isGroup);
                         if (resAsk.status === 'needs_approval' && resAsk.owner_dm && jidTujuanPengingat) {
-                            sock.sendMessage(jidTujuanPengingat, { text: resAsk.owner_dm }).catch((errDm) => {
-                                console.warn('[Ask Approval DM]', errDm.message);
-                            });
+                            sock.sendMessage(jidTujuanPengingat, { text: resAsk.owner_dm })
+                                .then((sentDm) => catatPesanBotTerkirim(sentDm))
+                                .catch((errDm) => {
+                                    console.warn('[Ask Approval DM]', errDm.message);
+                                });
                         }
                     } catch (errAsk) {
                         console.error('[Ask Error]', errAsk.message);
                         const pesanGagal = errAsk?.name === 'AbortError'
-                            ? '⏱️ Permintaan /ask melewati batas waktu tunggu. Coba kirim ulang atau ringkas pertanyaanmu.'
-                            : '⚠️ Maaf, asisten /ask sedang bermasalah. Coba lagi sebentar.';
+                            ? '⏱️ Permintaan melewati batas waktu tunggu. Coba kirim ulang atau ringkas pertanyaanmu.'
+                            : '⚠️ Sistem Fairy sedang mengalami gangguan sementara. Coba lagi sebentar.';
                         await sock.sendMessage(from, { text: pesanGagal }, { quoted: msg });
                     } finally {
                         const sisaAktif = (sedangAskPerChat.get(from) || 1) - 1;
@@ -829,6 +868,131 @@ async function connectToWhatsApp() {
                             sedangAskPerChat.set(from, sisaAktif);
                         }
                         await sock.sendPresenceUpdate('paused', from).catch(() => {});
+                    }
+                };
+
+                // 1. Aksi kontekstual via Reply (Owner): "ok"/"tolak" pada DM approval, kategori/#gN pada notif bank, "hapus" pada jawaban AI
+                const aksiReply = deteksiBalasanKontekstual(tanpaTagAwal, quotedText, isOwner, replyKeBot);
+                if (aksiReply) {
+                    if (aksiReply.tipe === 'approve') {
+                        await jalaniApproval(aksiReply.code, aksiReply.setuju);
+                        continue;
+                    }
+                    if (aksiReply.tipe === 'clear_quoted') {
+                        await jalaniClear(1, contextInfo?.stanzaId || '');
+                        continue;
+                    }
+                    if (aksiReply.tipe === 'proses') {
+                        try {
+                            const respCtx = await fetchDenganTimeout(`${API_URL}/proses`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ teks: aksiReply.teks, pengirim: from, mode_dm_ask: false })
+                            }, 30000);
+                            const dataCtx = await respCtx.json();
+                            await kirimBalasan(sock, from, dataCtx);
+                        } catch (errCtx) {
+                            await sock.sendMessage(from, { text: `⚠️ Gagal memproses aksi cepat: ${errCtx.message}` }, { quoted: msg });
+                        }
+                        continue;
+                    }
+                }
+
+                // 2. Perintah admin /ask off|on, /clear [n], /persona, /setuju, /tolak (khusus Owner)
+                if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokToggle = tanpaTagAwal.match(/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i);
+                    try {
+                        const resToggle = await postApiJson('/ask/toggle', {
+                            chat_id: from,
+                            enabled: cocokToggle[1].toLowerCase() === 'on',
+                            is_global: Boolean(cocokToggle[2])
+                        }, 15000);
+                        const sTog = await sock.sendMessage(from, { text: resToggle.teks || 'Status /ask diperbarui.' }, { quoted: msg });
+                        catatPesanBotTerkirim(sTog);
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal mengubah status /ask: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                if (/^\/clear(?:\s+(\d+))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokClear = tanpaTagAwal.match(/^\/clear(?:\s+(\d+))?$/i);
+                    const jumlah = cocokClear[1] ? parseInt(cocokClear[1], 10) : 1;
+                    await jalaniClear(jumlah, contextInfo?.stanzaId || '');
+                    continue;
+                }
+
+                if (/^\/persona(?:\s+([\s\S]+))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokPersona = tanpaTagAwal.match(/^\/persona(?:\s+([\s\S]+))?$/i);
+                    const argP = (cocokPersona[1] || '').trim();
+                    let aksi = 'get';
+                    let teksP = '';
+                    if (/^reset$/i.test(argP)) {
+                        aksi = 'reset';
+                    } else if (/^set\s+([\s\S]+)$/i.test(argP)) {
+                        aksi = 'set';
+                        teksP = argP.replace(/^set\s+/i, '').trim();
+                    } else if (argP) {
+                        aksi = 'set';
+                        teksP = argP;
+                    }
+                    try {
+                        const resP = await postApiJson('/ask/persona', { aksi, teks: teksP }, 15000);
+                        const sPer = await sock.sendMessage(from, { text: resP.teks || '' }, { quoted: msg });
+                        catatPesanBotTerkirim(sPer);
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses /persona: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                if (/^\/(setuju|tolak)\s+(\S+)/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokApp = tanpaTagAwal.match(/^\/(setuju|tolak)\s+(\S+)/i);
+                    await jalaniApproval(cocokApp[2], cocokApp[1].toLowerCase() === 'setuju');
+                    continue;
+                }
+
+                // 3. Pemicu langsung Fairy AI tanpa perlu ketik /ask:
+                //    - Eksplisit /ask atau @tag bot
+                //    - Di GRUP: reply langsung pesan bot sebelumnya
+                //    - Di DM Owner: prefix mode deep ("! ..."), dokumen inbox, atau foto dengan caption pertanyaan
+                //    - Di DM Non-Owner: langsung jawab chat DM (tanpa akses keuangan owner)
+                const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
+                const isDeepOwnerDm = !isGroup && isOwner && /^!(?:deep|pro)?\s+\S/i.test(tanpaTagAwal);
+                const isDokumenDm = !isGroup && Boolean(isiPesan.documentMessage);
+                const isFotoTanyaDm = !isGroup && Boolean(isiPesan.imageMessage) && (!isOwner || apakahCaptionUntukAsk(isiPesan.imageMessage.caption || ''));
+                const isDmNonOwner = !isGroup && !isOwner && Boolean(teks || isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage);
+                const isTriggerGrup = isGroup && (taggedBot || replyKeBot);
+
+                if (isAskSlash || taggedBot || isTriggerGrup || isDeepOwnerDm || isDokumenDm || isFotoTanyaDm || isDmNonOwner) {
+                    await jalaniAsk();
+                    continue;
+                }
+
+                // Untuk DM Owner teks biasa (termasuk reply pesan bot): coba dulu perintah keuangan/shortcut/musik/cuaca;
+                // jika bukan perintah lokal (teruskan_ke_ask=true), langsung diteruskan ke Fairy AI di bawah!
+                if (!isGroup && isOwner && !isiPesan.imageMessage && !isiPesan.audioMessage && teks) {
+                    try {
+                        const response = await fetchDenganTimeout(`${API_URL}/proses`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ teks, pengirim: from, mode_dm_ask: true })
+                        }, 45000);
+                        const data = await response.json();
+                        if (data.teruskan_ke_ask) {
+                            await jalaniAsk(bersihkanPemicuAsk(teks, sock));
+                        } else {
+                            await kirimBalasan(sock, from, data);
+                        }
+                    } catch (error) {
+                        console.error('Gagal menghubungi API Python:', error.message);
+                        if (error?.name === 'AbortError') {
+                            await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
+                        }
                     }
                     continue;
                 }
@@ -850,7 +1014,7 @@ async function connectToWhatsApp() {
                 const mimeType = isiPesan.imageMessage.mimetype || 'image/jpeg';
                 console.log(`[Foto Masuk dari ${from}]: caption="${caption}"`);
                 try {
-                    await sock.sendPresenceUpdate('composing', from);
+                    await sock.sendPresenceUpdate('composing', from).catch(() => {});
                     const buffer = await downloadMediaMessage(
                         { ...msg, message: isiPesan },
                         'buffer',
@@ -877,6 +1041,8 @@ async function connectToWhatsApp() {
                 } catch (error) {
                     console.error('Gagal memproses foto:', error.message);
                     await sock.sendMessage(from, { text: '⚠️ Gagal memproses foto struk. Coba kirim ulang.' });
+                } finally {
+                    await sock.sendPresenceUpdate('paused', from).catch(() => {});
                 }
                 continue;
             }
@@ -886,7 +1052,7 @@ async function connectToWhatsApp() {
                 const mimeType = isiPesan.audioMessage.mimetype || 'audio/ogg; codecs=opus';
                 console.log(`[Voice Note Masuk dari ${from}]: ${mimeType}`);
                 try {
-                    await sock.sendPresenceUpdate('composing', from);
+                    await sock.sendPresenceUpdate('composing', from).catch(() => {});
                     const buffer = await downloadMediaMessage(
                         { ...msg, message: isiPesan },
                         'buffer',
@@ -913,6 +1079,8 @@ async function connectToWhatsApp() {
                 } catch (error) {
                     console.error('Gagal memproses voice note:', error.message);
                     await sock.sendMessage(from, { text: '⚠️ Gagal memproses voice note. Coba kirim ulang.' });
+                } finally {
+                    await sock.sendPresenceUpdate('paused', from).catch(() => {});
                 }
                 continue;
             }
@@ -926,7 +1094,7 @@ async function connectToWhatsApp() {
                 const response = await fetchDenganTimeout(`${API_URL}/proses`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ teks: text, pengirim: from })
+                    body: JSON.stringify({ teks: text, pengirim: from, mode_dm_ask: false })
                 }, 45000);
 
                 const data = await response.json();
@@ -947,6 +1115,9 @@ module.exports = {
     apakahDiizinkan,
     identitasBot,
     apakahTagBot,
+    apakahReplyKeBot,
+    deteksiBalasanKontekstual,
+    apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
     siapkanMentionTeks,
     ambilInfoPesan,

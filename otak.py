@@ -2758,12 +2758,63 @@ def _bungkus_hasil(hasil):
             'teks': hasil.get('teks', ''),
             'gambar_base64': hasil.get('gambar_base64'),
             'caption': hasil.get('caption') or hasil.get('teks', ''),
+            'teruskan_ke_ask': bool(hasil.get('teruskan_ke_ask', False)),
         }
-    return {'teks': str(hasil), 'gambar_base64': None, 'caption': None}
+    return {'teks': str(hasil), 'gambar_base64': None, 'caption': None, 'teruskan_ke_ask': False}
 
 
-def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False):
-    """Satu baris pesan -> teks balasan (atau dict gambar untuk /grafik).
+_SHORTCUT_SATU_KATA = {
+    'saldo': '/saldo',
+    'rekap': '/rekap',
+    'hariini': '/hariini',
+    'hari ini': '/hariini',
+    'riwayat': '/riwayat',
+    'undo': '/undo',
+    'deadline': '/deadline',
+    'tugas': '/morgana',
+    'morgana': '/morgana',
+    'cuaca': '/cuaca',
+    'pause': '/pause',
+    'jeda': '/pause',
+    'stop': '/stop',
+    'next': '/next',
+    'skip': '/next',
+    'prev': '/prev',
+    'lagu': '/lagu',
+    'musik': '/lagu',
+    'music': '/lagu',
+}
+
+
+def terjemahkan_shortcut_ringkas(baris):
+    """Ubah pintasan super pendek tanpa '/' (mis. 'saldo', 'pause', 'putar lofi', 'cuaca jakarta')
+    menjadi perintah bot standar. Kembalikan None agar kalimat ngobrol/pertanyaan bisa lanjut ke AI."""
+    teks = ' '.join((baris or '').strip().split())
+    if not teks or teks.startswith('/') or '?' in teks:
+        return None
+    low = teks.lower()
+    if low in _SHORTCUT_SATU_KATA:
+        return _SHORTCUT_SATU_KATA[low]
+
+    m_play = re.match(r'^(?:play|putar|setel|nyalain)\s+(?:lagu\s+|musik\s+)?(.+)$', teks, flags=re.IGNORECASE)
+    if m_play and len(teks) <= 100:
+        target = m_play.group(1).strip()
+        if target:
+            return '/play ' + target
+
+    m_cuaca = re.match(r'^cuaca\s+([a-zA-Z][a-zA-Z\s.-]{1,35})$', teks, flags=re.IGNORECASE)
+    if m_cuaca:
+        kota = m_cuaca.group(1).strip()
+        kata_tanya = {'apa', 'kenapa', 'mengapa', 'kok', 'bagaimana', 'gimana', 'itu'}
+        bagian_kota = kota.lower().split()
+        if len(bagian_kota) <= 3 and not any(k in kata_tanya for k in bagian_kota):
+            return '/cuaca ' + kota
+
+    return None
+
+
+def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False, izinkan_fallback_ai_chat=False):
+    """Satu baris pesan -> teks balasan (atau dict gambar untuk /grafik / flag teruskan_ke_ask).
     Exception sengaja tidak ditangkap di sini.
     kategori_banyak (set) hanya diisi kalau pesannya terdiri dari beberapa baris."""
     if baris.startswith('/'):
@@ -2784,6 +2835,11 @@ def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False):
                                nominal_minimal=NOMINAL_MINIMAL_BEBAS,
                                kategori_banyak=kategori_banyak)
 
+    if kategori_banyak is None:
+        cmd_pendek = terjemahkan_shortcut_ringkas(baris)
+        if cmd_pendek:
+            return jalankan_baris(cmd_pendek)
+
     if izinkan_nlp and kategori_banyak is None:
         daftar_p = daftar_pintasan()
         perintah_nlp = parse_bahasa_natural_lokal(baris, pintasan=daftar_p)
@@ -2792,6 +2848,9 @@ def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False):
             if isinstance(hasil, dict):
                 return hasil
             return '🤖 Dipahami: ' + perintah_nlp + '\n' + hasil
+
+        if izinkan_fallback_ai_chat:
+            return {'teks': '', 'teruskan_ke_ask': True}
 
         hasil_ai = parse_bahasa_natural_ai(baris, pintasan=daftar_p, tanggal_hari_ini=sekarang().date())
         if hasil_ai and hasil_ai.get('perintah'):
@@ -2803,6 +2862,9 @@ def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False):
                 return '🤖 Dipahami: ' + daftar_cmd[0] + '\n' + hasil
             gabung = proses_banyak(daftar_cmd)
             return '🤖 Dipahami:\n' + gabung
+
+    if izinkan_fallback_ai_chat and kategori_banyak is None:
+        return {'teks': '', 'teruskan_ke_ask': True}
 
     return ('Pesan tidak dikenali. Catat pengeluaran dengan: 13rb lotek '
             '(atau qris 13rb lotek, atau kalimat santai seperti "tadi bayar parkir 5rb qris").\n'
@@ -3051,7 +3113,16 @@ def proses_media(jenis, mime_type, data_base64, caption='', pengirim='default'):
         return _bungkus_hasil(pesan_kesalahan(e))
 
 
-def proses_pesan_lengkap(teks, pengirim='default'):
+def _baris_mirip_pengeluaran(baris):
+    bagian = baris.split()
+    if not bagian:
+        return False
+    if bagian[0].lower() in ('/out', '/qris'):
+        return True
+    return baca_pesan_bebas(baris) is not None
+
+
+def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=False):
     """Pintu masuk utama untuk API lokal (mendukung balasan teks maupun gambar base64
     serta state konfirmasi per pengirim)."""
     teks_bersih = (teks or '').strip()
@@ -3064,11 +3135,19 @@ def proses_pesan_lengkap(teks, pengirim='default'):
         return hasil_konf
 
     baris_pesan = [b.strip() for b in teks_bersih.splitlines() if b.strip()]
-    # Beberapa baris dianggap daftar catatan kalau barisnya tidak diawali perintah
-    # selain /out dan /qris (supaya judul /todo dan /catat yang berbaris-baris tetap utuh).
-    banyak = len(baris_pesan) > 1 and (
-        not baris_pesan[0].startswith('/') or
-        baris_pesan[0].split()[0].lower() in ('/out', '/qris'))
+    # Beberapa baris dianggap daftar catatan kalau barisnya memang transaksi (/out, /qris, atau bebas).
+    # Di mode DM AI (izinkan_fallback_ai_chat=True), paragraf/kode multi-baris diteruskan utuh ke Fairy AI.
+    if len(baris_pesan) > 1:
+        if izinkan_fallback_ai_chat:
+            banyak = all(_baris_mirip_pengeluaran(b) for b in baris_pesan)
+        else:
+            banyak = (
+                not baris_pesan[0].startswith('/') or
+                baris_pesan[0].split()[0].lower() in ('/out', '/qris')
+            )
+    else:
+        banyak = False
+
     if banyak:
         if len(baris_pesan) > MAKS_BARIS:
             return _bungkus_hasil(
@@ -3076,7 +3155,13 @@ def proses_pesan_lengkap(teks, pengirim='default'):
                 str(len(baris_pesan)) + '), jadi belum ada yang dicatat.')
         return _bungkus_hasil(proses_banyak(baris_pesan))
     try:
-        return _bungkus_hasil(jalankan_baris(teks_bersih, izinkan_nlp=True))
+        return _bungkus_hasil(
+            jalankan_baris(
+                teks_bersih,
+                izinkan_nlp=True,
+                izinkan_fallback_ai_chat=izinkan_fallback_ai_chat,
+            )
+        )
     except Exception as e:
         return _bungkus_hasil(pesan_kesalahan(e))
 

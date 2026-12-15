@@ -32,30 +32,38 @@ from ask_worker.keamanan import (
     bungkus_data_tak_dipercaya,
     deteksi_prompt_injection,
     sanitasi_output_rahasia,
+    validasi_argumen_tool,
 )
 from ask_worker.memori_db import MemoriDB, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default /ask memakai Gemini 4 Neon secara ketat (retry backoff + jitter; fallback opsional via ASK_FALLBACK_AKTIF=true)
-GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-neon'
+# Default harian: Gemini 4 Hydrogen -> fallback ke Gemini 3.8 Flash -> fallback 1 langkah lagi ke Gemini 3.6 Flash
+# (Catatan: gemini-3.7-flash sudah deprecated & otomatis diarahkan Google ke gemini-3.8-flash)
+GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
 GEMINI_FALLBACK_CADANGAN = (
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+)
+# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke Hydrogen -> 3.8 -> 3.6
+GEMINI_DEEP_CADANGAN = (
     'gemini-4-neon',
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemini-2.5-flash-lite',
 )
 _STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 _JEDA_BACKOFF_DASAR = (2.0, 5.0, 10.0, 15.0, 20.0)
 _LEVEL_THINKING_SAH = ('low', 'medium', 'high', 'xhigh', 'default', 'auto', 'off')
+_PERSONA_LAMA_PREFIX = 'Kamu adalah asisten AI cerdas yang ramah, tanggap, jujur, dan sedikit jenaka'
 
 MAKS_INBOX_BYTE = 15 * 1024 * 1024  # 15 MB
 MAKS_FILE_INBOX = 3
 MAKS_URL_AUTO = 2
+MAKS_TOOL_SEARCH = 2
+MAKS_TOOL_FETCH = 2
 MAKS_LOOP_TOOL = 4
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
@@ -67,6 +75,13 @@ _POLA_MINTA_FILE_RE = re.compile(
     r'poster|infografis|csv|json|file|dokumen|berkas)\b',
     re.IGNORECASE,
 )
+_POLA_MENDALAM_RE = re.compile(
+    r'\b(analisis|analisa|bandingkan|perbandingan|arsitektur|debug|debugging|kode|script|algoritma|'
+    r'rumus|hitung|matematika|strategi|riset|evaluasi|audit|review|keamanan|trade[\s-]?off|'
+    r'jelaskan\s+(?:secara\s+)?(?:detail|mendalam|lengkap)|step[\s-]by[\s-]step|langkah[\s-]langkah)\b',
+    re.IGNORECASE,
+)
+_POLA_PREFIX_DEEP_RE = re.compile(r'^!(?:deep|pro)?\s+([\s\S]+)$', re.IGNORECASE)
 _URL_RE = re.compile(r'https?://[^\s<>"\'\])]+', re.IGNORECASE)
 
 
@@ -99,6 +114,15 @@ def _baca_retry_after(resp, maks_detik=15.0):
     except ValueError:
         pass
     return None
+
+
+def _deteksi_mode_deep(prompt_text):
+    """Deteksi prefix '!' / '!deep' / '!pro' untuk mengaktifkan mode penalaran mendalam."""
+    teks = (prompt_text or '').strip()
+    m = _POLA_PREFIX_DEEP_RE.match(teks)
+    if m and m.group(1).strip():
+        return True, m.group(1).strip()
+    return False, teks
 
 
 def _deteksi_niat_output_nonteks(prompt_text):
@@ -139,7 +163,7 @@ def _prune_old_files(root_dir, max_age_hours=RETENSI_FILE_JAM):
 
 
 class AskEngine:
-    """Layanan terisolasi Gemini /ask beserta memori SQLite, inbox, outbox, dan approval."""
+    """Layanan terisolasi Gemini /ask (Fairy) beserta memori SQLite, inbox, outbox, dan approval."""
 
     def __init__(self, data_dir=None, api_key=None, model=None):
         dasar = os.path.abspath(data_dir or os.environ.get('ASK_DATA_DIR') or os.path.dirname(__file__))
@@ -178,11 +202,25 @@ class AskEngine:
         return bersih or GEMINI_DEFAULT_ASK_MODEL
 
     def _fallback_aktif(self):
-        return (os.environ.get('ASK_FALLBACK_AKTIF', 'false') or 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+        return (os.environ.get('ASK_FALLBACK_AKTIF', 'true') or 'true').strip().lower() not in ('0', 'false', 'no', 'off')
 
     def _thinking_level(self):
-        raw = (os.environ.get('ASK_THINKING_LEVEL', 'medium') or 'medium').strip().lower()
-        return raw if raw in _LEVEL_THINKING_SAH else 'medium'
+        raw = (os.environ.get('ASK_THINKING_LEVEL', 'auto') or 'auto').strip().lower()
+        return raw if raw in _LEVEL_THINKING_SAH else 'auto'
+
+    def _tentukan_thinking_level(self, prompt_text, reply_context='', ada_lampiran=False, mode_deep=False):
+        """Pilih thinkingLevel secara adaptif: 'medium' untuk chat harian cepat, 'high' untuk pertanyaan mendalam."""
+        cfg = self._thinking_level()
+        if cfg in ('low', 'medium', 'high', 'xhigh'):
+            return cfg
+        if cfg in ('default', 'off'):
+            return 'default'
+        if mode_deep or ada_lampiran:
+            return 'high'
+        teks = (prompt_text or '').strip()
+        if len(teks) >= 180 or _POLA_MENDALAM_RE.search(teks) or '```' in teks:
+            return 'high'
+        return 'medium'
 
     def _max_retries(self):
         return _baca_int_env('ASK_MAX_RETRIES', 3, 0, 5)
@@ -193,7 +231,9 @@ class AskEngine:
     def _max_prompt_chars(self):
         return _baca_int_env('ASK_MAX_PROMPT_CHARS', 4000, 500, 20000)
 
-    def _kandidat_model(self):
+    def _kandidat_model(self, mode_deep=False):
+        if mode_deep:
+            return GEMINI_DEEP_CADANGAN[0], list(GEMINI_DEEP_CADANGAN)
         utama = self._model_utama()
         awal = self._model_cache.get(utama, utama)
         urutan = [awal]
@@ -204,9 +244,11 @@ class AskEngine:
 
     def _sisipkan_thinking_config(self, payload, model, thinking_level=None):
         """Sisipkan generationConfig.thinkingConfig.thinkingLevel sesuai dukungan tiap generasi Gemini."""
-        level = (thinking_level or self._thinking_level() or '').strip().lower()
-        if not level or level in ('default', 'auto', 'off'):
+        level = (thinking_level if thinking_level is not None else self._thinking_level() or '').strip().lower()
+        if not level or level in ('default', 'off'):
             return payload
+        if level == 'auto':
+            level = 'medium'
 
         m_low = (model or '').lower()
         if m_low.startswith('gemini-4'):
@@ -225,15 +267,25 @@ class AskEngine:
         salinan['generationConfig'] = gen_cfg
         return salinan
 
-    def _pastikan_persona_ada(self):
-        if os.path.isfile(self.persona_file):
-            return
-        isi = ''
+    def _baca_template_default(self):
         if os.path.isfile(self.persona_default_file):
             with open(self.persona_default_file, encoding='utf-8') as f:
                 isi = f.read()
-        if not isi.strip():
-            isi = 'Kamu adalah asisten AI yang ramah, cerdas, dan jujur dalam Bahasa Indonesia.\n'
+            if isi.strip():
+                return isi
+        return 'Kamu adalah Fairy, asisten AI serba guna Tipe III yang cerdas, efisien, dan jujur dalam Bahasa Indonesia.\n'
+
+    def _pastikan_persona_ada(self):
+        if os.path.isfile(self.persona_file):
+            try:
+                with open(self.persona_file, encoding='utf-8') as f:
+                    isi_lama = f.read().strip()
+            except OSError:
+                isi_lama = ''
+            # Migrasi otomatis persona bawaan lama (belum di-custom) ke persona Fairy baru
+            if not (isi_lama.startswith(_PERSONA_LAMA_PREFIX) and len(isi_lama) < 900):
+                return
+        isi = self._baca_template_default()
         tmp = self.persona_file + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             f.write(isi)
@@ -255,17 +307,12 @@ class AskEngine:
         return self.baca_persona()
 
     def reset_persona(self):
-        if os.path.isfile(self.persona_default_file):
-            with open(self.persona_default_file, encoding='utf-8') as f:
-                isi = f.read()
-        else:
-            isi = 'Kamu adalah asisten AI yang ramah, cerdas, dan jujur dalam Bahasa Indonesia.\n'
-        return self.tulis_persona(isi)
+        return self.tulis_persona(self._baca_template_default())
 
     # ------------------------------------------------------------------
     # Panggilan Gemini HTTP (REST v1beta) dengan Backoff + Circuit Breaker
     # ------------------------------------------------------------------
-    def _panggil_gemini_raw(self, payload, timeout=None, *, tenggat=None, thinking_level=None):
+    def _panggil_gemini_raw(self, payload, timeout=None, *, tenggat=None, thinking_level=None, mode_deep=False):
         if requests is None:
             raise AskAIGagal('Library requests belum terpasang.')
         kunci = self._api_key()
@@ -288,10 +335,10 @@ class AskEngine:
             batas_waktu = kini + float(timeout if timeout is not None else self._timeout_total())
 
         if (batas_waktu - kini) <= 2.0:
-            raise AskTimeout('⏱️ Permintaan /ask melewati batas waktu tunggu.')
+            raise AskTimeout('⏱️ Permintaan melewati batas waktu tunggu.')
 
-        # Mode KETAT (default): tetap di model utama (gemini-4-neon) + exponential backoff & jitter
-        if not self._fallback_aktif():
+        # Mode KETAT (opsional bila ASK_FALLBACK_AKTIF=false): tetap di 1 model + exponential backoff & jitter
+        if not self._fallback_aktif() and not mode_deep:
             model = self._model_utama()
             maks_coba = 1 + self._max_retries()
             payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
@@ -393,8 +440,9 @@ class AskEngine:
                 msg = resp.text[:160]
             raise AskAIGagal(f'Gemini API error {resp.status_code} ({model}): {msg}')
 
-        # Mode FALLBACK (opsional bila ASK_FALLBACK_AKTIF=true)
-        utama, kandidat = self._kandidat_model()
+        # Mode FALLBACK (default): gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.6-flash
+        # Jika semua kandidat sementara sibuk (503/429) & sisa waktu cukup, ulang 1 ronde setelah backoff + jitter
+        utama, kandidat = self._kandidat_model(mode_deep=mode_deep)
         resp = None
         galat_net = None
         utama_404 = False
@@ -408,7 +456,9 @@ class AskEngine:
                 sisa_r = batas_waktu - time.monotonic()
                 if sisa_r < 8.0:
                     break
-                time.sleep(min(2.0 + random.uniform(0.0, 0.6), sisa_r - 5.0))
+                retry_hdr = _baca_retry_after(resp)
+                jeda_r = max(2.0, retry_hdr) if retry_hdr else 2.0
+                time.sleep(min(jeda_r + random.uniform(0.0, 0.7), sisa_r - 5.0))
 
             kena_sementara = False
             for idx, model in enumerate(urutan):
@@ -417,7 +467,7 @@ class AskEngine:
                     kena_timeout = True
                     break
                 masih_ada = idx < len(urutan) - 1
-                timeout_req = min(sisa, max(12.0, sisa / 2.5)) if masih_ada else max(5.0, sisa)
+                timeout_req = min(sisa, max(12.0, sisa / 2.2)) if masih_ada else max(5.0, sisa)
                 payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
                 url = GEMINI_ENDPOINT.format(model=model)
                 try:
@@ -435,7 +485,7 @@ class AskEngine:
                     kena_sementara = True
                     kena_upstream = True
                     if masih_ada:
-                        print(f'[ask] Model {model} timeout, mencoba {urutan[idx + 1]}')
+                        print(f'[ask] Model {model} timeout, beralih ke {urutan[idx + 1]}')
                         continue
                     break
                 except requests.exceptions.RequestException as e:
@@ -444,13 +494,13 @@ class AskEngine:
                     kena_sementara = True
                     kena_upstream = True
                     if masih_ada:
-                        print(f'[ask] Model {model} gagal jaringan ({type(e).__name__}), mencoba {urutan[idx + 1]}')
+                        print(f'[ask] Model {model} gagal jaringan ({type(e).__name__}), beralih ke {urutan[idx + 1]}')
                         continue
                     break
 
                 if resp.status_code == 200:
                     self.sirkuit.catat_sukses()
-                    if utama_404 and model != utama:
+                    if utama_404 and model != utama and not mode_deep:
                         self._model_cache[utama] = model
                     try:
                         return resp.json()
@@ -460,24 +510,24 @@ class AskEngine:
                 if resp.status_code == 404 and masih_ada:
                     if ronde == 0 and idx == 0:
                         utama_404 = True
-                    print(f'[ask] Model {model} tidak tersedia (404), mencoba {urutan[idx + 1]}')
+                    print(f'[ask] Model {model} tidak tersedia (404), beralih ke {urutan[idx + 1]}')
                     continue
 
                 if resp.status_code in _STATUS_SEMENTARA:
                     kena_sementara = True
                     kena_upstream = True
                     if masih_ada:
-                        print(f'[ask] Model {model} sibuk/error ({resp.status_code}), mencoba {urutan[idx + 1]}')
+                        print(f'[ask] Model {model} sibuk/error ({resp.status_code}), beralih ke {urutan[idx + 1]}')
                         continue
                     break
 
-                # Jika model berbayar (mis. gemini-4-neon) ditolak pada kunci free tier -> fallback ke model gratis
+                # Jika model berbayar (mis. gemini-4-neon saat mode !) ditolak pada tier akun -> fallback mulus
                 if resp.status_code in (400, 403) and masih_ada:
                     isi_err = (resp.text or '').lower()
                     if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
                         if ronde == 0 and idx == 0:
                             utama_404 = True
-                        print(f'[ask] Model {model} tidak tersedia untuk tier akun ({resp.status_code}), mencoba {urutan[idx + 1]}')
+                        print(f'[ask] Model {model} tidak tersedia untuk tier akun ({resp.status_code}), beralih ke {urutan[idx + 1]}')
                         continue
                 break
 
@@ -699,8 +749,19 @@ class AskEngine:
         persona = self.baca_persona()
         peserta = self.db.ambil_peserta(chat_id) if is_group else []
         konteks = self.db.ambil_konteks_chat(chat_id, batas_terakhir=25)
+        aturan_akurasi = (
+            '=== PROTOKOL AKURASI FAKTA & KEDALAMAN JAWABAN ===\n'
+            '1. WAJIB panggil tool `web_search` (atau `fetch_url` jika ada tautan) untuk informasi terkini, berita, harga, kurs, '
+            'jadwal, rilis/versi terbaru, statistik, hukum/kebijakan, atau fakta apa pun yang tidak 100% pasti.\n'
+            '2. DILARANG mengarang fakta, angka, tanggal, kutipan, nama API, atau tautan URL. Jika data terverifikasi tidak ditemukan '
+            'atau tool gagal, nyatakan dengan jujur apa yang tidak diketahui.\n'
+            '3. Sesuaikan kedalaman: untuk pertanyaan sederhana jawab ringkas dan langsung ke inti; untuk pertanyaan teknis, analitis, '
+            'kode, perbandingan, atau pemecahan masalah berikan analisis terstruktur (kesimpulan utama, alasan/bukti, trade-off, dan langkah konkret).\n'
+            '4. Jika menjawab memakai hasil `web_search` atau `fetch_url`, cantumkan sumber/domain asli secara ringkas tanpa mengarang URL.'
+        )
         bagian = [
             aturan_keamanan_sistem(nonce_aktif),
+            aturan_akurasi,
             f'Waktu saat ini (WIB): {sekarang_wib().strftime("%Y-%m-%d %H:%M")}',
             '=== PERSONALITY & ATURAN GAYA ===\n' + persona,
         ]
@@ -717,8 +778,8 @@ class AskEngine:
                 )
         if konteks.get('summary'):
             bagian.append(
-                '=== RINGKASAN MEMORI GRUP ===\n'
-                + bungkus_data_tak_dipercaya('RINGKASAN_GRUP', konteks['summary'], nonce_aktif)
+                '=== RINGKASAN MEMORI PERCAKAPAN ===\n'
+                + bungkus_data_tak_dipercaya('RINGKASAN_CHAT', konteks['summary'], nonce_aktif)
             )
         if konteks.get('recent'):
             lines = [
@@ -745,7 +806,7 @@ class AskEngine:
         approved=False,
         participants=None,
     ):
-        """Proses permintaan /ask atau @tag dan kembalikan dict respons terstruktur."""
+        """Proses permintaan AI Fairy (/ask, @tag, reply pesan bot, atau chat DM) dan kembalikan dict respons."""
         if not self.db.is_ask_enabled(chat_id):
             return {'status': 'disabled', 'teks': '', 'outbox_files': []}
 
@@ -756,12 +817,16 @@ class AskEngine:
         if not kunci_api:
             return {
                 'status': 'error',
-                'teks': '⚠️ Fitur /ask belum aktif karena GEMINI_API_KEY belum diisi.',
+                'teks': '⚠️ Sistem Fairy belum aktif karena GEMINI_API_KEY belum diisi.',
                 'outbox_files': [],
             }
 
         sender_name = bersihkan_nama_pengirim(sender_name) or sender_jid
-        prompt_text = (prompt_text or '').strip()[:self._max_prompt_chars()]
+        prompt_awal = (prompt_text or '').strip()[:self._max_prompt_chars()]
+        mode_deep, prompt_text = _deteksi_mode_deep(prompt_awal)
+        # Mode deep (!) khusus owner agar non-owner tidak menguras kuota model berat
+        if mode_deep and not is_owner:
+            mode_deep = False
         reply_context = (reply_context or '').strip()[:2500]
 
         if not approved:
@@ -778,7 +843,7 @@ class AskEngine:
                     'status': 'blocked',
                     'reason': kode_inj,
                     'teks': (
-                        '🛡️ Permintaan ditolak oleh protokol keamanan karena terindikasi '
+                        '🛡️ Negatif. Permintaan ditolak oleh protokol keamanan Fairy karena terindikasi '
                         'mencoba mengubah instruksi sistem atau mengakses data rahasia.'
                     ),
                     'outbox_files': [],
@@ -790,7 +855,7 @@ class AskEngine:
             if aktif >= MAKS_CHAT_SERENTAK:
                 return {
                     'status': 'busy',
-                    'teks': '⏳ Masih ada permintaan /ask yang sedang diproses di chat ini. Tunggu sebentar ya.',
+                    'teks': '⏳ Masih ada permintaan yang sedang diproses di chat ini. Tunggu sebentar.',
                     'outbox_files': [],
                 }
             self._chat_aktif[chat_id] = aktif + 1
@@ -801,9 +866,8 @@ class AskEngine:
             req_id = f'req_{int(time.time() * 1000)}_{os.getpid()}'
             _prune_old_files(self.outbox_dir)
 
-            # Ringkas memori jika pesan belum diringkas menumpuk cukup banyak menjelang /ask
-            if is_group:
-                self.ringkas_jika_perlu(chat_id, ambang=25, sisakan=15, tenggat=tenggat_total)
+            # Ringkas memori jika pesan belum diringkas menumpuk cukup banyak (grup maupun DM panjang)
+            self.ringkas_jika_perlu(chat_id, ambang=25 if is_group else 30, sisakan=15, tenggat=tenggat_total)
 
             parts_inbox, meta_inbox = self._simpan_inbox_files(chat_id, req_id, inbox_files, nonce=nonce)
             inbox_refs = [
@@ -830,15 +894,15 @@ class AskEngine:
                     'output_format': niat_file,
                     'teks': (
                         f'⏳ Permintaan pembuatan file non-teks (*.{niat_file}) dari non-owner '
-                        f'memerlukan persetujuan owner terlebih dahulu (Kode: *{kode}*).'
+                        f'memerlukan persetujuan Master terlebih dahulu (Kode: *{kode}*).'
                     ),
                     'owner_dm': (
-                        f'🛡️ *Persetujuan /ask Outbox ({kode})*\n'
+                        f'🛡️ *Persetujuan Outbox Fairy ({kode})*\n'
                         f'• Pengirim: {sender_name or sender_jid} ({sender_jid})\n'
                         f'• Chat: {"Grup " + chat_id if is_group else "DM Pribadi"}\n'
                         f'• Output diminta: .{niat_file}\n'
                         f'• Permintaan: {prompt_text[:500]}\n\n'
-                        f'Balas */setuju {kode}* atau */tolak {kode}*'
+                        f'Reply pesan ini dengan *ok* / *tolak* (atau ketik */setuju {kode}* / */tolak {kode}*)'
                     ),
                     'outbox_files': [],
                 }
@@ -850,6 +914,9 @@ class AskEngine:
                 sisa_url = tenggat_total - time.monotonic()
                 if sisa_url < 12.0:
                     break
+                aman_url, _ = validasi_argumen_tool('fetch_url', url, rahasia_ekstra=[kunci_api])
+                if not aman_url:
+                    continue
                 try:
                     url_prefetched.append(fetch_url(url, timeout=min(12.0, max(4.0, sisa_url * 0.3))))
                 except Exception as e:
@@ -868,18 +935,28 @@ class AskEngine:
                 })
             bagian_user.extend(parts_inbox)
             if approved:
-                bagian_user.append({'text': '[Status izin: sudah disetujui owner, silakan buat file outbox yang diminta.]'})
+                bagian_user.append({'text': '[Status izin: sudah disetujui owner (Master), silakan buat file outbox yang diminta.]'})
+            status_pengirim = 'OWNER (Master)' if is_owner else 'NON-OWNER (bukan Master)'
             bagian_user.append({'text': (
                 f'Pengirim permintaan: {sender_name or sender_jid}\n'
+                f'Status pengirim: {status_pengirim}\n'
                 'Permintaan pengguna:\n'
                 + bungkus_data_tak_dipercaya('PROMPT_USER', prompt_text or '(lihat lampiran / pesan dikutip)', nonce)
             )})
 
+            level_pikir = self._tentukan_thinking_level(
+                prompt_text,
+                reply_context=reply_context,
+                ada_lampiran=bool(parts_inbox or url_prefetched),
+                mode_deep=mode_deep,
+            )
             contents = [{'role': 'user', 'parts': bagian_user}]
             system_prompt = self._bangun_system_prompt(chat_id, is_group, nonce=nonce)
             tools = self._deklarasi_tools()
             outbox_files = []
             teks_akhir = ''
+            hitung_search = 0
+            hitung_fetch = 0
 
             for _ in range(MAKS_LOOP_TOOL):
                 sisa_loop = tenggat_total - time.monotonic()
@@ -888,7 +965,7 @@ class AskEngine:
                         break
                     return {
                         'status': 'timeout',
-                        'teks': '⏱️ Permintaan /ask melewati batas waktu tunggu. Coba ringkas pertanyaan atau kirim ulang.',
+                        'teks': '⏱️ Permintaan melewati batas waktu tunggu. Coba ringkas pertanyaan atau kirim ulang.',
                         'outbox_files': outbox_files,
                     }
                 payload = {
@@ -897,7 +974,13 @@ class AskEngine:
                     'tools': tools,
                 }
                 try:
-                    data = self._panggil_gemini_raw(payload, timeout=max(5.0, sisa_loop), tenggat=tenggat_total)
+                    data = self._panggil_gemini_raw(
+                        payload,
+                        timeout=max(5.0, sisa_loop),
+                        tenggat=tenggat_total,
+                        thinking_level=level_pikir,
+                        mode_deep=mode_deep,
+                    )
                 except AskTimeout as e:
                     print(f'[ask] Timeout memanggil Gemini: {e}')
                     pesan_to = sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])
@@ -934,18 +1017,33 @@ class AskEngine:
                     nama_fn = str(fc.get('name') or '')
                     args = fc.get('args') or {}
                     if nama_fn == 'web_search':
-                        try:
-                            hasil_cari = self._panggil_web_search(str(args.get('query') or prompt_text), tenggat=tenggat_total)
-                            hasil_tool = {'result': bungkus_data_tak_dipercaya('HASIL_WEB_SEARCH', hasil_cari, nonce)}
-                        except Exception as e:
-                            hasil_tool = {'error': str(e)}
+                        q_cari = str(args.get('query') or prompt_text).strip()
+                        aman_q, alasan_q = validasi_argumen_tool('web_search', q_cari, rahasia_ekstra=[kunci_api])
+                        if not aman_q:
+                            hasil_tool = {'error': alasan_q}
+                        elif hitung_search >= MAKS_TOOL_SEARCH:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_SEARCH} pencarian web per permintaan tercapai.'}
+                        else:
+                            hitung_search += 1
+                            try:
+                                hasil_cari = self._panggil_web_search(q_cari, tenggat=tenggat_total)
+                                hasil_tool = {'result': bungkus_data_tak_dipercaya('HASIL_WEB_SEARCH', hasil_cari, nonce)}
+                            except Exception as e:
+                                hasil_tool = {'error': str(e)}
                     elif nama_fn == 'fetch_url':
+                        url_target = str(args.get('url') or '').strip()
+                        aman_u, alasan_u = validasi_argumen_tool('fetch_url', url_target, rahasia_ekstra=[kunci_api])
                         sisa_ft = tenggat_total - time.monotonic()
-                        if sisa_ft <= 5.0:
+                        if not aman_u:
+                            hasil_tool = {'error': alasan_u}
+                        elif hitung_fetch >= MAKS_TOOL_FETCH:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_FETCH} fetch URL per permintaan tercapai.'}
+                        elif sisa_ft <= 5.0:
                             hasil_tool = {'error': 'Sisa waktu tidak cukup untuk mengambil URL.'}
                         else:
+                            hitung_fetch += 1
                             try:
-                                isi_url = fetch_url(str(args.get('url') or ''), timeout=min(12.0, max(4.0, sisa_ft * 0.35)))
+                                isi_url = fetch_url(url_target, timeout=min(12.0, max(4.0, sisa_ft * 0.35)))
                                 hasil_tool = {'result': bungkus_data_tak_dipercaya('HASIL_FETCH_URL', isi_url, nonce)}
                             except Exception as e:
                                 hasil_tool = {'error': str(e)}
@@ -970,15 +1068,15 @@ class AskEngine:
                                 'output_format': ext_norm.lstrip('.'),
                                 'teks': (
                                     f'⏳ Pembuatan file *{fname}* untuk non-owner perlu persetujuan '
-                                    f'owner terlebih dahulu (Kode: *{kode}*).'
+                                    f'Master terlebih dahulu (Kode: *{kode}*).'
                                 ),
                                 'owner_dm': (
-                                    f'🛡️ *Persetujuan /ask Outbox ({kode})*\n'
+                                    f'🛡️ *Persetujuan Outbox Fairy ({kode})*\n'
                                     f'• Pengirim: {sender_name or sender_jid} ({sender_jid})\n'
                                     f'• Chat: {"Grup " + chat_id if is_group else "DM Pribadi"}\n'
                                     f'• File direncanakan: {fname}\n'
                                     f'• Permintaan: {prompt_text[:500]}\n\n'
-                                    f'Balas */setuju {kode}* atau */tolak {kode}*'
+                                    f'Reply pesan ini dengan *ok* / *tolak* (atau ketik */setuju {kode}* / */tolak {kode}*)'
                                 ),
                                 'outbox_files': [],
                             }
@@ -1019,9 +1117,19 @@ class AskEngine:
             if not teks_akhir and outbox_files:
                 teks_akhir = f'📎 File selesai dibuat: {", ".join(f["filename"] for f in outbox_files)}'
             teks_aman = sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=[kunci_api])
+            jawaban_final = teks_aman or 'Negatif. Saya belum memperoleh data yang cukup untuk menjawab.'
+
+            # Rekam percakapan DM & jawaban Fairy agar balasan lanjutan/reply selalu nyambung konteksnya
+            try:
+                if not is_group and prompt_text:
+                    self.db.rekam_pesan(chat_id, f'{req_id}_u', sender_jid, sender_name, prompt_text[:2000])
+                self.db.rekam_pesan(chat_id, f'{req_id}_ai', 'assistant:fairy', 'Fairy', jawaban_final[:2000])
+            except Exception:
+                pass
+
             return {
                 'status': 'ok',
-                'teks': teks_aman or 'Maaf, saya belum mendapat jawaban yang tepat.',
+                'teks': jawaban_final,
                 'outbox_files': outbox_files,
             }
         finally:

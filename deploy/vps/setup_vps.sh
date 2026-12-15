@@ -54,11 +54,11 @@ chmod -R g+rX,o-rwx /opt/botask-app
 if [[ ! -f /home/botask/agent/.env ]]; then
   ASK_TOKEN="$(openssl rand -hex 24)"
   cat > /home/botask/agent/.env <<EOF
-# Kredensial khusus worker /ask (user botask) - terpisah dari .env keuangan botwa
+# Kredensial khusus worker /ask (Fairy AI, user botask) - terpisah dari .env keuangan botwa
 ASK_GEMINI_API_KEY=
-ASK_GEMINI_MODEL=gemini-4-neon
-ASK_FALLBACK_AKTIF=false
-ASK_THINKING_LEVEL=medium
+ASK_GEMINI_MODEL=gemini-4-hydrogen
+ASK_FALLBACK_AKTIF=true
+ASK_THINKING_LEVEL=auto
 ASK_MAX_RETRIES=3
 ASK_TIMEOUT_DETIK=75
 ASK_RATE_LIMIT_MENIT=6
