@@ -1192,16 +1192,13 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_off['status'], 'disabled')
                 api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
 
-            # Verifikasi default harian: rantai 6 tingkat hingga seri Flash-Lite (kuota 10M TPM lebih lega saat 503)
+            # Verifikasi default harian: gemini-4-hydrogen -> langsung skip ke gemini-3.5-flash-lite -> gemini-3.1-flash-lite
             self.assertEqual(eng._model_utama(), 'gemini-4-hydrogen')
             self.assertTrue(eng._fallback_aktif())
             self.assertEqual(
                 eng._kandidat_model()[1],
                 [
                     'gemini-4-hydrogen',
-                    'gemini-3.8-flash',
-                    'gemini-3.6-flash',
-                    'gemini-3-flash-preview',
                     'gemini-3.5-flash-lite',
                     'gemini-3.1-flash-lite',
                 ],
@@ -1211,8 +1208,17 @@ class TestBotWA(unittest.TestCase):
                     eng._kandidat_model()[1],
                     ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
                 )
-            self.assertIn('Fairy', eng.baca_persona())
-            self.assertIn('Master', eng.baca_persona())
+            persona_teks = eng.baca_persona()
+            self.assertIn('Fairy', persona_teks)
+            self.assertIn('Master', persona_teks)
+            self.assertIn('FORMAT PENULISAN WHATSAPP', persona_teks)
+            self.assertNotIn('**Fairy**', persona_teks)
+
+            # Verifikasi konversi Markdown -> WhatsApp aman terhadap blok kode & inline code
+            self.assertEqual(
+                gemini_ask.konversi_markdown_ke_wa('### Judul\nIni **tebal**, __miring__, ~~coret~~, `**kode**`.\n```py\n# komentar\nx = a**b\n```'),
+                '*Judul*\nIni *tebal*, _miring_, ~coret~, `**kode**`.\n```py\n# komentar\nx = a**b\n```',
+            )
 
             class FakeResp:
                 def __init__(self, code, data, headers=None):
@@ -1224,32 +1230,32 @@ class TestBotWA(unittest.TestCase):
                 def json(self):
                     return self._data
 
-            # Rantai fallback lengkap: 5 model teratas 503 -> sukses di gemini-3.1-flash-lite (200 OK)
+            # Rantai fallback langsung: Hydrogen (503) -> 3.5 Flash-Lite (503) -> 3.1 Flash-Lite (200 OK)
             urutan_fb = []
             payload_fb = []
 
-            def fake_post_6_tingkat(url, **kwargs):
+            def fake_post_direct(url, **kwargs):
                 urutan_fb.append(url)
                 payload_fb.append(kwargs.get('json'))
                 if 'gemini-3.1-flash-lite' not in url:
                     return FakeResp(503, {'error': {'message': 'high demand'}})
-                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Afirmatif, Master. Berhasil dari 3.1 Flash-Lite.'}]}}]})
+                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': '### Status\nAfirmatif, **Master**. Berhasil dari 3.1 Flash-Lite.'}]}}]})
 
-            with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_6_tingkat):
+            with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_direct):
                 q_fb = eng.jawab_ask(
                     chat_id='dm1@s.whatsapp.net', is_group=False,
                     sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
-                    is_owner=True, prompt_text='tes fallback 6 tingkat',
+                    is_owner=True, prompt_text='tes fallback langsung',
                 )
                 self.assertEqual(q_fb['status'], 'ok')
-                self.assertIn('3.1 Flash-Lite', q_fb['teks'])
-                self.assertEqual(len(urutan_fb), 6)
+                self.assertIn('*Status*', q_fb['teks'])
+                self.assertIn('*Master*', q_fb['teks'])
+                self.assertNotIn('###', q_fb['teks'])
+                self.assertNotIn('**', q_fb['teks'])
+                self.assertEqual(len(urutan_fb), 3)
                 self.assertIn('gemini-4-hydrogen', urutan_fb[0])
-                self.assertIn('gemini-3.8-flash', urutan_fb[1])
-                self.assertIn('gemini-3.6-flash', urutan_fb[2])
-                self.assertIn('gemini-3-flash-preview', urutan_fb[3])
-                self.assertIn('gemini-3.5-flash-lite', urutan_fb[4])
-                self.assertIn('gemini-3.1-flash-lite', urutan_fb[5])
+                self.assertIn('gemini-3.5-flash-lite', urutan_fb[1])
+                self.assertIn('gemini-3.1-flash-lite', urutan_fb[2])
                 self.assertEqual(
                     payload_fb[0]['generationConfig']['thinkingConfig']['thinkingLevel'],
                     'medium',

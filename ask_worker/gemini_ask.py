@@ -39,23 +39,21 @@ from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default harian: Gemini 4 Hydrogen -> jatuh bertingkat hingga seri Flash-Lite (kuota 10M TPM jauh lebih lega saat 503)
-# (Catatan: gemini-3.7-flash -> 3.8-flash, gemini-3.5-flash -> 3.6-flash, gemini-2.5-flash -> 3.5-flash-lite)
+# Default harian: Gemini 4 Hydrogen -> langsung skip ke Gemini 3.5 Flash-Lite -> Gemini 3.1 Flash-Lite
+# (Catatan: gemini-3.5-flash sudah deprecated & otomatis di-route Google ke 3.6-flash; 3.5-flash-lite aktif & 10M TPM)
 GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
 GEMINI_FALLBACK_CADANGAN = (
     'gemini-4-hydrogen',
-    'gemini-3.8-flash',
-    'gemini-3.6-flash',
-    'gemini-3-flash-preview',
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
 )
-# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke seluruh rantai harian
+# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke rantai harian
 GEMINI_DEEP_CADANGAN = ('gemini-4-neon',) + GEMINI_FALLBACK_CADANGAN
 _STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 _JEDA_BACKOFF_DASAR = (2.0, 5.0, 10.0, 15.0, 20.0)
 _LEVEL_THINKING_SAH = ('low', 'medium', 'high', 'xhigh', 'default', 'auto', 'off')
 _PERSONA_LAMA_PREFIX = 'Kamu adalah asisten AI cerdas yang ramah, tanggap, jujur, dan sedikit jenaka'
+_PERSONA_FAIRY_LAMA_PREFIX = 'Kamu adalah **Fairy** — AI serba guna Tipe III'
 
 MAKS_INBOX_BYTE = 15 * 1024 * 1024  # 15 MB
 MAKS_FILE_INBOX = 3
@@ -121,6 +119,30 @@ def _deteksi_mode_deep(prompt_text):
     if m and m.group(1).strip():
         return True, m.group(1).strip()
     return False, teks
+
+
+_POLA_BLOK_KODE_WA = re.compile(r'(```[\s\S]*?```|`[^`\n]+`)')
+_POLA_HEADER_MD = re.compile(r'(?m)^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$')
+_POLA_BOLD_MD = re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*')
+_POLA_ITALIC_UU = re.compile(r'__(?=\S)(.+?)(?<=\S)__')
+_POLA_STRIKE_MD = re.compile(r'~~(?=\S)(.+?)(?<=\S)~~')
+
+
+def konversi_markdown_ke_wa(teks):
+    """Konversi sisa Markdown (### header, **bold**, __italic__, ~~strike~~) ke format native WhatsApp tanpa menyentuh blok kode."""
+    if not teks:
+        return teks
+    potongan = _POLA_BLOK_KODE_WA.split(teks)
+    for i in range(0, len(potongan), 2):
+        seg = potongan[i]
+        if not seg:
+            continue
+        seg = _POLA_HEADER_MD.sub(lambda m: f"*{m.group(1).strip().strip('*').strip()}*", seg)
+        seg = _POLA_BOLD_MD.sub(r'*\1*', seg)
+        seg = _POLA_ITALIC_UU.sub(r'_\1_', seg)
+        seg = _POLA_STRIKE_MD.sub(r'~\1~', seg)
+        potongan[i] = seg
+    return ''.join(potongan)
 
 
 def _deteksi_niat_output_nonteks(prompt_text):
@@ -296,8 +318,13 @@ class AskEngine:
                     isi_lama = f.read().strip()
             except OSError:
                 isi_lama = ''
-            # Migrasi otomatis persona bawaan lama (belum di-custom) ke persona Fairy baru
-            if not (isi_lama.startswith(_PERSONA_LAMA_PREFIX) and len(isi_lama) < 900):
+            # Migrasi otomatis persona bawaan lama (belum di-custom) ke persona Fairy terbaru
+            adalah_lama = isi_lama.startswith(_PERSONA_LAMA_PREFIX) and len(isi_lama) < 900
+            adalah_fairy_lama = (
+                isi_lama.startswith(_PERSONA_FAIRY_LAMA_PREFIX)
+                and 'FORMAT PENULISAN WHATSAPP' not in isi_lama
+            )
+            if not (adalah_lama or adalah_fairy_lama):
                 return
         isi = self._baca_template_default()
         tmp = self.persona_file + '.tmp'
@@ -454,7 +481,7 @@ class AskEngine:
                 msg = resp.text[:160]
             raise AskAIGagal(f'Gemini API error {resp.status_code} ({model}): {msg}')
 
-        # Mode FALLBACK (default): hydrogen -> 3.8-flash -> 3.6-flash -> 3-flash-preview -> 3.5-flash-lite -> 3.1-flash-lite
+        # Mode FALLBACK (default): gemini-4-hydrogen -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite
         # Jika semua kandidat sementara sibuk (503/429) & sisa waktu cukup, ulang 1 ronde setelah backoff + jitter
         utama, kandidat = self._kandidat_model(mode_deep=mode_deep)
         resp = None
@@ -1139,7 +1166,9 @@ class AskEngine:
 
             if not teks_akhir and outbox_files:
                 teks_akhir = f'📎 File selesai dibuat: {", ".join(f["filename"] for f in outbox_files)}'
-            teks_aman = sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=[kunci_api])
+            teks_aman = konversi_markdown_ke_wa(
+                sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=[kunci_api])
+            )
             jawaban_final = teks_aman or 'Negatif. Saya belum memperoleh data yang cukup untuk menjawab.'
 
             # Rekam percakapan DM & jawaban Fairy agar balasan lanjutan/reply selalu nyambung konteksnya
