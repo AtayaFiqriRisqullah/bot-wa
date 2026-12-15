@@ -1184,8 +1184,8 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_off['status'], 'disabled')
                 api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
 
-            # Verifikasi default gemini-4-hydrogen, fallback 503, dan tidak melempar HTTP 500 saat semua sibuk
-            self.assertEqual(eng._model_utama(), 'gemini-4-hydrogen')
+            # Verifikasi default gemini-4-neon, fallback 503 ke gemini-4-hydrogen, dan tidak melempar HTTP 500
+            self.assertEqual(eng._model_utama(), 'gemini-4-neon')
             urutan_dipanggil = []
 
             class FakeResp:
@@ -1199,7 +1199,7 @@ class TestBotWA(unittest.TestCase):
 
             def fake_post_503_lalu_ok(url, **kwargs):
                 urutan_dipanggil.append(url)
-                if 'gemini-4-hydrogen' in url:
+                if 'gemini-4-neon' in url:
                     return FakeResp(503, {'error': {'message': 'high demand'}})
                 return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Berhasil dari cadangan!'}]}}]})
 
@@ -1211,8 +1211,8 @@ class TestBotWA(unittest.TestCase):
                 )
                 self.assertEqual(q_fb['status'], 'ok')
                 self.assertIn('Berhasil dari cadangan', q_fb['teks'])
+                self.assertTrue(any('gemini-4-neon' in u for u in urutan_dipanggil))
                 self.assertTrue(any('gemini-4-hydrogen' in u for u in urutan_dipanggil))
-                self.assertTrue(any('gemini-3.5-flash-lite' in u for u in urutan_dipanggil))
 
             # Jika semua model tetap 503 -> kembalikan status 'error' ramah (BUKAN HTTP 500 crash)
             with patch.object(gemini_ask.time, 'sleep', return_value=None), \

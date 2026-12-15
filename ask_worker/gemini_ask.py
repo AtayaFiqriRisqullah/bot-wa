@@ -26,13 +26,14 @@ from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default /ask memakai Gemini 4 Hydrogen (tersedia di free tier; ganti via ASK_GEMINI_MODEL=gemini-4-neon untuk paid tier)
-GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
+# Default /ask memakai Gemini 4 Neon dengan fallback otomatis ke Gemini 4 Hydrogen & Flash
+GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-neon'
 GEMINI_FALLBACK_CADANGAN = (
+    'gemini-4-neon',
     'gemini-4-hydrogen',
-    'gemini-3.5-flash-lite',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
+    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
     'gemini-2.5-flash-lite',
 )
@@ -243,6 +244,8 @@ class AskEngine:
                 if resp.status_code in (400, 403) and masih_ada:
                     isi_err = (resp.text or '').lower()
                     if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
+                        if ronde == 0 and idx == 0:
+                            utama_404 = True
                         print(f'[ask] Model {model} tidak tersedia untuk tier akun ({resp.status_code}), mencoba {urutan[idx + 1]}')
                         continue
                 break
