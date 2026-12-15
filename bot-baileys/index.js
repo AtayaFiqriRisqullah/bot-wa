@@ -671,7 +671,7 @@ async function connectToWhatsApp() {
             jadwalkanReconnect();
         } else if (connection === 'open') {
             percobaanReconnect = 0;
-            console.log('✅ Bot WhatsApp Baileys berhasil terhubung!');
+            console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'})`);
             mulaiPenjadwalPengingat(sock);
         }
     });
@@ -847,7 +847,7 @@ async function connectToWhatsApp() {
                     if (!promptAsk && !inboxFiles.length && !quotedText) {
                         await sock.sendMessage(
                             from,
-                            { text: 'Afirmatif. Kirim pertanyaan, lampiran, atau balas pesan saya untuk mulai berbicara dengan Fairy.' },
+                            { text: 'Kirim pesan, foto, voice note, atau dokumen untuk mulai mengobrol.' },
                             { quoted: msg }
                         );
                         return;
@@ -884,7 +884,7 @@ async function connectToWhatsApp() {
                         console.error('[Ask Error]', errAsk.message);
                         const pesanGagal = errAsk?.name === 'AbortError'
                             ? '⏱️ Permintaan melewati batas waktu tunggu. Coba kirim ulang atau ringkas pertanyaanmu.'
-                            : '⚠️ Sistem Fairy sedang mengalami gangguan sementara. Coba lagi sebentar.';
+                            : '⚠️ Sistem AI sedang mengalami gangguan sementara. Coba lagi sebentar.';
                         await sock.sendMessage(from, { text: pesanGagal }, { quoted: msg });
                     } finally {
                         const sisaAktif = (sedangAskPerChat.get(from) || 1) - 1;
@@ -1015,49 +1015,27 @@ async function connectToWhatsApp() {
                     continue;
                 }
 
-                // 3. Pemicu langsung Fairy AI tanpa perlu ketik /ask:
-                //    - Eksplisit /ask atau @tag bot
-                //    - Di GRUP: reply langsung pesan bot sebelumnya
-                //    - Di DM Owner: prefix mode deep ("! ..."), dokumen inbox, atau foto dengan caption pertanyaan
-                //    - Di DM Non-Owner: langsung jawab chat DM (tanpa akses keuangan owner)
+                // 3. Mode AI-First Terpadu:
+                //    - Di DM (Owner maupun Non-Owner): seluruh teks (termasuk /saldo, /out, !deep), foto (struk/pertanyaan),
+                //      voice note, dan dokumen langsung masuk ke AI tunggal tanpa parser/scanner terpisah.
+                //    - Di GRUP: dipicu saat /ask, @tag bot, atau reply pesan bot sebelumnya.
+                const adaKontenAi = Boolean(
+                    teks ||
+                    isiPesan.imageMessage ||
+                    isiPesan.documentMessage ||
+                    isiPesan.audioMessage ||
+                    quotedText
+                );
                 const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
-                const isDeepOwnerDm = !isGroup && isOwner && /^!(?:deep|pro)?\s+\S/i.test(tanpaTagAwal);
-                const isDokumenDm = !isGroup && Boolean(isiPesan.documentMessage);
-                const isFotoTanyaDm = !isGroup && Boolean(isiPesan.imageMessage) && (!isOwner || apakahCaptionUntukAsk(isiPesan.imageMessage.caption || ''));
-                const isDmNonOwner = !isGroup && !isOwner && Boolean(teks || isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage);
-                const isTriggerGrup = isGroup && (taggedBot || replyKeBot);
+                const isTriggerGrup = isGroup && (taggedBot || replyKeBot || isAskSlash);
+                const isTriggerDm = !isGroup && adaKontenAi;
 
-                if (isAskSlash || taggedBot || isTriggerGrup || isDeepOwnerDm || isDokumenDm || isFotoTanyaDm || isDmNonOwner) {
+                if (isTriggerDm || isTriggerGrup) {
                     await jalaniAsk();
-                    continue;
                 }
 
-                // Mode AI-first untuk DM Owner: hanya cek apakah ada draft konfirmasi struk/VN yang menunggu jawaban ("ya"/"batal");
-                // seluruh teks lainnya (obrolan natural, permintaan aksi, maupun command non-admin) langsung masuk ke AI tunggal!
-                if (!isGroup && isOwner && !isiPesan.imageMessage && !isiPesan.audioMessage && teks) {
-                    try {
-                        const response = await fetchDenganTimeout(`${API_URL}/proses`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ teks, pengirim: from, mode_dm_ask: true, is_owner: true })
-                        }, 45000);
-                        const data = await response.json();
-                        if (data.teruskan_ke_ask) {
-                            await jalaniAsk(bersihkanPemicuAsk(teks, sock));
-                        } else {
-                            await kirimBalasan(sock, from, data);
-                        }
-                    } catch (error) {
-                        console.error('Gagal menghubungi API Python:', error.message);
-                        if (error?.name === 'AbortError') {
-                            await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
-                        }
-                    }
-                    continue;
-                }
-
-                // Di grup saat mode AI-first aktif, jangan jatuh ke commandset legacy agar tidak tumpang tindih
-                if (isGroup) continue;
+                // Saat AI-First aktif, JANGAN pernah jatuh ke jalur commandset legacy ("Pesan tidak dikenali")
+                continue;
             }
 
             if (!apakahDiizinkan(msg)) {

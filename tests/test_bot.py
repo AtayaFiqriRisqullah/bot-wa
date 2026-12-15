@@ -1260,7 +1260,7 @@ class TestBotWA(unittest.TestCase):
                 )
                 # Percakapan DM + jawaban bot terekam otomatis di MemoriDB untuk konteks lanjutan
                 konteks_dm = eng.db.ambil_konteks_chat('dm1@s.whatsapp.net')
-                self.assertTrue(any(m['sender_name'] == 'Fairy' for m in konteks_dm['recent']))
+                self.assertTrue(any(m['sender_name'] == 'Asisten' for m in konteks_dm['recent']))
 
             # Mode deep owner ("! ...") mencoba gemini-4-neon (thinkingLevel=high) -> fallback ke hydrogen (high)
             urutan_deep = []
@@ -1670,13 +1670,16 @@ class TestBotWA(unittest.TestCase):
                 self.assertNotIn('read_project_file', nama_tools_tamu)
 
                 sp_owner = eng._bangun_system_prompt('dm1@s.whatsapp.net', False, is_owner=True)
+                sp_owner_grup = eng._bangun_system_prompt('grup1@g.us', True, is_owner=True)
                 sp_tamu = eng._bangun_system_prompt('dm2@s.whatsapp.net', False, is_owner=False)
                 self.assertIn('list_project_files', sp_owner)
-                self.assertIn('/gmail', sp_owner)
+                self.assertIn('gmail_bank', sp_owner)
+                self.assertNotIn('list_project_files', sp_owner_grup)
+                self.assertNotIn('gmail_bank', sp_owner_grup)
                 self.assertNotIn('list_project_files', sp_tamu)
-                self.assertNotIn('/gmail', sp_tamu)
+                self.assertNotIn('gmail_bank', sp_tamu)
 
-                # Simulasikan Owner memanggil tool read_project_file via Fairy AI
+                # Simulasikan Owner memanggil tool read_project_file di DM
                 langkah_owner = {'n': 0}
 
                 def fake_owner_proj(payload, **kwargs):
@@ -1693,7 +1696,7 @@ class TestBotWA(unittest.TestCase):
                     resp_part = payload['contents'][-1]['parts'][0]['functionResponse']['response']
                     self.assertIn('perintah_cuaca', resp_part['result'])
                     self.assertNotIn('AIzaSyDummySecretValue', resp_part['result'])
-                    return {'candidates': [{'content': {'parts': [{'text': 'Afirmatif, Master. File otak.py memuat perintah_cuaca.'}]}}]}
+                    return {'candidates': [{'content': {'parts': [{'text': 'File otak.py memuat perintah_cuaca.'}]}}]}
 
                 with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_owner_proj):
                     res_o = eng.jawab_ask(
@@ -1718,8 +1721,8 @@ class TestBotWA(unittest.TestCase):
                             }]
                         }
                     resp_part = payload['contents'][-1]['parts'][0]['functionResponse']['response']
-                    self.assertIn('hanya diizinkan untuk Master', resp_part.get('error', ''))
-                    return {'candidates': [{'content': {'parts': [{'text': 'Negatif. Akses kode hanya untuk Master.'}]}}]}
+                    self.assertIn('hanya diizinkan untuk Owner', resp_part.get('error', ''))
+                    return {'candidates': [{'content': {'parts': [{'text': 'Akses kode hanya untuk Owner.'}]}}]}
 
                 with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_tamu_proj):
                     res_t = eng.jawab_ask(
@@ -1728,7 +1731,7 @@ class TestBotWA(unittest.TestCase):
                         is_owner=False, prompt_text='coba baca kode bot ini',
                     )
                     self.assertEqual(res_t['status'], 'ok')
-                    self.assertIn('Master', res_t['teks'])
+                    self.assertIn('Owner', res_t['teks'])
 
         # 3. /bantuan & pembatasan perintah Owner vs Non-Owner pada otak.py dan api_lokal.py
         help_owner = api_lokal.proses(api_lokal.PesanMasuk(teks='/bantuan', is_owner=True))['balasan']
@@ -1737,7 +1740,8 @@ class TestBotWA(unittest.TestCase):
         self.assertEqual(help_tamu, help_tamu_alias)
         self.assertIn('Mode AI Terpadu', help_owner)
         self.assertIn('Keuangan & Bank', help_owner)
-        self.assertIn('Kontrol Musik PC', help_owner)
+        self.assertIn('Privasi Grup', help_owner)
+        self.assertIn('Konfirmasi Aman', help_owner)
         self.assertIn('/ask on|off', help_owner)
         self.assertIn('Panduan Penggunaan Bot AI', help_tamu)
         self.assertNotIn('/out', help_tamu)
@@ -1750,135 +1754,255 @@ class TestBotWA(unittest.TestCase):
             res_priv = api_lokal.proses(api_lokal.PesanMasuk(teks=cmd_privat, is_owner=False))
             self.assertIn('khusus untuk Owner', res_priv['balasan'])
 
-    def test_ask_run_slash_command(self):
+    def test_structured_ai_tools_privasi_dan_konfirmasi(self):
         import tempfile
         from fastapi import HTTPException
-        from ask_worker import gemini_ask, server as ask_srv
+        from ask_worker import bot_tools, gemini_ask, server as ask_srv
 
-        # 1. Validasi argumen run_slash_command
-        self.assertTrue(gemini_ask._validasi_perintah_slash('/saldo')[0])
-        self.assertTrue(gemini_ask._validasi_perintah_slash('/qris mandiri 18rb kopi')[0])
-        for buruk in ('', 'saldo', '/saldo\n/undo', '/ask halo', '/setuju A1', '/tolak A1', '/clear 2', '/persona reset', '/saldo secret-key-999'):
-            ok_v, _ = gemini_ask._validasi_perintah_slash(buruk, rahasia_ekstra=['secret-key-999'])
-            self.assertFalse(ok_v, f'Seharusnya ditolak: {buruk}')
+        # 0. Default ASK_AKTIF di config adalah True (mode AI-First terpadu)
+        self.assertTrue(config.ASK_AKTIF)
+
+        # 1. Uji kompilator & normalisasi Structured AI Tools (anti salah format seperti '/cuaca besok')
+        self.assertEqual(bot_tools.bersihkan_lokasi_cuaca('besok'), '')
+        self.assertEqual(bot_tools.bersihkan_lokasi_cuaca('hari ini pagi'), '')
+        self.assertEqual(bot_tools.bersihkan_lokasi_cuaca('besok di Bandung'), 'Bandung')
+        self.assertEqual(bot_tools.bersihkan_lokasi_cuaca('Pandowoharjo, Sleman, DI Yogyakarta'), 'Pandowoharjo, Sleman, DI Yogyakarta')
+        self.assertEqual(bot_tools.bersihkan_lokasi_cuaca('-7.79, 110.37'), '-7.79, 110.37')
+
+        self.assertEqual(bot_tools.kompilasi_tool_bot('cuaca', {'aksi': 'cek', 'lokasi': 'besok'})[:2], ('/cuaca', False))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('cuaca', {'aksi': 'cek', 'lokasi': 'Bandung'})[:2], ('/cuaca Bandung', False))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('cuaca', {'aksi': 'set_lokasi', 'lokasi': 'Pandowoharjo, Sleman'})[:2], ('/cuaca set Pandowoharjo, Sleman', False))
+        self.assertEqual(
+            bot_tools.kompilasi_tool_bot('keuangan_catat', {
+                'aksi': 'pengeluaran', 'nominal': 18000, 'metode': 'qris_mandiri',
+                'kategori': 'makan', 'keterangan': 'kopi susu', 'tanggal': '2026-11-14',
+            })[:2],
+            ('/qris mandiri 14/11 18000 jajan kopi susu', False),
+        )
+        # Tanpa kategori eksplisit, keterangan berawalan alias kategori ("makan siang") tetap utuh
+        cmd_makan, risiko_makan, _ = bot_tools.kompilasi_tool_bot('keuangan_catat', {
+            'aksi': 'pengeluaran', 'nominal': 20000, 'keterangan': 'makan siang', 'tanggal': '2026-11-10',
+        })
+        self.assertEqual((cmd_makan, risiko_makan), ('/out 10/11 20000 jajan makan siang', False))
+        # Verifikasi parser otak.py benar-benar menerima tanggal DD/MM dan menjaga "makan siang" utuh
+        res_makan = otak.proses_pesan(cmd_makan)
+        self.assertIn('Jajan: makan siang Rp20.000', res_makan)
+        # Aksi berisiko wajib ditandai berisiko=True
+        self.assertEqual(
+            bot_tools.kompilasi_tool_bot('keuangan_catat', {
+                'aksi': 'transfer', 'dompet_asal': 'bni', 'dompet_tujuan': 'mandiri', 'nominal': 200000,
+            })[:2],
+            ('/transfer bni mandiri 200000', True),
+        )
+        self.assertEqual(bot_tools.kompilasi_tool_bot('keuangan_catat', {'aksi': 'undo'})[:2], ('/undo', True))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('keuangan_catat', {'aksi': 'tarik', 'dompet_asal': 'mandiri', 'nominal': 100000})[:2], ('/tarik mandiri 100000', True))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('keuangan_pengaturan', {'bagian': 'batas', 'aksi': 'hapus', 'kategori': 'jajan'})[:2], ('/batas hapus jajan', True))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('jadwal_tugas', {'bagian': 'deadline', 'aksi': 'tambah', 'judul': 'Setup VPS', 'tanggal': 'besok'})[:2], ('/deadline Setup VPS besok 23:59', False))
+        self.assertEqual(bot_tools.kompilasi_tool_bot('jadwal_tugas', {'bagian': 'deadline', 'aksi': 'tambah', 'judul': 'hapus cache lama', 'tanggal': 'besok'})[:2], ('/deadline Tugas hapus cache lama besok 23:59', False))
+        cmd_todo, risiko_todo, _ = bot_tools.kompilasi_tool_bot('jadwal_tugas', {'bagian': 'todo', 'aksi': 'tambah', 'judul': 'Kumpul DML', 'tanggal': 'jumat', 'jam': '15:00'})
+        self.assertFalse(risiko_todo)
+        self.assertRegex(cmd_todo, r'^/todo \d{2}/\d{2} 15:00 Kumpul DML$')
+        self.assertEqual(bot_tools.kompilasi_tool_bot('musik_pc', {'aksi': 'play', 'query': 'lofi chill', 'player': 'spotify'})[:2], ('/play spotify:lofi chill', False))
+        # Morgana tambah wajib memberi arahan jelas ke deadline/ingatkan
+        with self.assertRaises(ValueError):
+            bot_tools.kompilasi_tool_bot('jadwal_tugas', {'bagian': 'morgana', 'aksi': 'tambah', 'judul': 'Setup VPS'})
 
         with tempfile.TemporaryDirectory() as data_tmp:
-            eng = gemini_ask.AskEngine(data_dir=data_tmp, api_key='KEY_UJI_SLASH_99')
-            tools_owner = [d['name'] for d in eng._deklarasi_tools(is_owner=True)[0]['function_declarations']]
-            tools_tamu = [d['name'] for d in eng._deklarasi_tools(is_owner=False)[0]['function_declarations']]
-            self.assertIn('run_slash_command', tools_owner)
-            self.assertNotIn('run_slash_command', tools_tamu)
+            eng = gemini_ask.AskEngine(data_dir=data_tmp, api_key='KEY_UJI_STRUCT_99')
 
-            # 2. End-to-end via api_lokal.ask_query (mode local -> otomatis pasang _eksekusi_slash_lokal ke otak.py)
+            # 2. Matriks visibilitas tool: Owner DM vs Owner Grup vs Non-Owner
+            t_dm_owner = {d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=False)[0]['function_declarations']}
+            t_grup_owner = {d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=True)[0]['function_declarations']}
+            t_tamu = {d['name'] for d in eng._deklarasi_tools(is_owner=False, is_group=False)[0]['function_declarations']}
+
+            for priv in ('keuangan_catat', 'keuangan_laporan', 'keuangan_pengaturan', 'gmail_bank', 'jadwal_tugas', 'catatan', 'read_project_file'):
+                self.assertIn(priv, t_dm_owner)
+                self.assertNotIn(priv, t_grup_owner)
+                self.assertNotIn(priv, t_tamu)
+            for aman_o in ('cuaca', 'musik_pc'):
+                self.assertIn(aman_o, t_dm_owner)
+                self.assertIn(aman_o, t_grup_owner)
+                self.assertNotIn(aman_o, t_tamu)
+
+            # 3. End-to-end DM Owner via api_lokal.ask_query (keuangan_catat + keuangan_laporan nyata ke otak.py)
             ask_srv.set_engine(eng)
             langkah = {'n': 0}
 
-            def fake_gemini_slash(payload, **kwargs):
+            def fake_gemini_structured(payload, **kwargs):
                 langkah['n'] += 1
                 if langkah['n'] == 1:
                     return {
                         'candidates': [{
                             'content': {
                                 'parts': [
-                                    {'functionCall': {'name': 'run_slash_command', 'args': {'command': '/out 15rb kopi'}}},
-                                    {'functionCall': {'name': 'run_slash_command', 'args': {'command': '/saldo'}}},
+                                    {'functionCall': {'name': 'keuangan_catat', 'args': {'aksi': 'pengeluaran', 'nominal': 15000, 'keterangan': 'kopi'}}},
+                                    {'functionCall': {'name': 'keuangan_laporan', 'args': {'jenis': 'saldo'}}},
                                 ]
                             }
                         }]
                     }
-                # Verifikasi kedua hasil command nyata dari otak.py masuk ke respons tool
                 resps = [p['functionResponse']['response'] for p in payload['contents'][-1]['parts']]
                 self.assertIn('kopi Rp15.000', resps[0]['result'])
                 self.assertIn('Saldo', resps[1]['result'])
                 return {'candidates': [{'content': {'parts': [{'text': 'Udah aku catat kopi 15rb dan cek saldomu ya.'}]}}]}
 
             with patch.object(config, 'ASK_WORKER_URL', 'local'), \
-                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_slash):
+                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_structured):
                 res_o = api_lokal.ask_query(api_lokal.AskQueryBody(
-                    chat_id='628123@s.whatsapp.net',
-                    is_group=False,
-                    sender_jid='628123@s.whatsapp.net',
-                    sender_name='Owner',
-                    is_owner=True,
-                    prompt_text='catat kopi 15rb terus cek saldo',
+                    chat_id='628123@s.whatsapp.net', is_group=False,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='catat kopi 15rb terus cek saldo',
                 ))
                 self.assertEqual(res_o['status'], 'ok')
                 self.assertIn('15rb', res_o['teks'])
-                # Pastikan benar-benar tercatat di riwayat transaksi
                 self.assertIn('kopi', otak.proses_pesan('/riwayat').lower())
 
-            # 3. Command yang menghasilkan gambar (/grafik) otomatis melampirkan PNG ke outbox_files
+            # 4. Konfirmasi 2 langkah untuk aksi berisiko (transfer & undo)
+            # 4a. Turn 1: transfer -> TIDAK langsung dieksekusi, mengembalikan needs_confirmation=True
+            saldo_bni_awal = self.sheet_nov.hitung_rumus()['BNI']
+            step_tr1 = {'n': 0}
+
+            def fake_tr_turn1(payload, **kwargs):
+                step_tr1['n'] += 1
+                if step_tr1['n'] == 1:
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'keuangan_catat', 'args': {'aksi': 'transfer', 'dompet_asal': 'bni', 'dompet_tujuan': 'mandiri', 'nominal': 200000}}}]}}]}
+                resp_tr = payload['contents'][-1]['parts'][0]['functionResponse']['response']
+                self.assertTrue(resp_tr.get('needs_confirmation'))
+                self.assertIn('Rp200.000', resp_tr.get('ringkasan', ''))
+                return {'candidates': [{'content': {'parts': [{'text': 'Konfirmasi dulu ya: transfer Rp200.000 dari BNI ke Mandiri?'}]}}]}
+
+            with patch.object(config, 'ASK_WORKER_URL', 'local'), \
+                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_tr_turn1):
+                res_tr1 = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='628123@s.whatsapp.net', is_group=False,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='transfer 200rb dari bni ke mandiri',
+                ))
+                self.assertEqual(res_tr1['status'], 'ok')
+                # Saldo BNI belum berubah sebelum dikonfirmasi!
+                self.assertEqual(self.sheet_nov.hitung_rumus()['BNI'], saldo_bni_awal)
+
+            # 4b. Turn 2: Owner menyetujui -> tool konfirmasi_aksi_tertunda tersedia & mengeksekusi transfer nyata
+            step_tr2 = {'n': 0}
+
+            def fake_tr_turn2(payload, **kwargs):
+                step_tr2['n'] += 1
+                nama_t = {d['name'] for d in payload['tools'][0]['function_declarations']}
+                self.assertIn('konfirmasi_aksi_tertunda', nama_t)
+                if step_tr2['n'] == 1:
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'konfirmasi_aksi_tertunda', 'args': {'setuju': True}}}]}}]}
+                resp_ok = payload['contents'][-1]['parts'][0]['functionResponse']['response']
+                self.assertIn('200.000', resp_ok['result'])
+                return {'candidates': [{'content': {'parts': [{'text': 'Transfer Rp200.000 BNI ke Mandiri sudah beres.'}]}}]}
+
+            with patch.object(config, 'ASK_WORKER_URL', 'local'), \
+                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_tr_turn2):
+                res_tr2 = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='628123@s.whatsapp.net', is_group=False,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='ya lanjut',
+                ))
+                self.assertEqual(res_tr2['status'], 'ok')
+                self.assertEqual(self.sheet_nov.hitung_rumus()['BNI'], saldo_bni_awal - 200000)
+                # Pending action sudah dibersihkan
+                self.assertIsNone(eng._ambil_aksi_tertunda('628123@s.whatsapp.net'))
+
+            # 4c. Undo -> dibatalkan lewat konfirmasi_aksi_tertunda(setuju=False) -> saldo tidak berubah
+            eng._simpan_aksi_tertunda('628123@s.whatsapp.net', '/undo', 'Batalkan transaksi terakhir')
+            step_btl = {'n': 0}
+
+            def fake_batal(payload, **kwargs):
+                step_btl['n'] += 1
+                if step_btl['n'] == 1:
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'konfirmasi_aksi_tertunda', 'args': {'setuju': False}}}]}}]}
+                self.assertIn('dibatalkan', payload['contents'][-1]['parts'][0]['functionResponse']['response']['result'])
+                return {'candidates': [{'content': {'parts': [{'text': 'Oke, undo dibatalkan.'}]}}]}
+
+            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_batal):
+                res_btl = eng.jawab_ask(
+                    chat_id='628123@s.whatsapp.net', is_group=False,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='gajadi batal',
+                )
+                self.assertIn('dibatalkan', res_btl['teks'].lower())
+                self.assertIsNone(eng._ambil_aksi_tertunda('628123@s.whatsapp.net'))
+
+            # 5. Grafik (gambar PNG) otomatis dilampirkan ke outbox_files
             langkah_g = {'n': 0}
-
-            def fake_exec_grafik(cmd, pengirim, is_owner):
-                return {'teks': 'Grafik bulan ini siap.', 'gambar_base64': 'iVBORw0KGgo=', 'caption': 'Grafik Desember'}
-
-            eng.set_slash_executor(fake_exec_grafik)
+            eng.set_slash_executor(lambda cmd, pengirim, is_owner: {'teks': 'Grafik siap.', 'gambar_base64': 'iVBORw0KGgo=', 'caption': 'Grafik'})
 
             def fake_gemini_grafik(payload, **kwargs):
                 langkah_g['n'] += 1
                 if langkah_g['n'] == 1:
-                    return {
-                        'candidates': [{
-                            'content': {
-                                'parts': [{'functionCall': {'name': 'run_slash_command', 'args': {'command': '/grafik'}}}]
-                            }
-                        }]
-                    }
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'keuangan_laporan', 'args': {'jenis': 'grafik'}}}]}}]}
                 return {'candidates': [{'content': {'parts': [{'text': 'Ini grafik bulan ini ya.'}]}}]}
 
             with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_grafik):
                 res_g = eng.jawab_ask(
                     chat_id='628123@s.whatsapp.net', is_group=False,
                     sender_jid='628123@s.whatsapp.net', sender_name='Owner',
-                    is_owner=True, prompt_text='kasih lihat grafik pengeluaran bulan ini',
+                    is_owner=True, prompt_text='lihat grafik',
                 )
-                self.assertEqual(res_g['status'], 'ok')
                 self.assertEqual(len(res_g['outbox_files']), 1)
                 self.assertEqual(res_g['outbox_files'][0]['mime_type'], 'image/png')
-                self.assertEqual(res_g['outbox_files'][0]['data_base64'], 'iVBORw0KGgo=')
 
-            # 4. Layer-2 Hard Gate: Non-owner tidak boleh eksekusi run_slash_command meski model memanggilnya
-            dipanggil_tamu = []
-            eng.set_slash_executor(lambda cmd, pengirim, is_owner: dipanggil_tamu.append(cmd) or {'teks': 'BAHAYA'})
-            langkah_t = {'n': 0}
+            # 6. Layer-2 Hard Gate: Owner di GRUP tidak boleh akses fungsi privat; Non-Owner tidak boleh akses cuaca/keuangan
+            dipanggil_blok = []
+            eng.set_slash_executor(lambda cmd, pengirim, is_owner: dipanggil_blok.append(cmd) or {'teks': 'OK'})
 
-            def fake_gemini_tamu(payload, **kwargs):
-                langkah_t['n'] += 1
-                if langkah_t['n'] == 1:
-                    return {
-                        'candidates': [{
-                            'content': {
-                                'parts': [{'functionCall': {'name': 'run_slash_command', 'args': {'command': '/saldo'}}}]
-                            }
-                        }]
-                    }
-                err_msg = payload['contents'][-1]['parts'][0]['functionResponse']['response'].get('error', '')
-                self.assertIn('hanya diizinkan untuk Owner', err_msg)
-                return {'candidates': [{'content': {'parts': [{'text': 'Maaf, perintah itu khusus Owner.'}]}}]}
+            step_grp = {'n': 0}
 
-            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_tamu):
-                res_t = eng.jawab_ask(
+            def fake_grup_priv(payload, **kwargs):
+                step_grp['n'] += 1
+                if step_grp['n'] == 1:
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'keuangan_laporan', 'args': {'jenis': 'saldo'}}}]}}]}
+                err_g = payload['contents'][-1]['parts'][0]['functionResponse']['response'].get('error', '')
+                self.assertIn('DM pribadi', err_g)
+                return {'candidates': [{'content': {'parts': [{'text': 'Tanya saldo lewat DM pribadi ya.'}]}}]}
+
+            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_grup_priv):
+                res_grp = eng.jawab_ask(
+                    chat_id='grup99@g.us', is_group=True,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='cek saldo dong',
+                )
+                self.assertEqual(res_grp['status'], 'ok')
+                self.assertEqual(dipanggil_blok, [])
+
+            step_tamu = {'n': 0}
+
+            def fake_tamu_cuaca(payload, **kwargs):
+                step_tamu['n'] += 1
+                if step_tamu['n'] == 1:
+                    return {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'cuaca', 'args': {'aksi': 'cek'}}}]}}]}
+                err_t = payload['contents'][-1]['parts'][0]['functionResponse']['response'].get('error', '')
+                self.assertIn('hanya diizinkan untuk Owner', err_t)
+                return {'candidates': [{'content': {'parts': [{'text': 'Khusus Owner.'}]}}]}
+
+            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_tamu_cuaca):
+                eng.jawab_ask(
                     chat_id='628999@s.whatsapp.net', is_group=False,
                     sender_jid='628999@s.whatsapp.net', sender_name='Budi',
-                    is_owner=False, prompt_text='cek saldo dong',
+                    is_owner=False, prompt_text='cuaca rumahmu gimana',
                 )
-                self.assertEqual(res_t['status'], 'ok')
-                self.assertEqual(dipanggil_tamu, [])
+                self.assertEqual(dipanggil_blok, [])
 
-            # 5. Endpoint VPS /internal/slash: wajib token sah, is_owner=True, dan diawali '/'
+            # 7. Endpoint VPS /internal/slash: wajib token sah, is_owner=True, dan tolak fungsi privat bila is_group=True
             with patch.object(config, 'ASK_INTERNAL_TOKEN', 'tok-rahasia-vps'):
                 with self.assertRaises(HTTPException) as cm401:
                     api_lokal.internal_slash(api_lokal.PesanMasuk(teks='/saldo', is_owner=True), x_ask_token='salah')
                 self.assertEqual(cm401.exception.status_code, 401)
-                with self.assertRaises(HTTPException) as cm403:
+                with self.assertRaises(HTTPException) as cm403_owner:
                     api_lokal.internal_slash(api_lokal.PesanMasuk(teks='/saldo', is_owner=False), x_ask_token='tok-rahasia-vps')
-                self.assertEqual(cm403.exception.status_code, 403)
+                self.assertEqual(cm403_owner.exception.status_code, 403)
+                with self.assertRaises(HTTPException) as cm403_grp:
+                    api_lokal.internal_slash(api_lokal.PesanMasuk(teks='/saldo', is_owner=True, is_group=True), x_ask_token='tok-rahasia-vps')
+                self.assertEqual(cm403_grp.exception.status_code, 403)
                 with self.assertRaises(HTTPException) as cm400:
                     api_lokal.internal_slash(api_lokal.PesanMasuk(teks='saldo', is_owner=True), x_ask_token='tok-rahasia-vps')
                 self.assertEqual(cm400.exception.status_code, 400)
                 ok_vps = api_lokal.internal_slash(
-                    api_lokal.PesanMasuk(teks='/saldo', pengirim='628123@s.whatsapp.net', is_owner=True),
+                    api_lokal.PesanMasuk(teks='/saldo', pengirim='628123@s.whatsapp.net', is_owner=True, is_group=False),
                     x_ask_token='tok-rahasia-vps',
                 )
                 self.assertIn('Saldo', ok_vps['balasan'])

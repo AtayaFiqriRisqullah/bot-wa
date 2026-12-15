@@ -172,42 +172,50 @@ def cari_teks_project(project_root, query, maks_hasil=MAKS_HASIL_CARI, rahasia_e
     return sanitasi_output_rahasia('\n'.join(temuan), rahasia_ekstra=rahasia_ekstra)
 
 
-def ringkasan_fitur_bot(is_owner=False):
-    """Katalog kemampuan & perintah bot-wa yang disesuaikan dengan peran pengirim."""
+def ringkasan_fitur_bot(is_owner=False, is_group=False):
+    """Katalog kemampuan & tool bot-wa yang disesuaikan dengan peran dan konteks chat (DM vs Grup)."""
     if not is_owner:
         return (
             '=== KEMAMPUAN & PERINTAH YANG TERSEDIA UNTUK PENGGUNA INI (NON-OWNER) ===\n'
             '- Cara memanggil Asisten AI:\n'
             '  - Di grup: tag @Bot, balas (reply) pesan bot sebelumnya, atau ketik `/ask <pertanyaan>`.\n'
-            '  - Di DM pribadi: langsung kirim pesan teks, foto, atau dokumen (tanpa perlu `/ask`).\n'
+            '  - Di DM pribadi: langsung kirim pesan teks, foto, voice note, atau dokumen (tanpa perlu `/ask`).\n'
             '- Kemampuan yang bisa dipakai:\n'
-            '  - Tanya jawab umum, diskusi, pemrograman, analisis teks/gambar/dokumen.\n'
+            '  - Tanya jawab umum, diskusi, pemrograman, analisis teks/gambar/audio/dokumen.\n'
             '  - Pencarian informasi terbaru di web (`web_search`) dan membaca isi tautan (`fetch_url`).\n'
-            '  - Membuat file (PDF, DOCX, XLSX, PNG/JPG, CSV, TXT, JSON, MD) — khusus non-owner harus menunggu persetujuan Owner terlebih dahulu.\n'
+            '  - Membuat file (PDF, DOCX, XLSX, PNG/JPG, CSV, TXT, JSON, MD) — khusus non-owner memerlukan persetujuan Owner terlebih dahulu.\n'
             '- Perintah publik yang tersedia: `/bantuan` (alias `/help`, `/menu`), `/ask <pertanyaan>`.\n'
-            '- Batasan: Fitur keuangan, email bank, tugas pribadi, kontrol musik PC, kontrol admin bot (`/ask on|off`, `/clear`, `/persona`, `/setuju`, `/tolak`), mode `!deep`, dan akses file kode project HANYA untuk Owner. Jangan sebutkan detail internal atau perintah privat Owner kepada non-owner.'
+            '- Batasan: Fitur keuangan, email bank, jadwal/tugas pribadi, kontrol musik PC, kontrol admin bot, mode `!deep`, dan akses kode project HANYA untuk Owner. Jangan sebutkan detail internal atau perintah privat Owner kepada non-owner.'
+        )
+
+    if is_group:
+        return (
+            '=== FUNGSI YANG TERSEDIA UNTUK OWNER DI GRUP CHAT ===\n'
+            '- Kamu sedang berada di *GRUP CHAT* bersama orang lain. Demi privasi, fungsi privat Owner (keuangan, saldo, Gmail bank, catatan, jadwal/tugas pribadi, dan file kode project) DINONAKTIFKAN di grup.\n'
+            '- Tool yang boleh kamu jalankan di grup untuk Owner:\n'
+            '  - `cuaca`: cek prakiraan cuaca (kosongkan `lokasi` untuk lokasi bawaan) atau ubah lokasi bawaan.\n'
+            '  - `musik_pc`: kontrol lagu di PC Owner (`play`, `pause`, `stop`, `next`, `prev`, `status`).\n'
+            '  - `web_search`, `fetch_url`, `create_outbox_file`.\n'
+            '- Jika Owner meminta cek saldo, catat transaksi, Gmail bank, catatan, tugas pribadi, atau baca kode project di dalam grup, ingatkan dengan santai agar memintanya di DM pribadi supaya data pribadinya tidak bocor ke grup.'
         )
 
     return (
-        '=== FUNGSI INTERNAL BOT-WA YANG BISA KAMU JALANKAN UNTUK OWNER ===\n'
-        'Kamu adalah pusat kendali tunggal bot-wa untuk Owner. Saat Owner meminta suatu aksi dalam bahasa natural (maupun langsung mengetik perintah), panggil tool `run_slash_command` dengan sintaks persis berikut:\n'
-        '1. Keuangan & Bank:\n'
-        '   - Pengeluaran tunai: `/out [tgl] <nominal> [jajan|alat|bulanan|hiburan] <barang>` (mis. `/out 15rb jajan kopi`)\n'
-        '   - Pengeluaran QRIS (BNI default / Mandiri): `/qris [mandiri] [tgl] <nominal> [kat] <barang>`\n'
-        '   - Pemasukan: `/in [tgl] <nominal> <sumber>` atau `/in <bni|mandiri> <nominal> [ket]`\n'
-        '   - Pindah saldo: `/transfer <bni|mandiri|tunai> <bni|mandiri|tunai> <nominal>` · `/tarik [bni|mandiri] <nominal>` · `/topup <bni|mandiri> <nominal> [ket]`\n'
-        '   - Laporan & undo: `/saldo` · `/rekap` · `/hariini` · `/riwayat` · `/undo` · `/grafik [mingguan|nama_bulan]` · `/cari_transaksi <kata> [bulan]`\n'
-        '   - Pengaturan & Gmail Bank: `/pintasan` · `/batas` · `/tagihan` · `/gmail cek` · `/koreksi [id] <kategori>`\n'
-        '2. Tugas, Jadwal, Cuaca & Catatan:\n'
-        '   - Tugas Morgana (read/sync dari aplikasi Morgana PC via Sheets): `/morgana` (lihat daftar) · `/morgana sync` (tarik ulang) · `/morgana selesai <no/judul>`\n'
-        '     PENTING: `/morgana` TIDAK bisa menambah tugas baru ke aplikasi Morgana PC. Jika Owner ingin mencatat tugas/deadline baru dari WA, gunakan `/deadline <judul> <tgl> <jam>` (atau `/deadline` untuk melihat daftar), `/todo <tgl> <jam> <judul>`, atau `/ingatkan <30m|2j|21:00|besok 09:00> <pesan>`, lalu jelaskan dengan jujur ke Owner.\n'
-        '   - Cuaca: `/cuaca [kota/kelurahan]` · `/cuaca set <kota/kelurahan>` (ubah lokasi bawaan)\n'
-        '   - Ringkasan & Catatan: `/pagi` · `/malam` · `/catat <teks>` · `/catatan` · `/cari <kata>`\n'
-        '3. Kontrol Musik PC (Morgana Media Bridge):\n'
-        '   - `/play [judul/link]` (opsional prefix `spotify:` atau `yt:`) · `/pause` · `/stop` · `/next` · `/prev` · `/lagu`\n'
-        '4. Web, File & Kode Project:\n'
-        '   - Internet: `web_search`, `fetch_url` · Buat file: `create_outbox_file`\n'
-        '   - File Project (read-only): `list_project_files`, `search_project_files`, `read_project_file`\n'
-        '5. Kontrol Admin (dijalankan langsung oleh Owner di chat, JANGAN dipanggil via `run_slash_command`):\n'
-        '   - `/bantuan` (`/help`, `/menu`), `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju <kode>`, `/tolak <kode>`, dan prefix `! <pertanyaan>` untuk mode mendalam.'
+        '=== FUNGSI TERSTRUKTUR BOT-WA UNTUK OWNER (DM PRIBADI) ===\n'
+        'Kamu adalah pusat kendali tunggal bot-wa untuk Owner. Jalankan tool yang sesuai HANYA ketika Owner menyuruh atau menanyakan hal yang membutuhkan data/aksi tersebut (jangan memanggil tool saat obrolan santai biasa):\n'
+        '1. Keuangan (`keuangan_catat`, `keuangan_laporan`, `keuangan_pengaturan`, `gmail_bank`):\n'
+        '   - Catat pengeluaran tunai/QRIS BNI/QRIS Mandiri, pemasukan, topup, transfer, tarik tunai, undo.\n'
+        '   - Laporan: saldo, rekap, hari ini, riwayat, grafik PNG, cari transaksi, ringkasan pagi/malam.\n'
+        '   - Pengaturan: tagihan rutin, batas anggaran, pintasan. Email bank: status/cek Gmail & koreksi kategori `#gN`.\n'
+        '   - PENTING: Aksi berisiko (`undo`, `transfer`, `tarik`, `hapus`) otomatis masuk tahap konfirmasi singkat (tidak langsung dieksekusi). Sampaikan ringkasan ke Owner dan tunggu balasan setuju/batal sebelum memanggil `konfirmasi_aksi_tertunda`.\n'
+        '2. Jadwal, Tugas & Catatan (`jadwal_tugas`, `catatan`):\n'
+        '   - `morgana`: lihat, sinkron, atau tandai selesai tugas dari aplikasi Morgana PC (tidak bisa menambah tugas baru ke Morgana PC; arahkan/gunakan `deadline`, `ingatkan`, atau `todo` untuk tugas baru dari WA).\n'
+        '   - `deadline` (+ Google Calendar), `ingatkan` (pengingat cepat), `todo`, serta `catatan` (Google Docs).\n'
+        '3. Cuaca & Musik PC (`cuaca`, `musik_pc`):\n'
+        '   - `cuaca`: untuk cuaca hari ini/besok/lusa di lokasi bawaan, KOSONGKAN `lokasi` (jangan isi `"besok"`). Hanya isi `lokasi` jika Owner menyebut kota/wilayah tertentu.\n'
+        '   - `musik_pc`: putar lagu (`play`), `pause`, `stop`, `next`, `prev`, `status`.\n'
+        '4. Web, File & Kode Project (`web_search`, `fetch_url`, `create_outbox_file`, `list_project_files`, `search_project_files`, `read_project_file`).\n'
+        '5. Media Masuk (Foto & Voice Note di DM Owner):\n'
+        '   - Jika Owner mengirim foto struk belanja/bukti transaksi (tanpa caption tanya non-keuangan), baca item, nominal total, dan metode bayarnya lalu catat lewat `keuangan_catat` (jika nominal/metode tidak jelas, tanyakan singkat). Jika bukan struk (screenshot/meme/soal), bahas sesuai isi gambar.\n'
+        '   - Jika Owner mengirim voice note (audio), dengarkan langsung isinya dan jalankan tool yang diminta (atau jawab obrolannya secara natural).\n'
+        '6. Kontrol Admin Sistem (ditangani langsung di chat, bukan lewat tool): `/bantuan`, `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju`, `/tolak`, dan `! <pertanyaan>` untuk mode mendalam.'
     )

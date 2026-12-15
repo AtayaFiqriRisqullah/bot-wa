@@ -18,6 +18,7 @@ class PesanMasuk(BaseModel):
     pengirim: str = 'default'
     mode_dm_ask: bool = False
     is_owner: bool = True
+    is_group: bool = False
 
 
 class MediaMasuk(BaseModel):
@@ -93,7 +94,7 @@ def _timeout_ask_proxy():
 
 
 def _eksekusi_slash_lokal(command, pengirim='default', is_owner=True):
-    """Eksekutor in-process untuk tool run_slash_command milik AI (khusus Owner)."""
+    """Eksekutor in-process untuk tool domain terstruktur milik AI (khusus Owner)."""
     if not is_owner:
         raise PermissionError('Eksekusi command slash melalui AI hanya diizinkan untuk Owner.')
     cmd = str(command or '').strip()
@@ -181,15 +182,20 @@ def health():
 
 @app.post('/internal/slash')
 def internal_slash(pesan: PesanMasuk, x_ask_token: str = Header(default='')):
-    """Bridge internal terotentikasi agar worker /ask terisolasi (VPS) bisa mengeksekusi slash command Owner."""
+    """Bridge internal terotentikasi agar worker /ask terisolasi (VPS) bisa mengeksekusi fungsi Owner."""
     expected = (getattr(config, 'ASK_INTERNAL_TOKEN', '') or '').strip()
     if expected and not hmac.compare_digest((x_ask_token or '').encode('utf-8'), expected.encode('utf-8')):
         raise HTTPException(status_code=401, detail='Token worker /ask tidak valid')
     if not pesan.is_owner:
-        raise HTTPException(status_code=403, detail='Eksekusi command slash melalui AI hanya untuk Owner.')
+        raise HTTPException(status_code=403, detail='Eksekusi fungsi melalui AI hanya untuk Owner.')
     cmd = (pesan.teks or '').strip()
     if not cmd.startswith('/') or '\n' in cmd or '\r' in cmd:
-        raise HTTPException(status_code=400, detail='Perintah slash harus satu baris dan diawali "/".')
+        raise HTTPException(status_code=400, detail='Perintah internal harus satu baris dan diawali "/".')
+    if pesan.is_group:
+        from ask_worker.bot_tools import PERINTAH_AMAN_GRUP
+        token_cmd = cmd.split(None, 1)[0].split('@', 1)[0].lower()
+        if token_cmd not in PERINTAH_AMAN_GRUP:
+            raise HTTPException(status_code=403, detail='Fungsi privat Owner hanya boleh dijalankan dari DM pribadi.')
     hasil = _eksekusi_slash_lokal(cmd, pengirim=pesan.pengirim, is_owner=True)
     return {
         'balasan': hasil['teks'],

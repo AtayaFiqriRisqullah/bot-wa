@@ -83,8 +83,12 @@ assert.strictEqual(
 
 // 3. Aksi kontekstual via Reply (approval, koreksi bank #gN, hapus pesan AI)
 assert.deepStrictEqual(
-    deteksiBalasanKontekstual('gas', '🛡️ *Persetujuan Outbox Fairy (A12)*\nReply ok/tolak', true, true),
+    deteksiBalasanKontekstual('gas', '🛡️ *Persetujuan Outbox AI (A12)*\nReply ok/tolak', true, true),
     { tipe: 'approve', code: 'A12', setuju: true }
+);
+assert.deepStrictEqual(
+    deteksiBalasanKontekstual('ok', '🛡️ *Persetujuan Outbox Fairy (A15)*\nReply ok/tolak', true, true),
+    { tipe: 'approve', code: 'A15', setuju: true }
 );
 assert.deepStrictEqual(
     deteksiBalasanKontekstual('tolak', 'Balas */setuju A7* atau */tolak A7*', true, true),

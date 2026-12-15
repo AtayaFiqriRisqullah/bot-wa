@@ -62,8 +62,8 @@ GMAIL_POLL_INTERVAL_MENIT = max(
 GMAIL_QUERY_HARI = max(1, int(os.environ.get('GMAIL_QUERY_HARI', '2') or '2'))
 GMAIL_BANK_SENDERS = os.environ.get('GMAIL_BANK_SENDERS', '').strip()
 
-# Gemini /ask & Worker Terisolasi
-ASK_AKTIF = os.environ.get('ASK_AKTIF', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+# Gemini /ask & Worker Terisolasi (default aktif: mode AI-First terpadu)
+ASK_AKTIF = os.environ.get('ASK_AKTIF', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
 ASK_WORKER_URL = (os.environ.get('ASK_WORKER_URL', 'local').strip().rstrip('/')) or 'local'
 ASK_INTERNAL_TOKEN = os.environ.get('ASK_INTERNAL_TOKEN', '').strip()
 try:

@@ -34,6 +34,13 @@ from ask_worker.keamanan import (
     sanitasi_output_rahasia,
     validasi_argumen_tool,
 )
+from ask_worker.bot_tools import (
+    NAMA_TOOL_PRIVAT_OWNER,
+    NAMA_TOOL_TERSTRUKTUR_BOT,
+    PERINTAH_AMAN_GRUP,
+    deklarasi_tools_domain,
+    kompilasi_tool_bot,
+)
 from ask_worker.memori_db import MemoriDB, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
 from ask_worker.project_tools import (
@@ -46,8 +53,7 @@ from ask_worker.project_tools import (
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default harian: Gemini 4 Hydrogen -> langsung skip ke Gemini 3.5 Flash-Lite -> Gemini 3.1 Flash-Lite
-# (Catatan: gemini-3.5-flash sudah deprecated & otomatis di-route Google ke 3.6-flash; 3.5-flash-lite aktif & 10M TPM)
+# Default harian: Gemini 4 Hydrogen -> fallback ke Gemini 3.1 Flash-Lite
 GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
 GEMINI_FALLBACK_CADANGAN = (
     'gemini-3.1-flash-lite',
@@ -66,10 +72,11 @@ MAKS_URL_AUTO = 2
 MAKS_TOOL_SEARCH = 2
 MAKS_TOOL_FETCH = 2
 MAKS_TOOL_PROJECT = 3
-MAKS_TOOL_SLASH = 4
-MAKS_LOOP_TOOL = 4
+MAKS_TOOL_BOT = 4
+MAKS_LOOP_TOOL = 5
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
+TTL_KONFIRMASI_AKSI = 300.0  # 5 menit
 
 _PERINTAH_SLASH_TERLARANG = {'/ask', '/setuju', '/tolak', '/clear', '/persona'}
 _POLA_CMD_SLASH_RE = re.compile(r'^/[a-z0-9_]+$')
@@ -193,7 +200,7 @@ def _prune_old_files(root_dir, max_age_hours=RETENSI_FILE_JAM):
 
 
 def _validasi_perintah_slash(cmd, rahasia_ekstra=()):
-    """Validasi argumen tool run_slash_command agar aman, satu baris, bukan command terlarang, dan tidak membocorkan rahasia."""
+    """Validasi perintah internal hasil kompilasi tool terstruktur agar aman, satu baris, bukan command terlarang, dan tidak membocorkan rahasia."""
     teks = str(cmd or '').strip()
     if not teks:
         return False, 'Perintah slash kosong.'
@@ -208,7 +215,7 @@ def _validasi_perintah_slash(cmd, rahasia_ekstra=()):
         return False, f'Format perintah slash tidak valid: {token_cmd}'
     if token_cmd in _PERINTAH_SLASH_TERLARANG:
         return False, f'Perintah {token_cmd} tidak boleh dijalankan otomatis melalui AI.'
-    aman, alasan = validasi_argumen_tool('run_slash_command', teks, rahasia_ekstra=rahasia_ekstra)
+    aman, alasan = validasi_argumen_tool('bot_tool', teks, rahasia_ekstra=rahasia_ekstra)
     if not aman:
         return False, alasan
     return True, teks
@@ -243,16 +250,42 @@ class AskEngine:
         )
         self._lock_chat = threading.Lock()
         self._chat_aktif = {}
+        self._aksi_tertunda = {}
         self._pastikan_persona_ada()
 
     def set_slash_executor(self, fn):
-        """Pasang callback eksekutor command slash lokal (mode ASK_WORKER_URL=local / pengujian)."""
+        """Pasang callback eksekutor command internal lokal (mode ASK_WORKER_URL=local / pengujian)."""
         self.slash_executor = fn
 
-    def _jalankan_slash_command(self, command, chat_id, is_owner, tenggat=None):
-        """Eksekusi perintah slash bot-wa secara aman (in-process di mode lokal, atau HTTP terotentikasi di mode VPS)."""
+    def _simpan_aksi_tertunda(self, chat_id, command, ringkasan):
+        with self._lock_chat:
+            self._aksi_tertunda[chat_id] = {
+                'command': command,
+                'ringkasan': ringkasan,
+                'exp': time.monotonic() + TTL_KONFIRMASI_AKSI,
+            }
+
+    def _ambil_aksi_tertunda(self, chat_id, hapus=False):
+        kini = time.monotonic()
+        with self._lock_chat:
+            item = self._aksi_tertunda.get(chat_id)
+            if not item:
+                return None
+            if item['exp'] < kini:
+                self._aksi_tertunda.pop(chat_id, None)
+                return None
+            if hapus:
+                return self._aksi_tertunda.pop(chat_id, None)
+            return dict(item)
+
+    def _jalankan_slash_command(self, command, chat_id, is_owner, is_group=False, tenggat=None):
+        """Eksekusi fungsi internal bot-wa secara aman (in-process di mode lokal, atau HTTP terotentikasi di mode VPS)."""
         if not is_owner:
-            raise PermissionError('Eksekusi command slash melalui AI hanya diizinkan untuk Owner.')
+            raise PermissionError('Eksekusi fungsi bot melalui AI hanya diizinkan untuk Owner.')
+        token_cmd = str(command or '').strip().split(None, 1)[0].split('@', 1)[0].lower()
+        if is_group and token_cmd not in PERINTAH_AMAN_GRUP:
+            raise PermissionError('Fungsi privat Owner hanya boleh dijalankan melalui DM pribadi, bukan di grup.')
+
         if callable(self.slash_executor):
             res = self.slash_executor(command, chat_id, True)
             if isinstance(res, dict):
@@ -265,19 +298,19 @@ class AskEngine:
                 raise RuntimeError('Library requests belum terpasang.')
             sisa = (float(tenggat) - time.monotonic()) if tenggat is not None else 25.0
             if sisa <= 3.0:
-                raise AskTimeout('Sisa waktu tidak cukup untuk menjalankan perintah slash.')
+                raise AskTimeout('Sisa waktu tidak cukup untuk menjalankan perintah internal.')
             headers = {}
             token = (os.environ.get('ASK_INTERNAL_TOKEN') or '').strip()
             if token:
                 headers['X-Ask-Token'] = token
             resp = requests.post(
                 f'{bot_api_url}/internal/slash',
-                json={'teks': command, 'pengirim': chat_id, 'is_owner': True},
+                json={'teks': command, 'pengirim': chat_id, 'is_owner': True, 'is_group': bool(is_group)},
                 headers=headers,
                 timeout=min(25.0, max(5.0, sisa * 0.5)),
             )
             if resp.status_code >= 400:
-                raise RuntimeError(f'Gagal menjalankan command ({resp.status_code}): {resp.text[:160]}')
+                raise RuntimeError(f'Gagal menjalankan fungsi ({resp.status_code}): {resp.text[:160]}')
             data = resp.json()
             return {
                 'teks': str(data.get('balasan') or data.get('teks') or ''),
@@ -296,7 +329,7 @@ class AskEngine:
             )
         except ImportError as e:
             raise RuntimeError(
-                'Bridge eksekutor command slash (ASK_BOT_API_URL) belum dikonfigurasi pada worker terisolasi.'
+                'Bridge eksekutor fungsi internal (ASK_BOT_API_URL) belum dikonfigurasi pada worker terisolasi.'
             ) from e
 
     def _api_key(self):
@@ -397,7 +430,7 @@ class AskEngine:
                 isi = f.read()
             if isi.strip():
                 return isi
-        return 'Kamu adalah Fairy, asisten AI serba guna Tipe III yang cerdas, efisien, dan jujur dalam Bahasa Indonesia.\n'
+        return 'Kamu adalah asisten AI pendamping yang cerdas, tenang, jujur, dan membantu dalam Bahasa Indonesia.\n'
 
     def _pastikan_persona_ada(self):
         if os.path.isfile(self.persona_file):
@@ -837,7 +870,7 @@ class AskEngine:
     # ------------------------------------------------------------------
     # Eksekusi /ask + Tool Calling + Gerbang Persetujuan Owner
     # ------------------------------------------------------------------
-    def _deklarasi_tools(self, is_owner=False):
+    def _deklarasi_tools(self, is_owner=False, is_group=False, ada_konfirmasi_tertunda=False):
         dekl = [
             {
                 'name': 'web_search',
@@ -880,69 +913,57 @@ class AskEngine:
             },
         ]
         if is_owner:
-            dekl.extend([
-                {
-                    'name': 'list_project_files',
-                    'description': (
-                        'Lihat daftar file sumber & dokumentasi project bot-wa (read-only, khusus Master; '
-                        'file rahasia seperti .env/token/db otomatis disembunyikan).'
-                    ),
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'subdir': {'type': 'string', 'description': 'Subdirektori relatif opsional, misal "ask_worker" atau "bot-baileys".'},
-                        },
-                    },
-                },
-                {
-                    'name': 'search_project_files',
-                    'description': (
-                        'Cari kata kunci/nama fungsi/command di seluruh file project bot-wa secara read-only (khusus Master).'
-                    ),
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'query': {'type': 'string', 'description': 'Kata kunci pencarian (min 2 karakter), misal "/cuaca" atau "perintah_bantuan".'},
-                        },
-                        'required': ['query'],
-                    },
-                },
-                {
-                    'name': 'read_project_file',
-                    'description': (
-                        'Baca isi file sumber/dokumentasi project bot-wa secara read-only (khusus Owner).'
-                    ),
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'path': {'type': 'string', 'description': 'Path relatif file, misal "otak.py" atau "ask_worker/gemini_ask.py".'},
-                            'start_line': {'type': 'integer', 'description': 'Nomor baris awal (mulai dari 1).'},
-                            'num_lines': {'type': 'integer', 'description': 'Jumlah baris yang dibaca (maks 200).'},
-                        },
-                        'required': ['path'],
-                    },
-                },
-                {
-                    'name': 'run_slash_command',
-                    'description': (
-                        'Jalankan perintah slash bot-wa milik Owner secara langsung (misal /saldo, /rekap, /hariini, '
-                        '/riwayat, /out, /qris, /in, /transfer, /tarik, /topup, /undo, /grafik, /cari_transaksi, '
-                        '/gmail, /koreksi, /pintasan, /batas, /tagihan, /cuaca, /ingatkan, /deadline, /morgana, '
-                        '/tugas, /todo, /pagi, /malam, /catat, /catatan, /cari, /play, /pause, /stop, /next, /prev, '
-                        '/lagu, /bantuan). WAJIB hanya dipanggil bila diminta langsung oleh Owner di PROMPT_USER.'
-                    ),
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'command': {
-                                'type': 'string',
-                                'description': 'Perintah slash lengkap satu baris diawali "/", misal "/saldo", "/cuaca bandung", atau "/qris mandiri 18rb kopi".',
+            dekl.extend(
+                deklarasi_tools_domain(
+                    is_owner=True,
+                    is_group=is_group,
+                    ada_konfirmasi_tertunda=ada_konfirmasi_tertunda,
+                )
+            )
+            if not is_group:
+                dekl.extend([
+                    {
+                        'name': 'list_project_files',
+                        'description': (
+                            'Lihat daftar file sumber & dokumentasi project bot-wa (read-only, khusus Owner DM; '
+                            'file rahasia seperti .env/token/db otomatis disembunyikan).'
+                        ),
+                        'parameters': {
+                            'type': 'object',
+                            'properties': {
+                                'subdir': {'type': 'string', 'description': 'Subdirektori relatif opsional, misal "ask_worker" atau "bot-baileys".'},
                             },
                         },
-                        'required': ['command'],
                     },
-                },
-            ])
+                    {
+                        'name': 'search_project_files',
+                        'description': (
+                            'Cari kata kunci/nama fungsi/command di seluruh file project bot-wa secara read-only (khusus Owner DM).'
+                        ),
+                        'parameters': {
+                            'type': 'object',
+                            'properties': {
+                                'query': {'type': 'string', 'description': 'Kata kunci pencarian (min 2 karakter), misal "/cuaca" atau "perintah_bantuan".'},
+                            },
+                            'required': ['query'],
+                        },
+                    },
+                    {
+                        'name': 'read_project_file',
+                        'description': (
+                            'Baca isi file sumber/dokumentasi project bot-wa secara read-only (khusus Owner DM).'
+                        ),
+                        'parameters': {
+                            'type': 'object',
+                            'properties': {
+                                'path': {'type': 'string', 'description': 'Path relatif file, misal "otak.py" atau "ask_worker/gemini_ask.py".'},
+                                'start_line': {'type': 'integer', 'description': 'Nomor baris awal (mulai dari 1).'},
+                                'num_lines': {'type': 'integer', 'description': 'Jumlah baris yang dibaca (maks 200).'},
+                            },
+                            'required': ['path'],
+                        },
+                    },
+                ])
         return [{'function_declarations': dekl}]
 
     def _bangun_system_prompt(self, chat_id, is_group, is_owner=False, nonce=None):
@@ -960,13 +981,13 @@ class AskEngine:
             'kode, perbandingan, atau pemecahan masalah berikan analisis terstruktur (kesimpulan utama, alasan/bukti, trade-off, dan langkah konkret).\n'
             '4. Jika menjawab memakai hasil `web_search` atau `fetch_url`, cantumkan sumber/domain asli secara ringkas tanpa mengarang URL.\n'
             '5. ANTI-HALUSINASI AKSI: DILARANG PERNAH mengklaim sudah mencatat transaksi, menyimpan tugas/deadline/pengingat/catatan, '
-            'mengubah lokasi cuaca, menyinkronkan data, atau mengontrol lagu SEBELUM kamu benar-benar memanggil tool `run_slash_command` '
-            'pada giliran ini dan menerima hasil sukses darinya. Jika tool gagal atau fitur tidak mendukung aksi tersebut, sampaikan jujur apa adanya.'
+            'mengubah lokasi cuaca, menyinkronkan data, atau mengontrol lagu SEBELUM kamu benar-benar memanggil tool domain terkait '
+            'pada giliran ini dan menerima hasil sukses darinya. Jika tool meminta konfirmasi (`needs_confirmation`) atau gagal, sampaikan jujur apa adanya.'
         )
         bagian = [
-            aturan_keamanan_sistem(nonce_aktif, is_owner=is_owner),
+            aturan_keamanan_sistem(nonce_aktif, is_owner=is_owner, is_group=is_group),
             aturan_akurasi,
-            ringkasan_fitur_bot(is_owner=is_owner),
+            ringkasan_fitur_bot(is_owner=is_owner, is_group=is_group),
             f'Waktu saat ini (WIB): {sekarang_wib().strftime("%Y-%m-%d %H:%M")}',
             '=== PERSONALITY & ATURAN GAYA ===\n' + persona,
         ]
@@ -1011,7 +1032,7 @@ class AskEngine:
         approved=False,
         participants=None,
     ):
-        """Proses permintaan AI Fairy (/ask, @tag, reply pesan bot, atau chat DM) dan kembalikan dict respons."""
+        """Proses permintaan Asisten AI (/ask, @tag, reply pesan bot, atau chat DM) dan kembalikan dict respons."""
         if not self.db.is_ask_enabled(chat_id):
             return {'status': 'disabled', 'teks': '', 'outbox_files': []}
 
@@ -1022,7 +1043,7 @@ class AskEngine:
         if not kunci_api:
             return {
                 'status': 'error',
-                'teks': '⚠️ Sistem Fairy belum aktif karena GEMINI_API_KEY belum diisi.',
+                'teks': '⚠️ Sistem AI belum aktif karena GEMINI_API_KEY belum diisi.',
                 'outbox_files': [],
             }
 
@@ -1048,7 +1069,7 @@ class AskEngine:
                     'status': 'blocked',
                     'reason': kode_inj,
                     'teks': (
-                        '🛡️ Negatif. Permintaan ditolak oleh protokol keamanan Fairy karena terindikasi '
+                        '🛡️ Permintaan ditolak oleh protokol keamanan karena terindikasi '
                         'mencoba mengubah instruksi sistem atau mengakses data rahasia.'
                     ),
                     'outbox_files': [],
@@ -1099,10 +1120,10 @@ class AskEngine:
                     'output_format': niat_file,
                     'teks': (
                         f'⏳ Permintaan pembuatan file non-teks (*.{niat_file}) dari non-owner '
-                        f'memerlukan persetujuan Master terlebih dahulu (Kode: *{kode}*).'
+                        f'memerlukan persetujuan Owner terlebih dahulu (Kode: *{kode}*).'
                     ),
                     'owner_dm': (
-                        f'🛡️ *Persetujuan Outbox Fairy ({kode})*\n'
+                        f'🛡️ *Persetujuan Outbox AI ({kode})*\n'
                         f'• Pengirim: {sender_name or sender_jid} ({sender_jid})\n'
                         f'• Chat: {"Grup " + chat_id if is_group else "DM Pribadi"}\n'
                         f'• Output diminta: .{niat_file}\n'
@@ -1127,6 +1148,8 @@ class AskEngine:
                 except Exception as e:
                     url_prefetched.append(f'Gagal membuka {url}: {e}')
 
+            aksi_pending = self._ambil_aksi_tertunda(chat_id) if (is_owner and not is_group) else None
+
             bagian_user = []
             if reply_context:
                 bagian_user.append({
@@ -1140,11 +1163,20 @@ class AskEngine:
                 })
             bagian_user.extend(parts_inbox)
             if approved:
-                bagian_user.append({'text': '[Status izin: sudah disetujui owner (Master), silakan buat file outbox yang diminta.]'})
-            status_pengirim = 'OWNER (Master)' if is_owner else 'NON-OWNER (bukan Master)'
+                bagian_user.append({'text': '[Status izin: sudah disetujui owner, silakan buat file outbox yang diminta.]'})
+            if aksi_pending:
+                bagian_user.append({
+                    'text': (
+                        f'[Aksi berisiko menunggu konfirmasi Owner: {aksi_pending["ringkasan"]}. '
+                        'Jika Owner menyetujui, panggil `konfirmasi_aksi_tertunda(setuju=true)`; '
+                        'jika membatalkan, panggil `konfirmasi_aksi_tertunda(setuju=false)`.]'
+                    )
+                })
+            status_pengirim = 'OWNER' if is_owner else 'NON-OWNER'
+            konteks_lokasi = 'GRUP CHAT' if is_group else 'DM PRIBADI'
             bagian_user.append({'text': (
                 f'Pengirim permintaan: {sender_name or sender_jid}\n'
-                f'Status pengirim: {status_pengirim}\n'
+                f'Status pengirim: {status_pengirim} ({konteks_lokasi})\n'
                 'Permintaan pengguna:\n'
                 + bungkus_data_tak_dipercaya('PROMPT_USER', prompt_text or '(lihat lampiran / pesan dikutip)', nonce)
             )})
@@ -1157,13 +1189,17 @@ class AskEngine:
             )
             contents = [{'role': 'user', 'parts': bagian_user}]
             system_prompt = self._bangun_system_prompt(chat_id, is_group, is_owner=is_owner, nonce=nonce)
-            tools = self._deklarasi_tools(is_owner=is_owner)
+            tools = self._deklarasi_tools(
+                is_owner=is_owner,
+                is_group=is_group,
+                ada_konfirmasi_tertunda=bool(aksi_pending),
+            )
             outbox_files = []
             teks_akhir = ''
             hitung_search = 0
             hitung_fetch = 0
             hitung_project = 0
-            hitung_slash = 0
+            hitung_bot = 0
 
             for _ in range(MAKS_LOOP_TOOL):
                 sisa_loop = tenggat_total - time.monotonic()
@@ -1275,10 +1311,10 @@ class AskEngine:
                                 'output_format': ext_norm.lstrip('.'),
                                 'teks': (
                                     f'⏳ Pembuatan file *{fname}* untuk non-owner perlu persetujuan '
-                                    f'Master terlebih dahulu (Kode: *{kode}*).'
+                                    f'Owner terlebih dahulu (Kode: *{kode}*).'
                                 ),
                                 'owner_dm': (
-                                    f'🛡️ *Persetujuan Outbox Fairy ({kode})*\n'
+                                    f'🛡️ *Persetujuan Outbox AI ({kode})*\n'
                                     f'• Pengirim: {sender_name or sender_jid} ({sender_jid})\n'
                                     f'• Chat: {"Grup " + chat_id if is_group else "DM Pribadi"}\n'
                                     f'• File direncanakan: {fname}\n'
@@ -1312,7 +1348,9 @@ class AskEngine:
                                 hasil_tool = {'error': str(e)}
                     elif nama_fn in ('list_project_files', 'search_project_files', 'read_project_file'):
                         if not is_owner:
-                            hasil_tool = {'error': 'Akses file project hanya diizinkan untuk Master (Owner).'}
+                            hasil_tool = {'error': 'Akses file project hanya diizinkan untuk Owner.'}
+                        elif is_group:
+                            hasil_tool = {'error': 'Akses file kode project hanya diizinkan di DM pribadi Owner, bukan di grup.'}
                         elif hitung_project >= MAKS_TOOL_PROJECT:
                             hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_PROJECT} baca file project per permintaan tercapai.'}
                         else:
@@ -1338,23 +1376,47 @@ class AskEngine:
                                 hasil_tool = {'result': bungkus_data_tak_dipercaya('FILE_PROJECT', teks_proj, nonce)}
                             except Exception as e:
                                 hasil_tool = {'error': str(e)}
-                    elif nama_fn == 'run_slash_command':
-                        cmd_raw = str(args.get('command') or '').strip()
+                    elif nama_fn in NAMA_TOOL_TERSTRUKTUR_BOT:
                         if not is_owner:
-                            hasil_tool = {'error': 'Eksekusi command slash melalui AI hanya diizinkan untuk Owner.'}
-                        elif hitung_slash >= MAKS_TOOL_SLASH:
-                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_SLASH} eksekusi command slash per permintaan tercapai.'}
+                            hasil_tool = {'error': 'Fungsi bot ini hanya diizinkan untuk Owner.'}
+                        elif is_group and nama_fn in NAMA_TOOL_PRIVAT_OWNER:
+                            hasil_tool = {'error': 'Fungsi privat Owner (keuangan/bank/catatan/jadwal) hanya boleh dijalankan melalui DM pribadi, bukan di grup.'}
+                        elif hitung_bot >= MAKS_TOOL_BOT:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_BOT} pemanggilan fungsi bot per permintaan tercapai.'}
                         else:
-                            aman_cmd, nilai_cmd = _validasi_perintah_slash(cmd_raw, rahasia_ekstra=[kunci_api])
-                            if not aman_cmd:
-                                hasil_tool = {'error': nilai_cmd}
-                            else:
-                                hitung_slash += 1
-                                try:
+                            try:
+                                cmd_internal, berisiko, ringkasan = kompilasi_tool_bot(nama_fn, args)
+                                aman_cmd, nilai_cmd = _validasi_perintah_slash(cmd_internal, rahasia_ekstra=[kunci_api])
+                                if not aman_cmd:
+                                    hasil_tool = {'error': nilai_cmd}
+                                elif berisiko:
+                                    if nilai_cmd == '/undo':
+                                        try:
+                                            prev_r = self._jalankan_slash_command(
+                                                '/riwayat 1', chat_id, is_owner=True, is_group=False, tenggat=tenggat_total
+                                            )
+                                            teks_prev = str(prev_r.get('teks') or prev_r.get('balasan') or '').strip()
+                                            baris_prev = [b.strip() for b in teks_prev.splitlines() if b.strip()]
+                                            if len(baris_prev) >= 2:
+                                                ringkasan = f'Batalkan (undo) transaksi terakhir: {baris_prev[1][:120]}'
+                                        except Exception:
+                                            pass
+                                    self._simpan_aksi_tertunda(chat_id, nilai_cmd, ringkasan)
+                                    hasil_tool = {
+                                        'needs_confirmation': True,
+                                        'ringkasan': ringkasan,
+                                        'instruksi': (
+                                            'Aksi berisiko ini BELUM dieksekusi. Sampaikan ringkasan aksinya ke Owner '
+                                            'dan minta konfirmasi singkat (mis. "ya"/"lanjut" atau "batal").'
+                                        ),
+                                    }
+                                else:
+                                    hitung_bot += 1
                                     res_cmd = self._jalankan_slash_command(
                                         nilai_cmd,
                                         chat_id,
                                         is_owner=True,
+                                        is_group=is_group,
                                         tenggat=tenggat_total,
                                     )
                                     teks_cmd = sanitasi_output_rahasia(
@@ -1364,11 +1426,11 @@ class AskEngine:
                                     gambar_b64 = res_cmd.get('gambar_base64')
                                     if gambar_b64 and len(outbox_files) < MAKS_FILE_OUTBOX:
                                         cap_gbr = sanitasi_output_rahasia(
-                                            str(res_cmd.get('caption') or f'Hasil {nilai_cmd}'),
+                                            str(res_cmd.get('caption') or ringkasan),
                                             rahasia_ekstra=[kunci_api],
                                         )
                                         outbox_files.append({
-                                            'filename': f'hasil_command_{hitung_slash}.png',
+                                            'filename': f'hasil_{nama_fn}_{hitung_bot}.png',
                                             'mime_type': 'image/png',
                                             'data_base64': str(gambar_b64),
                                             'caption': cap_gbr[:400],
@@ -1376,13 +1438,48 @@ class AskEngine:
                                         teks_cmd = (teks_cmd + '\n[Gambar grafik/hasil turut dilampirkan ke chat.]').strip()
                                     hasil_tool = {
                                         'result': bungkus_data_tak_dipercaya(
-                                            'HASIL_COMMAND',
+                                            'HASIL_FUNGSI',
                                             teks_cmd or '(perintah selesai tanpa teks tambahan)',
                                             nonce,
                                         )
                                     }
-                                except Exception as e:
-                                    hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
+                            except Exception as e:
+                                hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
+                    elif nama_fn == 'konfirmasi_aksi_tertunda':
+                        if not is_owner or is_group:
+                            hasil_tool = {'error': 'Konfirmasi aksi tertunda hanya diizinkan di DM pribadi Owner.'}
+                        else:
+                            pending = self._ambil_aksi_tertunda(chat_id, hapus=True)
+                            if not pending:
+                                hasil_tool = {'error': 'Tidak ada aksi berisiko yang sedang menunggu konfirmasi (atau waktunya sudah habis).'}
+                            elif not bool(args.get('setuju')):
+                                hasil_tool = {'result': f'Aksi "{pending["ringkasan"]}" dibatalkan atas permintaan Owner.'}
+                            else:
+                                aman_p, nilai_p = _validasi_perintah_slash(pending['command'], rahasia_ekstra=[kunci_api])
+                                if not aman_p:
+                                    hasil_tool = {'error': nilai_p}
+                                else:
+                                    try:
+                                        res_p = self._jalankan_slash_command(
+                                            nilai_p,
+                                            chat_id,
+                                            is_owner=True,
+                                            is_group=False,
+                                            tenggat=tenggat_total,
+                                        )
+                                        teks_p = sanitasi_output_rahasia(
+                                            str(res_p.get('teks') or res_p.get('balasan') or ''),
+                                            rahasia_ekstra=[kunci_api],
+                                        )
+                                        hasil_tool = {
+                                            'result': bungkus_data_tak_dipercaya(
+                                                'HASIL_FUNGSI',
+                                                teks_p or f'Aksi "{pending["ringkasan"]}" selesai dijalankan.',
+                                                nonce,
+                                            )
+                                        }
+                                    except Exception as e:
+                                        hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
                     else:
                         hasil_tool = {'error': f'Tool tidak dikenal: {nama_fn}'}
 
@@ -1399,13 +1496,14 @@ class AskEngine:
             teks_aman = konversi_markdown_ke_wa(
                 sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=[kunci_api])
             )
-            jawaban_final = teks_aman or 'Negatif. Saya belum memperoleh data yang cukup untuk menjawab.'
+            jawaban_final = teks_aman or 'Maaf, aku belum mendapat hasil yang cukup untuk menjawab.'
 
-            # Rekam percakapan DM & jawaban Fairy agar balasan lanjutan/reply selalu nyambung konteksnya
+            # Rekam percakapan DM & jawaban AI agar balasan lanjutan/reply selalu nyambung konteksnya
             try:
-                if not is_group and prompt_text:
-                    self.db.rekam_pesan(chat_id, f'{req_id}_u', sender_jid, sender_name, prompt_text[:2000])
-                self.db.rekam_pesan(chat_id, f'{req_id}_ai', 'assistant:fairy', 'Fairy', jawaban_final[:2000])
+                if not is_group and (prompt_text or meta_inbox):
+                    catatan_user = prompt_text or f'[Lampiran: {", ".join(m["filename"] for m in meta_inbox)}]'
+                    self.db.rekam_pesan(chat_id, f'{req_id}_u', sender_jid, sender_name, catatan_user[:2000])
+                self.db.rekam_pesan(chat_id, f'{req_id}_ai', 'assistant:ai', 'Asisten', jawaban_final[:2000])
             except Exception:
                 pass
 
