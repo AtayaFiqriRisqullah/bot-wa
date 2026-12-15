@@ -206,14 +206,23 @@ def internal_slash(pesan: PesanMasuk, x_ask_token: str = Header(default='')):
 
 @app.post('/proses')
 def proses(pesan: PesanMasuk):
-    # Memasukkan teks dari Node.js ke otak botmu (teruskan ke AI jika mode_dm_ask aktif & bukan perintah lokal)
-    boleh_fallback_ask = bool(pesan.mode_dm_ask and getattr(config, 'ASK_AKTIF', False))
+    # Memasukkan teks dari Node.js ke otak botmu.
+    # Saat mode AI-First (ASK_AKTIF=True), teks bebas yang tidak dikenali jangan pernah membalas
+    # "Pesan tidak dikenali" (termasuk bila masih ada proses node lama yang ikut memanggil /proses).
+    ask_aktif = bool(getattr(config, 'ASK_AKTIF', False))
+    teks_bersih = (pesan.teks or '').strip()
+    boleh_fallback_ask = bool(ask_aktif and (pesan.mode_dm_ask or (pesan.is_owner and not teks_bersih.startswith('/'))))
     hasil = proses_pesan_lengkap(
         pesan.teks,
         pengirim=pesan.pengirim,
         izinkan_fallback_ai_chat=boleh_fallback_ask,
         is_owner=pesan.is_owner,
     )
+    if ask_aktif and not pesan.mode_dm_ask and hasil.get('teruskan_ke_ask'):
+        print(
+            f'[api_lokal][WARN] /proses menerima teks bebas dari klien lama (pengirim={pesan.pengirim}) '
+            'saat ASK_AKTIF=True; balasan legacy ditekan. Cek proses node/bot-baileys lama yang masih aktif.'
+        )
     return {
         'balasan': hasil['teks'],
         'gambar_base64': hasil.get('gambar_base64'),

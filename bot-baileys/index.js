@@ -43,7 +43,7 @@ muatEnvLokal();
 const API_URL = (process.env.API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const INTERVAL_PENGINGAT_MS = Math.max(15, parseInt(process.env.INTERVAL_PENGINGAT_DETIK || '60', 10) || 60) * 1000;
 const MODE_TERBUKA = ['1', 'true', 'yes', 'on'].includes((process.env.MODE_TERBUKA || '').trim().toLowerCase());
-const ASK_AKTIF = ['1', 'true', 'yes', 'on'].includes((process.env.ASK_AKTIF || '').trim().toLowerCase());
+const ASK_AKTIF = !['0', 'false', 'no', 'off'].includes((process.env.ASK_AKTIF || 'true').trim().toLowerCase());
 const ASK_TIMEOUT_DETIK = Math.max(15, Math.min(180, parseInt(process.env.ASK_TIMEOUT_DETIK || '75', 10) || 75));
 const ASK_TIMEOUT_MS = (ASK_TIMEOUT_DETIK + 20) * 1000;
 const MAKS_MEDIA_BYTE = 10 * 1024 * 1024; // 10 MB
@@ -671,7 +671,7 @@ async function connectToWhatsApp() {
             jadwalkanReconnect();
         } else if (connection === 'open') {
             percobaanReconnect = 0;
-            console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'})`);
+            console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'} | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
             mulaiPenjadwalPengingat(sock);
         }
     });
@@ -1150,6 +1150,7 @@ async function connectToWhatsApp() {
 }
 
 module.exports = {
+    ASK_AKTIF,
     normalisasiNomor,
     apakahOwner,
     apakahDiizinkan,

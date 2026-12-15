@@ -22,6 +22,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const {
+    ASK_AKTIF,
     normalisasiNomor,
     apakahOwner,
     identitasBot,
@@ -36,6 +37,8 @@ const {
     ambilInfoPesan,
     bukaIsiPesan
 } = require('../bot-baileys/index');
+
+assert.strictEqual(ASK_AKTIF, true);
 
 const wl = {
     nomorSet: new Set(['628123456789']),

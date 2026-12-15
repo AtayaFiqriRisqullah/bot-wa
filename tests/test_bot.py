@@ -385,6 +385,14 @@ class TestBotWA(unittest.TestCase):
         res = api_lokal.proses(api_lokal.PesanMasuk(teks='/saldo', pengirim='628111'))
         self.assertIn('BNI: Rp3.000.000', res['balasan'])
         self.assertIsNone(res['gambar_base64'])
+        # Saat ASK_AKTIF=True, /proses tidak boleh membalas "Pesan tidak dikenali" walau mode_dm_ask=False
+        with patch.object(config, 'ASK_AKTIF', True):
+            res_ai = api_lokal.proses(api_lokal.PesanMasuk(teks='cuaca besok gimana', pengirim='628111', mode_dm_ask=False))
+            self.assertEqual(res_ai['balasan'], '')
+            self.assertTrue(res_ai['teruskan_ke_ask'])
+        with patch.object(config, 'ASK_AKTIF', False):
+            res_leg = api_lokal.proses(api_lokal.PesanMasuk(teks='cuaca besok gimana', pengirim='628111', mode_dm_ask=False))
+            self.assertIn('Pesan tidak dikenali', res_leg['balasan'])
         with patch.object(otak, 'event_hari_ini', return_value=[('09:00', 'Kuliah')]), \
              patch.object(otak, 'ambil_cuaca', return_value='☀️ Cuaca Yogyakarta: cerah, 25–32°C'):
             res_peng = api_lokal.pengingat()
