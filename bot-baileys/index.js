@@ -44,6 +44,8 @@ const API_URL = (process.env.API_URL || 'http://127.0.0.1:8000').replace(/\/+$/,
 const INTERVAL_PENGINGAT_MS = Math.max(15, parseInt(process.env.INTERVAL_PENGINGAT_DETIK || '60', 10) || 60) * 1000;
 const MODE_TERBUKA = ['1', 'true', 'yes', 'on'].includes((process.env.MODE_TERBUKA || '').trim().toLowerCase());
 const ASK_AKTIF = ['1', 'true', 'yes', 'on'].includes((process.env.ASK_AKTIF || '').trim().toLowerCase());
+const ASK_TIMEOUT_DETIK = Math.max(15, Math.min(180, parseInt(process.env.ASK_TIMEOUT_DETIK || '75', 10) || 75));
+const ASK_TIMEOUT_MS = (ASK_TIMEOUT_DETIK + 20) * 1000;
 const MAKS_MEDIA_BYTE = 10 * 1024 * 1024; // 10 MB
 const MAKS_MEDIA_ASK_BYTE = 15 * 1024 * 1024; // 15 MB untuk lampiran inbox /ask
 
@@ -100,6 +102,9 @@ const CACHE_VERSI_WA_MS = 6 * 60 * 60 * 1000; // 6 jam
 const JEDA_RECONNECT_MS = [3000, 6000, 12000, 20000];
 const cacheMetadataGrup = new Map();
 const CACHE_METADATA_GRUP_MS = 15 * 60 * 1000;
+const CACHE_METADATA_GRUP_MAX = 200;
+const sedangAskPerChat = new Map();
+const MAKS_ASK_SERENTAK_CHAT = 2;
 
 function apakahOwner(msg, whitelist = WHITELIST) {
     const remoteJid = msg?.key?.remoteJid || '';
@@ -301,6 +306,10 @@ async function ambilPesertaGrup(sock, groupJid) {
             display_name: p.notify || p.name || '',
             push_name: ''
         }));
+        if (!cacheMetadataGrup.has(groupJid) && cacheMetadataGrup.size >= CACHE_METADATA_GRUP_MAX) {
+            const kunciTerlama = cacheMetadataGrup.keys().next().value;
+            if (kunciTerlama !== undefined) cacheMetadataGrup.delete(kunciTerlama);
+        }
         cacheMetadataGrup.set(groupJid, { waktu: Date.now(), peserta });
         return peserta;
     } catch (err) {
@@ -692,8 +701,8 @@ async function connectToWhatsApp() {
                     const setuju = cocokApp[1].toLowerCase() === 'setuju';
                     const code = cocokApp[2];
                     try {
-                        await sock.sendPresenceUpdate('composing', from);
-                        const resApp = await postApiJson('/ask/approve', { code, setuju }, 90000);
+                        await sock.sendPresenceUpdate('composing', from).catch(() => {});
+                        const resApp = await postApiJson('/ask/approve', { code, setuju }, ASK_TIMEOUT_MS);
                         if (resApp.ok && resApp.aksi === 'approved' && resApp.chat_id) {
                             const reqNama = resApp.requester_name ? `@${resApp.requester_name} ` : '';
                             const pesertaApp = Array.isArray(resApp.participants) ? resApp.participants.slice() : [];
@@ -719,7 +728,12 @@ async function connectToWhatsApp() {
                         }
                         await sock.sendMessage(from, { text: resApp.pesan || 'Selesai.' }, { quoted: msg });
                     } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses persetujuan: ${err.message}` }, { quoted: msg });
+                        const pesanErr = err?.name === 'AbortError'
+                            ? '⏱️ Permintaan persetujuan melewati batas waktu tunggu. Silakan ulangi /setuju sebentar lagi.'
+                            : `⚠️ Gagal memproses persetujuan: ${err.message}`;
+                        await sock.sendMessage(from, { text: pesanErr }, { quoted: msg });
+                    } finally {
+                        await sock.sendPresenceUpdate('paused', from).catch(() => {});
                     }
                     continue;
                 }
@@ -727,6 +741,16 @@ async function connectToWhatsApp() {
                 // Trigger /ask (semua grup/DM) atau @tag bot (grup)
                 const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
                 if (isAskSlash || taggedBot) {
+                    const aktifDiChat = sedangAskPerChat.get(from) || 0;
+                    if (aktifDiChat >= MAKS_ASK_SERENTAK_CHAT) {
+                        await sock.sendMessage(
+                            from,
+                            { text: '⏳ Masih ada permintaan /ask yang sedang diproses di chat ini. Tunggu sebentar ya.' },
+                            { quoted: msg }
+                        );
+                        continue;
+                    }
+
                     const promptAsk = bersihkanPemicuAsk(teks, sock);
                     const inboxFiles = [];
                     const mediaObj = isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage;
@@ -766,8 +790,9 @@ async function connectToWhatsApp() {
                         continue;
                     }
 
+                    sedangAskPerChat.set(from, (sedangAskPerChat.get(from) || 0) + 1);
                     try {
-                        await sock.sendPresenceUpdate('composing', from);
+                        await sock.sendPresenceUpdate('composing', from).catch(() => {});
                         const peserta = isGroup ? await ambilPesertaGrup(sock, from) : [];
                         const resAsk = await postApiJson('/ask/query', {
                             chat_id: from,
@@ -779,7 +804,7 @@ async function connectToWhatsApp() {
                             reply_context: quotedText,
                             inbox_files: inboxFiles,
                             participants: peserta
-                        }, 90000);
+                        }, ASK_TIMEOUT_MS);
 
                         if (resAsk.status === 'disabled') {
                             continue;
@@ -792,7 +817,18 @@ async function connectToWhatsApp() {
                         }
                     } catch (errAsk) {
                         console.error('[Ask Error]', errAsk.message);
-                        await sock.sendMessage(from, { text: '⚠️ Maaf, asisten /ask sedang bermasalah. Coba lagi sebentar.' }, { quoted: msg });
+                        const pesanGagal = errAsk?.name === 'AbortError'
+                            ? '⏱️ Permintaan /ask melewati batas waktu tunggu. Coba kirim ulang atau ringkas pertanyaanmu.'
+                            : '⚠️ Maaf, asisten /ask sedang bermasalah. Coba lagi sebentar.';
+                        await sock.sendMessage(from, { text: pesanGagal }, { quoted: msg });
+                    } finally {
+                        const sisaAktif = (sedangAskPerChat.get(from) || 1) - 1;
+                        if (sisaAktif <= 0) {
+                            sedangAskPerChat.delete(from);
+                        } else {
+                            sedangAskPerChat.set(from, sisaAktif);
+                        }
+                        await sock.sendPresenceUpdate('paused', from).catch(() => {});
                     }
                     continue;
                 }
@@ -897,6 +933,9 @@ async function connectToWhatsApp() {
                 await kirimBalasan(sock, from, data);
             } catch (error) {
                 console.error('Gagal menghubungi API Python:', error.message);
+                if (error?.name === 'AbortError') {
+                    await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
+                }
             }
         }
     });
@@ -915,6 +954,25 @@ module.exports = {
 };
 
 if (require.main === module) {
+    process.on('unhandledRejection', (reason) => {
+        console.error('[Baileys][UnhandledRejection]', reason?.message || reason);
+    });
+    process.on('uncaughtException', (err) => {
+        console.error('[Baileys][UncaughtException]', err?.stack || err?.message || err);
+    });
+
+    const tutupRapi = (sinyal) => {
+        console.log(`[Baileys] Menerima ${sinyal}, menutup penjadwal...`);
+        hentikanPenjadwalPengingat();
+        if (timerReconnect) {
+            clearTimeout(timerReconnect);
+            timerReconnect = null;
+        }
+        process.exit(0);
+    };
+    process.on('SIGINT', () => tutupRapi('SIGINT'));
+    process.on('SIGTERM', () => tutupRapi('SIGTERM'));
+
     connectToWhatsApp().catch((err) => {
         console.error('[Baileys] Gagal menghubungkan ke WhatsApp:', err.message);
         jadwalkanReconnect();

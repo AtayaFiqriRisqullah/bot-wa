@@ -85,6 +85,10 @@ class AskPersonaBody(BaseModel):
     teks: str = ''
 
 
+def _timeout_ask_proxy():
+    return max(30, int(getattr(config, 'ASK_TIMEOUT_DETIK', 75) or 75) + 15)
+
+
 def _panggil_ask_worker(path, body, timeout=60):
     target = (getattr(config, 'ASK_WORKER_URL', 'local') or 'local').strip().rstrip('/')
     if target.lower() == 'local':
@@ -116,7 +120,35 @@ def _panggil_ask_worker(path, body, timeout=60):
         headers['X-Ask-Token'] = token
     try:
         resp = requests.post(f'{target}{path}', json=body, headers=headers, timeout=timeout)
+    except requests.exceptions.Timeout as e:
+        if path == '/query':
+            return {
+                'status': 'timeout',
+                'teks': '⏱️ Worker /ask melewati batas waktu tunggu. Coba kirim ulang sebentar lagi.',
+                'outbox_files': [],
+                'participants': [],
+            }
+        if path == '/approve':
+            return {
+                'ok': False,
+                'aksi': 'timeout',
+                'pesan': '⏱️ Worker /ask melewati batas waktu tunggu. Silakan ulangi /setuju sebentar lagi.',
+            }
+        raise HTTPException(status_code=504, detail='Worker /ask timeout') from e
     except requests.exceptions.RequestException as e:
+        if path == '/query':
+            return {
+                'status': 'error',
+                'teks': '⚠️ Layanan worker /ask sedang tidak dapat dihubungi. Coba lagi sebentar.',
+                'outbox_files': [],
+                'participants': [],
+            }
+        if path == '/approve':
+            return {
+                'ok': False,
+                'aksi': 'error',
+                'pesan': f'⚠️ Layanan worker /ask sedang tidak dapat dihubungi ({type(e).__name__}).',
+            }
         raise HTTPException(status_code=503, detail=f'Worker /ask tidak dapat dihubungi ({type(e).__name__})') from e
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text[:200])
@@ -174,7 +206,7 @@ def ask_sync_participants(body: AskSyncParticipantsBody):
 
 @app.post('/ask/query')
 def ask_query(body: AskQueryBody):
-    return _panggil_ask_worker('/query', body.model_dump(), timeout=90)
+    return _panggil_ask_worker('/query', body.model_dump(), timeout=_timeout_ask_proxy())
 
 
 @app.post('/ask/toggle')
@@ -199,7 +231,7 @@ def ask_mark_cleared(body: AskMarkClearedBody):
 
 @app.post('/ask/approve')
 def ask_approve(body: AskApproveBody):
-    return _panggil_ask_worker('/approve', body.model_dump(), timeout=90)
+    return _panggil_ask_worker('/approve', body.model_dump(), timeout=_timeout_ask_proxy())
 
 
 @app.post('/ask/persona')

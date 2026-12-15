@@ -66,6 +66,10 @@ GMAIL_BANK_SENDERS = os.environ.get('GMAIL_BANK_SENDERS', '').strip()
 ASK_AKTIF = os.environ.get('ASK_AKTIF', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
 ASK_WORKER_URL = (os.environ.get('ASK_WORKER_URL', 'local').strip().rstrip('/')) or 'local'
 ASK_INTERNAL_TOKEN = os.environ.get('ASK_INTERNAL_TOKEN', '').strip()
+try:
+    ASK_TIMEOUT_DETIK = max(15, min(180, int((os.environ.get('ASK_TIMEOUT_DETIK', '75') or '75').strip())))
+except ValueError:
+    ASK_TIMEOUT_DETIK = 75
 
 # Bridge Kontrol Musik Windows PC (Morgana Companion -> VPS)
 MEDIA_BRIDGE_TOKEN = os.environ.get('MEDIA_BRIDGE_TOKEN', '').strip()

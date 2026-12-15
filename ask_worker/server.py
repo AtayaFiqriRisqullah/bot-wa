@@ -103,7 +103,15 @@ class PersonaBody(BaseModel):
 
 @app.get('/health')
 def health():
-    return {'ok': True}
+    eng = get_engine()
+    return {
+        'ok': True,
+        'model': eng._model_utama(),
+        'fallback_aktif': eng._fallback_aktif(),
+        'thinking_level': eng._thinking_level(),
+        'timeout_detik': int(eng._timeout_total()),
+        'circuit': eng.sirkuit.status(),
+    }
 
 
 @app.post('/record', dependencies=[Depends(_verifikasi_token)])
