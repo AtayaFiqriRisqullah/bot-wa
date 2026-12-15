@@ -31,6 +31,7 @@ const {
     apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
     klasifikasiPerintahSlash,
+    sudahDiprosesPesan,
     siapkanMentionTeks,
     ambilInfoPesan,
     bukaIsiPesan
@@ -170,5 +171,12 @@ assert.strictEqual(klasifikasiPerintahSlash('/out 15rb kopi'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/play lofi'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/ask halo fairy'), null);
 assert.strictEqual(klasifikasiPerintahSlash('halo biasa'), null);
+
+// 9. Deduplikasi message ID agar pesan yang sama tidak diproses 2 kali
+const jejakDup = new Set();
+assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), false);
+assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), true);
+assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_2', jejakDup), false);
+assert.strictEqual(sudahDiprosesPesan('', jejakDup), false);
 
 console.log('ALL BAILEYS HELPER TESTS PASSED');

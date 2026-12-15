@@ -1536,21 +1536,18 @@ class TestBotWA(unittest.TestCase):
         finally:
             eng._chat_aktif.pop('g_busy@g.us', None)
 
-        # 7. UX tanpa slash command: shortcut 1 kata & DM auto-teruskan ke Fairy AI (termasuk multi-baris & pertanyaan edukatif)
-        self.assertEqual(otak.terjemahkan_shortcut_ringkas('saldo'), '/saldo')
-        self.assertEqual(otak.terjemahkan_shortcut_ringkas('pause'), '/pause')
-        self.assertEqual(otak.terjemahkan_shortcut_ringkas('putar lofi chill'), '/play lofi chill')
-        self.assertEqual(otak.terjemahkan_shortcut_ringkas('cuaca bandung'), '/cuaca bandung')
-        self.assertIsNone(otak.terjemahkan_shortcut_ringkas('cuaca kenapa bisa hujan?'))
-
+        # 7. Mode AI-first (ASK_AKTIF=true): seluruh teks DM diteruskan ke AI (tanpa tumpang tindih NLP/shortcut lokal)
         with patch.object(config, 'ASK_AKTIF', True):
-            r_dm_chat = api_lokal.proses(api_lokal.PesanMasuk(teks='halo fairy, jelaskan apa itu saldo debit?', mode_dm_ask=True))
-            self.assertTrue(r_dm_chat['teruskan_ke_ask'])
-            r_dm_multi = api_lokal.proses(api_lokal.PesanMasuk(teks='Tolong cek kode ini:\nfor i in range(5):\n    print(i)', mode_dm_ask=True))
-            self.assertTrue(r_dm_multi['teruskan_ke_ask'])
-            r_dm_saldo = api_lokal.proses(api_lokal.PesanMasuk(teks='saldo', mode_dm_ask=True))
-            self.assertFalse(r_dm_saldo['teruskan_ke_ask'])
-            self.assertIn('Saldo', r_dm_saldo['balasan'])
+            for msg_dm in (
+                'halo chiaki, jelaskan apa itu saldo debit?',
+                'Tolong cek kode ini:\nfor i in range(5):\n    print(i)',
+                'jadi apa aja tugasku',
+                'catat di tugas morgana bahwa aku harus setup vps',
+                'saldo',
+                '/saldo',
+            ):
+                r_dm = api_lokal.proses(api_lokal.PesanMasuk(teks=msg_dm, mode_dm_ask=True))
+                self.assertTrue(r_dm['teruskan_ke_ask'], f'Seharusnya diteruskan ke AI: {msg_dm}')
 
         ask_srv.set_engine(None)
 
@@ -1738,9 +1735,10 @@ class TestBotWA(unittest.TestCase):
         help_tamu = api_lokal.proses(api_lokal.PesanMasuk(teks='/bantuan', is_owner=False))['balasan']
         help_tamu_alias = api_lokal.proses(api_lokal.PesanMasuk(teks='/help@bot', is_owner=False))['balasan']
         self.assertEqual(help_tamu, help_tamu_alias)
-        self.assertIn('(Owner)', help_owner)
-        self.assertIn('/gmail', help_owner)
-        self.assertIn('putar <judul>', help_owner)
+        self.assertIn('Mode AI Terpadu', help_owner)
+        self.assertIn('Keuangan & Bank', help_owner)
+        self.assertIn('Kontrol Musik PC', help_owner)
+        self.assertIn('/ask on|off', help_owner)
         self.assertIn('Panduan Penggunaan Bot AI', help_tamu)
         self.assertNotIn('/out', help_tamu)
         self.assertNotIn('/gmail', help_tamu)

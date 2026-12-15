@@ -168,6 +168,19 @@ function bukaIsiPesan(message) {
 
 const pesanBotTerkirim = new Set();
 const MAKS_JEJAK_PESAN_BOT = 500;
+const pesanDiproses = new Set();
+const MAKS_JEJAK_PESAN_DIPROSES = 500;
+
+function sudahDiprosesPesan(msgId, jejak = pesanDiproses) {
+    if (!msgId) return false;
+    if (jejak.has(msgId)) return true;
+    if (jejak.size >= MAKS_JEJAK_PESAN_DIPROSES) {
+        const terlama = jejak.values().next().value;
+        if (terlama !== undefined) jejak.delete(terlama);
+    }
+    jejak.add(msgId);
+    return false;
+}
 
 function catatPesanBotTerkirim(sentMsg) {
     const id = sentMsg?.key?.id;
@@ -670,6 +683,7 @@ async function connectToWhatsApp() {
 
         for (const msg of messages) {
             if (msg.key.fromMe) continue;
+            if (sudahDiprosesPesan(msg.key?.id)) continue;
 
             const from = msg.key.remoteJid;
             if (!from || from === 'status@broadcast') continue;
@@ -1018,8 +1032,8 @@ async function connectToWhatsApp() {
                     continue;
                 }
 
-                // Untuk DM Owner teks biasa (termasuk reply pesan bot): coba dulu perintah keuangan/shortcut/musik/cuaca;
-                // jika bukan perintah lokal (teruskan_ke_ask=true), langsung diteruskan ke Fairy AI di bawah!
+                // Mode AI-first untuk DM Owner: hanya cek apakah ada draft konfirmasi struk/VN yang menunggu jawaban ("ya"/"batal");
+                // seluruh teks lainnya (obrolan natural, permintaan aksi, maupun command non-admin) langsung masuk ke AI tunggal!
                 if (!isGroup && isOwner && !isiPesan.imageMessage && !isiPesan.audioMessage && teks) {
                     try {
                         const response = await fetchDenganTimeout(`${API_URL}/proses`, {
@@ -1041,6 +1055,9 @@ async function connectToWhatsApp() {
                     }
                     continue;
                 }
+
+                // Di grup saat mode AI-first aktif, jangan jatuh ke commandset legacy agar tidak tumpang tindih
+                if (isGroup) continue;
             }
 
             if (!apakahDiizinkan(msg)) {
@@ -1165,6 +1182,7 @@ module.exports = {
     apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
     klasifikasiPerintahSlash,
+    sudahDiprosesPesan,
     siapkanMentionTeks,
     ambilInfoPesan,
     bukaIsiPesan

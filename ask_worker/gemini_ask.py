@@ -66,7 +66,7 @@ MAKS_URL_AUTO = 2
 MAKS_TOOL_SEARCH = 2
 MAKS_TOOL_FETCH = 2
 MAKS_TOOL_PROJECT = 3
-MAKS_TOOL_SLASH = 3
+MAKS_TOOL_SLASH = 4
 MAKS_LOOP_TOOL = 4
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
@@ -958,7 +958,10 @@ class AskEngine:
             'atau tool gagal, nyatakan dengan jujur apa yang tidak diketahui.\n'
             '3. Sesuaikan kedalaman: untuk pertanyaan sederhana jawab ringkas dan langsung ke inti; untuk pertanyaan teknis, analitis, '
             'kode, perbandingan, atau pemecahan masalah berikan analisis terstruktur (kesimpulan utama, alasan/bukti, trade-off, dan langkah konkret).\n'
-            '4. Jika menjawab memakai hasil `web_search` atau `fetch_url`, cantumkan sumber/domain asli secara ringkas tanpa mengarang URL.'
+            '4. Jika menjawab memakai hasil `web_search` atau `fetch_url`, cantumkan sumber/domain asli secara ringkas tanpa mengarang URL.\n'
+            '5. ANTI-HALUSINASI AKSI: DILARANG PERNAH mengklaim sudah mencatat transaksi, menyimpan tugas/deadline/pengingat/catatan, '
+            'mengubah lokasi cuaca, menyinkronkan data, atau mengontrol lagu SEBELUM kamu benar-benar memanggil tool `run_slash_command` '
+            'pada giliran ini dan menerima hasil sukses darinya. Jika tool gagal atau fitur tidak mendukung aksi tersebut, sampaikan jujur apa adanya.'
         )
         bagian = [
             aturan_keamanan_sistem(nonce_aktif, is_owner=is_owner),

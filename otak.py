@@ -2404,34 +2404,27 @@ def perintah_bantuan_publik(argumen=''):
 def perintah_bantuan(argumen='', is_owner=True):
     if not is_owner:
         return perintah_bantuan_publik(argumen)
-    pintasan = ', '.join(daftar_pintasan()) or 'belum ada'
     return (
-        '📚 *Daftar Perintah Bot WA (Owner)*\n\n'
-        '🤖 *Asisten AI (Tanpa /ask):*\n'
-        '• DM langsung (chat/kode/dokumen/foto tanya) · Grup via `@Bot`, reply pesan bot, atau `/ask <pertanyaan>`\n'
-        '• Mode mendalam: `! <pertanyaan>` (coba Gemini 4 Neon sebelum fallback)\n'
-        '• Terhubung read-only ke file project `bot-wa` (bisa tanya soal kode, command, atau struktur repo)\n'
-        '• Admin: `/ask on|off [all]` · `/clear [n]` (atau reply `hapus`) · `/persona [set|reset]` · `/setuju` / `/tolak` (atau reply `ok`/`tolak`)\n\n'
-        '💸 *Pengeluaran & Pemasukan:*\n'
-        '• `/out [tgl] <nominal> [kat] <barang>` (atau langsung: `13rb lotek`)\n'
-        '• `/qris [mandiri] [tgl] <nominal> [kat] <barang>`\n'
-        '• `/in [tgl] <nominal> <sumber>` · `/in <bni|mandiri> <nominal> [ket]`\n'
-        '• `/transfer <asal> <tujuan> <nominal>` (alias `/tf`; dompet: bni, mandiri, tunai)\n'
-        '• `/tarik [bni|mandiri] <nominal>` · `/topup <bni|mandiri> <nominal> [ket]`\n'
-        '• `/pintasan` (' + pintasan + ') · `/batas` · `/tagihan` (`/rutin`)\n'
-        '• `/gmail [cek]` · `/koreksi [id] <kat>` (atau reply notif `#gN` dgn kategori/`undo`)\n\n'
-        '📊 *Laporan (bisa tanpa `/`):*\n'
-        '• `saldo` · `rekap` · `hariini` · `riwayat` · `undo`\n'
-        '• `/grafik [mingguan | nama_bulan]` · `/cari_transaksi <kata> [bulan]`\n\n'
-        '⏰ *Produktivitas, Cuaca & Catatan:*\n'
-        '• `tugas` (`/morgana [sync|selesai]`) · `deadline` (`/deadline <judul> <tgl> <jam>`)\n'
-        '• `cuaca [kota]` (`/cuaca [kota | set <lokasi>]`)\n'
-        '• `/ingatkan <30m|21:00|besok 09:00> <pesan>` (`/remind`) · `/todo <tgl> <jam> <judul>`\n'
-        '• `/pagi` · `/malam` · `/catat` (`/ide`) · `/catatan` · `/cari`\n\n'
-        '🎵 *Kontrol Lagu PC (bisa tanpa `/`):*\n'
-        '• `putar <judul>` (`/play [judul/link]`) · `pause` · `stop` · `next` · `prev` · `lagu`\n\n'
-        '✨ *Input Cerdas:*\n'
-        '• Foto struk belanja (scan otomatis) · Voice note (catat/tanya) · Kalimat santai (`tadi bayar parkir 5rb qris`)'
+        '📚 *Panduan Bot WA (Owner — Mode AI Terpadu)*\n\n'
+        '🤖 *Cukup Ngobrol Langsung ke AI:*\n'
+        'Kamu tidak perlu menghafal perintah terpisah. Kirim pesan natural di DM (atau `@Bot` / reply pesan bot di grup), dan AI akan otomatis menjalankan fungsi yang sesuai konteks:\n'
+        '• *Keuangan & Bank:* catat tunai/QRIS BNI & Mandiri, pemasukan, transfer, tarik/topup, cek saldo/rekap/hari ini/riwayat/grafik, undo, cek email bank Gmail, batas & tagihan rutin.\n'
+        '• *Tugas & Jadwal:* cek/sinkron/selesaikan tugas Morgana, tambah deadline (+ Google Calendar), todo, pengingat cepat, ringkasan pagi/malam, catatan.\n'
+        '• *Cuaca:* cek prakiraan cuaca atau ubah lokasi cuaca bawaan.\n'
+        '• *Kontrol Musik PC:* putar (Spotify/YouTube), pause, stop, next, prev, cek lagu aktif.\n'
+        '• *Web, File & Project:* cari info terbaru, baca link, buat file (PDF/DOCX/XLSX/PNG/CSV/JSON), dan baca/cari file kode project `bot-wa`.\n\n'
+        '⚡ *Kontrol Khusus Owner:*\n'
+        '• `! <pertanyaan>` — mode penalaran mendalam (Gemini 4 Neon)\n'
+        '• `/bantuan` (`/help`, `/menu`) — tampilkan panduan ini\n'
+        '• `/ask on|off [all]` — aktifkan/nonaktifkan AI di chat ini atau semua chat\n'
+        '• `/clear [n]` — hapus jawaban AI (atau reply pesan bot dengan `hapus`)\n'
+        '• `/persona [set <teks>|reset]` — lihat/ubah personality AI\n'
+        '• `/setuju <kode>` / `/tolak <kode>` — persetujuan outbox non-owner (atau reply `ok`/`tolak`)\n'
+        '• Reply notif email bank `#gN` dengan kategori (`jajan`/`alat`/`bulanan`/`hiburan`/`undo`) untuk koreksi cepat\n\n'
+        '📎 *Media:*\n'
+        '• Kirim *foto struk* (tanpa caption tanya) untuk scan struk otomatis\n'
+        '• Kirim *foto bertanda tanya* / *dokumen* untuk dianalisis AI\n'
+        '• Kirim *voice note* untuk input suara'
     )
 
 
@@ -3179,6 +3172,11 @@ def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=Fals
     hasil_konf = _tangani_konfirmasi(teks_bersih, pengirim)
     if hasil_konf is not None:
         return hasil_konf
+
+    # 2. Mode AI-first (ASK_AKTIF=true): teruskan seluruh teks ke AI agar tidak tumpang tindih
+    #    dengan parser/shortcut lokal. AI akan memanggil fungsi internal sesuai konteks percakapan.
+    if izinkan_fallback_ai_chat:
+        return _bungkus_hasil({'teks': '', 'teruskan_ke_ask': True})
 
     baris_pesan = [b.strip() for b in teks_bersih.splitlines() if b.strip()]
     # Beberapa baris dianggap daftar catatan kalau barisnya memang transaksi (/out, /qris, atau bebas).
