@@ -1137,6 +1137,7 @@ class TestBotWA(unittest.TestCase):
                 b64_txt = base64.b64encode(b'catatan rapat penting').decode('ascii')
                 q_ok = api_lokal.ask_query(api_lokal.AskQueryBody(
                     chat_id='grup1@g.us',
+                    msg_id='WA_UNIK_DEDUP_01',
                     is_group=True,
                     sender_jid='628111@s.whatsapp.net',
                     sender_name='Budi',
@@ -1147,6 +1148,19 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_ok['status'], 'ok')
                 self.assertIn('@Budi', q_ok['teks'])
                 self.assertTrue(len(q_ok['participants']) >= 1)
+
+                # Pengiriman ulang msg_id yang sama (mis. dari 2 sesi/proses atau PN vs LID) wajib diabaikan
+                q_dup = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='999999@lid',
+                    msg_id='WA_UNIK_DEDUP_01',
+                    is_group=False,
+                    sender_jid='999999@lid',
+                    sender_name='Budi',
+                    is_owner=False,
+                    prompt_text='kapan rapat?',
+                ))
+                self.assertEqual(q_dup['status'], 'duplicate')
+                self.assertEqual(q_dup['teks'], '')
 
                 # Track pesan AI -> clear lookup & mark_cleared
                 key1 = {'remoteJid': 'grup1@g.us', 'fromMe': True, 'id': 'AI_MSG_1'}

@@ -251,7 +251,27 @@ class AskEngine:
         self._lock_chat = threading.Lock()
         self._chat_aktif = {}
         self._aksi_tertunda = {}
+        self._pesan_diproses = {}
         self._pastikan_persona_ada()
+
+    def _klaim_msg_id(self, msg_id):
+        """Klaim msg_id WhatsApp secara atomik (TTL 10 menit) agar pesan yang sama tidak dijawab ganda."""
+        kunci = str(msg_id or '').strip()
+        if not kunci:
+            return True
+        kini = time.monotonic()
+        with self._lock_chat:
+            kedaluwarsa = [k for k, exp in self._pesan_diproses.items() if exp < kini]
+            for k in kedaluwarsa:
+                self._pesan_diproses.pop(k, None)
+            if kunci in self._pesan_diproses:
+                return False
+            if len(self._pesan_diproses) >= 1000:
+                terlama = next(iter(self._pesan_diproses), None)
+                if terlama is not None:
+                    self._pesan_diproses.pop(terlama, None)
+            self._pesan_diproses[kunci] = kini + 600.0
+            return True
 
     def set_slash_executor(self, fn):
         """Pasang callback eksekutor command internal lokal (mode ASK_WORKER_URL=local / pengujian)."""
@@ -1031,10 +1051,18 @@ class AskEngine:
         inbox_files=None,
         approved=False,
         participants=None,
+        msg_id='',
     ):
         """Proses permintaan Asisten AI (/ask, @tag, reply pesan bot, atau chat DM) dan kembalikan dict respons."""
         if not self.db.is_ask_enabled(chat_id):
             return {'status': 'disabled', 'teks': '', 'outbox_files': []}
+
+        if msg_id and not approved and not self._klaim_msg_id(msg_id):
+            print(
+                f'[ask][WARN] Pesan duplikat msg_id={msg_id} pada {chat_id} diabaikan '
+                '(kemungkinan ada 2 proses/sesi bot-baileys aktif bersamaan).'
+            )
+            return {'status': 'duplicate', 'teks': '', 'outbox_files': []}
 
         if participants:
             self.db.sinkron_peserta(chat_id, participants)

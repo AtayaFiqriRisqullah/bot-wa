@@ -70,6 +70,7 @@ class SyncParticipantsBody(BaseModel):
 
 class QueryAskBody(BaseModel):
     chat_id: str
+    msg_id: str = ''
     is_group: bool = False
     sender_jid: str = ''
     sender_name: str = ''
@@ -161,6 +162,7 @@ def query_ask(body: QueryAskBody):
         reply_context=body.reply_context,
         inbox_files=body.inbox_files,
         participants=body.participants,
+        msg_id=body.msg_id,
     )
     res['participants'] = eng.db.ambil_peserta(body.chat_id) if body.is_group else []
     return res

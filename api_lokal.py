@@ -45,6 +45,7 @@ class AskSyncParticipantsBody(BaseModel):
 
 class AskQueryBody(BaseModel):
     chat_id: str
+    msg_id: str = ''
     is_group: bool = False
     sender_jid: str = ''
     sender_name: str = ''

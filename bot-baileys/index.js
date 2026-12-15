@@ -610,80 +610,128 @@ function jadwalkanReconnect(jedaKhususMs = null) {
     }, jeda);
 }
 
+let sockAktif = null;
+let sedangMenghubungkan = false;
+
+function tutupSocketLama(sockLama) {
+    if (!sockLama) return;
+    try {
+        sockLama.ev.removeAllListeners('connection.update');
+        sockLama.ev.removeAllListeners('creds.update');
+        sockLama.ev.removeAllListeners('messages.upsert');
+    } catch (_) {}
+    try {
+        if (typeof sockLama.end === 'function') {
+            sockLama.end(undefined);
+        } else if (sockLama.ws && typeof sockLama.ws.close === 'function') {
+            sockLama.ws.close();
+        }
+    } catch (_) {}
+}
+
 async function connectToWhatsApp() {
-    if (!sudahLogWhitelist) {
-        sudahLogWhitelist = true;
-        if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
-            console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
-        } else {
-            console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor, ${WHITELIST.grupSet.size} grup).`);
-        }
+    if (sedangMenghubungkan) {
+        return;
     }
-
-    const folderAuth = fs.existsSync('auth_info') ? 'auth_info' : path.resolve(__dirname, 'auth_info');
-    const { state, saveCreds } = await useMultiFileAuthState(folderAuth);
-    const silentLogger = pino({ level: 'silent' });
-    const version = await ambilVersiWA();
-    if (version) {
-        console.log(`📡 Menggunakan protokol WA Web v${version.join('.')}`);
-    }
-
-    const opsiSocket = {
-        auth: state,
-        logger: silentLogger
-    };
-    if (version) {
-        opsiSocket.version = version;
-    }
-    const sock = makeWASocket(opsiSocket);
-
-    sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr) {
-            percobaanReconnect = 0;
-            console.log('\n--- SCAN QR CODE INI DENGAN WHATSAPP NOMOR KEDUA ---');
-            qrcode.generate(qr, { small: true });
+    sedangMenghubungkan = true;
+    try {
+        if (!sudahLogWhitelist) {
+            sudahLogWhitelist = true;
+            if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
+                console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
+            } else {
+                console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor, ${WHITELIST.grupSet.size} grup).`);
+            }
         }
 
-        if (connection === 'close') {
-            hentikanPenjadwalPengingat();
-            const err = lastDisconnect?.error;
-            const statusCode = err?.output?.statusCode;
-            const alasan = err?.message || 'alasan tidak diketahui';
-            console.log(`Koneksi terputus (kode ${statusCode ?? '-'}): ${alasan}.`);
-
-            if (statusCode === DisconnectReason.loggedOut) {
-                console.warn(`⚠️ Sesi WhatsApp keluar (loggedOut). Hapus folder "${folderAuth}" lalu jalankan ulang bot untuk scan QR.`);
-                return;
-            }
-            if (statusCode === 405) {
-                // Versi WA Web ditolak server -> paksa ambil ulang dari sumber alternatif saat reconnect
-                versiWACache = null;
-                waktuAmbilVersiWA = 0;
-                utamakanWaWeb = !utamakanWaWeb;
-            }
-            if (statusCode === DisconnectReason.connectionReplaced) {
-                console.warn('⚠️ Koneksi digantikan sesi lain (kemungkinan ada proses node lama yang masih aktif). Jalankan: pkill -f node');
-                jadwalkanReconnect(15000);
-                return;
-            }
-            jadwalkanReconnect();
-        } else if (connection === 'open') {
-            percobaanReconnect = 0;
-            console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'} | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
-            mulaiPenjadwalPengingat(sock);
+        const authCwd = path.resolve('auth_info');
+        const authDir = path.resolve(__dirname, 'auth_info');
+        if (authCwd !== authDir && fs.existsSync(authCwd) && fs.existsSync(authDir)) {
+            console.warn(
+                `⚠️ PERINGATAN: Ditemukan 2 folder auth_info sekaligus (${authCwd} dan ${authDir})! ` +
+                'Hapus salah satunya agar tidak menjalankan 2 sesi WhatsApp berbeda (balasan ganda).'
+            );
         }
-    });
+        const folderAuth = fs.existsSync('auth_info') ? 'auth_info' : authDir;
+        const { state, saveCreds } = await useMultiFileAuthState(folderAuth);
+        const silentLogger = pino({ level: 'silent' });
+        const version = await ambilVersiWA();
+        if (version) {
+            console.log(`📡 Menggunakan protokol WA Web v${version.join('.')}`);
+        }
 
-    sock.ev.on('creds.update', saveCreds);
+        // Pastikan socket sebelumnya benar-benar dilepas agar listener tidak menumpuk saat reconnect
+        if (sockAktif) {
+            tutupSocketLama(sockAktif);
+            sockAktif = null;
+        }
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
+        const opsiSocket = {
+            auth: state,
+            logger: silentLogger
+        };
+        if (version) {
+            opsiSocket.version = version;
+        }
+        const sock = makeWASocket(opsiSocket);
+        sockAktif = sock;
 
-        for (const msg of messages) {
-            if (msg.key.fromMe) continue;
-            if (sudahDiprosesPesan(msg.key?.id)) continue;
+        sock.ev.on('connection.update', (update) => {
+            if (sock !== sockAktif) return;
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                percobaanReconnect = 0;
+                console.log('\n--- SCAN QR CODE INI DENGAN WHATSAPP NOMOR KEDUA ---');
+                qrcode.generate(qr, { small: true });
+            }
+
+            if (connection === 'close') {
+                hentikanPenjadwalPengingat();
+                tutupSocketLama(sock);
+                if (sockAktif === sock) {
+                    sockAktif = null;
+                }
+                const err = lastDisconnect?.error;
+                const statusCode = err?.output?.statusCode;
+                const alasan = err?.message || 'alasan tidak diketahui';
+                console.log(`Koneksi terputus (kode ${statusCode ?? '-'}): ${alasan}.`);
+
+                if (statusCode === DisconnectReason.loggedOut) {
+                    console.warn(`⚠️ Sesi WhatsApp keluar (loggedOut). Hapus folder "${folderAuth}" lalu jalankan ulang bot untuk scan QR.`);
+                    return;
+                }
+                if (statusCode === 405) {
+                    // Versi WA Web ditolak server -> paksa ambil ulang dari sumber alternatif saat reconnect
+                    versiWACache = null;
+                    waktuAmbilVersiWA = 0;
+                    utamakanWaWeb = !utamakanWaWeb;
+                }
+                if (statusCode === DisconnectReason.connectionReplaced) {
+                    console.warn('⚠️ Koneksi digantikan sesi lain (kemungkinan ada proses node lama yang masih aktif). Jalankan: pkill -f node');
+                    jadwalkanReconnect(15000);
+                    return;
+                }
+                jadwalkanReconnect();
+            } else if (connection === 'open') {
+                percobaanReconnect = 0;
+                console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'} | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
+                mulaiPenjadwalPengingat(sock);
+            }
+        });
+
+        sock.ev.on('creds.update', () => {
+            if (sock !== sockAktif) return;
+            saveCreds();
+        });
+
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (sock !== sockAktif) return;
+            if (type !== 'notify') return;
+
+            for (const msg of messages) {
+                if (msg.key.fromMe) continue;
+                if (sudahDiprosesPesan(msg.key?.id)) continue;
 
             const from = msg.key.remoteJid;
             if (!from || from === 'status@broadcast') continue;
@@ -859,6 +907,7 @@ async function connectToWhatsApp() {
                         const peserta = isGroup ? await ambilPesertaGrup(sock, from) : [];
                         const resAsk = await postApiJson('/ask/query', {
                             chat_id: from,
+                            msg_id: msg.key?.id || '',
                             is_group: isGroup,
                             sender_jid: senderJid,
                             sender_name: senderName || senderPhone || 'Pengguna',
@@ -869,7 +918,7 @@ async function connectToWhatsApp() {
                             participants: peserta
                         }, ASK_TIMEOUT_MS);
 
-                        if (resAsk.status === 'disabled') {
+                        if (resAsk.status === 'disabled' || resAsk.status === 'duplicate') {
                             return;
                         }
                         await kirimBalasanAsk(sock, from, resAsk, msg, msg.key.id || '', isGroup);
@@ -1145,8 +1194,11 @@ async function connectToWhatsApp() {
                     await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
                 }
             }
-        }
-    });
+            }
+        });
+    } finally {
+        sedangMenghubungkan = false;
+    }
 }
 
 module.exports = {
@@ -1168,6 +1220,48 @@ module.exports = {
 };
 
 if (require.main === module) {
+    const pidLockFile = path.resolve(__dirname, '.baileys.pid');
+    const cekProsesGanda = () => {
+        try {
+            if (!fs.existsSync(pidLockFile)) return;
+            const lama = parseInt(fs.readFileSync(pidLockFile, 'utf8').trim(), 10);
+            if (!lama || lama === process.pid) return;
+            process.kill(lama, 0);
+            // Pada Linux/Termux, pastikan PID lama benar-benar proses node/index.js
+            const procCmd = `/proc/${lama}/cmdline`;
+            if (fs.existsSync(procCmd)) {
+                const cmdline = fs.readFileSync(procCmd, 'utf8');
+                if (/node|index\.js/i.test(cmdline)) {
+                    console.error(
+                        `⛔ Bot WhatsApp Baileys SUDAH berjalan di proses lain (PID ${lama})! ` +
+                        'Hentikan proses lama dulu agar balasan tidak ganda.'
+                    );
+                    process.exit(1);
+                }
+                return;
+            }
+            console.warn(
+                `⚠️ PERINGATAN: Terdeteksi proses lain yang mungkin masih aktif (PID ${lama}). ` +
+                'Jika balasan ganda, tutup terminal bot lama lalu jalankan ulang.'
+            );
+        } catch (_) {
+            // PID lama sudah tidak hidup -> lanjut menimpa file lock
+        }
+    };
+    const hapusPidLock = () => {
+        try {
+            if (fs.existsSync(pidLockFile)) {
+                const isi = parseInt(fs.readFileSync(pidLockFile, 'utf8').trim(), 10);
+                if (isi === process.pid) fs.unlinkSync(pidLockFile);
+            }
+        } catch (_) {}
+    };
+
+    cekProsesGanda();
+    try {
+        fs.writeFileSync(pidLockFile, String(process.pid), 'utf8');
+    } catch (_) {}
+
     process.on('unhandledRejection', (reason) => {
         console.error('[Baileys][UnhandledRejection]', reason?.message || reason);
     });
@@ -1182,10 +1276,14 @@ if (require.main === module) {
             clearTimeout(timerReconnect);
             timerReconnect = null;
         }
+        tutupSocketLama(sockAktif);
+        sockAktif = null;
+        hapusPidLock();
         process.exit(0);
     };
     process.on('SIGINT', () => tutupRapi('SIGINT'));
     process.on('SIGTERM', () => tutupRapi('SIGTERM'));
+    process.on('exit', hapusPidLock);
 
     connectToWhatsApp().catch((err) => {
         console.error('[Baileys] Gagal menghubungkan ke WhatsApp:', err.message);

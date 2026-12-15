@@ -22,3 +22,4 @@ ask_worker/inbox/
 ask_worker/outbox/
 ask_worker/persona_ask.md
 *.tmp
+*.pid
