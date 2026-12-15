@@ -20,5 +20,12 @@
    "Billiard",
    null
   ]
+ },
+ "cuaca_lokasi": {
+  "name": "Pandowoharjo",
+  "region": "Sleman, Daerah Istimewa Yogyakarta, Indonesia",
+  "lat": -7.6983,
+  "lon": 110.3699,
+  "adm4": "34.04.13.2004"
  }
 }
