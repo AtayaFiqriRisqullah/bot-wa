@@ -43,8 +43,6 @@ GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{mode
 # (Catatan: gemini-3.5-flash sudah deprecated & otomatis di-route Google ke 3.6-flash; 3.5-flash-lite aktif & 10M TPM)
 GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
 GEMINI_FALLBACK_CADANGAN = (
-    'gemini-4-hydrogen',
-    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
 )
 # Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke rantai harian
