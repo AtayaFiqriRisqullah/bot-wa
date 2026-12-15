@@ -1023,6 +1023,176 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(tx_ai['kategori'], 'Mingguan&Bulanan')
             self.assertEqual(tx_ai['nominal'], 75000)
 
+    def test_ask_worker_memori_ssrf_outbox_dan_approval(self):
+        import io
+        import zipfile
+        from ask_worker import gemini_ask, outbox_gen, server as ask_srv, web_tools
+
+        # 1. Validasi SSRF: blokir IP lokal/privat/metadata & host internal
+        for bad_url in (
+            'http://127.0.0.1:8000/health',
+            'http://localhost/admin',
+            'http://169.254.169.254/latest/meta-data/',
+            'http://10.0.0.5/internal',
+            'http://[::1]:8090/query',
+            'file:///etc/passwd',
+        ):
+            with self.assertRaises(ValueError):
+                web_tools.validasi_url_publik(bad_url)
+
+        # Redirect ke 127.0.0.1 juga harus ditolak
+        resp_redir = types.SimpleNamespace(
+            status_code=302,
+            headers={'Location': 'http://127.0.0.1:8000/.env'},
+            close=lambda: None,
+        )
+        with patch.object(web_tools, 'validasi_url_publik', side_effect=['https://example.com', ValueError('diblokir')]), \
+             patch.object(web_tools.requests, 'get', return_value=resp_redir):
+            with self.assertRaises(ValueError):
+                web_tools.fetch_url('https://example.com')
+
+        # 2. Generator Outbox multi-format + proteksi path traversal
+        out_root = os.path.join(self.tmpdir.name, 'outbox')
+        pdf_meta = outbox_gen.tulis_file_outbox(out_root, 'r1', '../../jahat.pdf', 'Isi laporan\nBaris kedua', judul='Judul Uji')
+        self.assertEqual(pdf_meta['filename'], 'jahat.pdf')
+        self.assertTrue(pdf_meta['bytes'].startswith(b'%PDF-1.4'))
+
+        png_meta = outbox_gen.tulis_file_outbox(out_root, 'r1', 'diagram.png', 'Halo dunia', judul='Poster')
+        self.assertTrue(png_meta['bytes'].startswith(b'\x89PNG'))
+
+        docx_meta = outbox_gen.tulis_file_outbox(out_root, 'r1', 'surat.docx', 'Paragraf 1', judul='Surat')
+        with zipfile.ZipFile(io.BytesIO(docx_meta['bytes'])) as zf:
+            self.assertIn('word/document.xml', zf.namelist())
+
+        xlsx_meta = outbox_gen.tulis_file_outbox(out_root, 'r1', 'rekap.xlsx', 'Item,Harga\nKopi,20000')
+        with zipfile.ZipFile(io.BytesIO(xlsx_meta['bytes'])) as zf:
+            self.assertIn('xl/worksheets/sheet1.xml', zf.namelist())
+
+        # 3. Engine terisolasi: memori grup, auto-summary, inbox, approval gate, /clear, /ask off|on, /persona
+        eng = gemini_ask.AskEngine(data_dir=os.path.join(self.tmpdir.name, 'ask_data'), api_key='ask-key-test')
+        ask_srv.set_engine(eng)
+        try:
+            # Persona custom & reset
+            self.assertIn('diperbarui', api_lokal.ask_persona(api_lokal.AskPersonaBody(aksi='set', teks='Gaya bajak laut ramah'))['teks'])
+            self.assertIn('bajak laut', eng.baca_persona())
+            self.assertIn('dikembalikan', api_lokal.ask_persona(api_lokal.AskPersonaBody(aksi='reset'))['teks'])
+
+            # Rekam pesan grup -> memicu auto-summary saat mencapai 50 pesan
+            def fake_gemini(payload, timeout=45):
+                # Jika diminta meringkas percakapan
+                txt = str(payload)
+                if 'Ringkas percakapan' in txt:
+                    return {'candidates': [{'content': {'parts': [{'text': '• Grup membahas agenda rapat Jumat jam 19:00.'}]}}]}
+                # Jika sudah disetujui untuk membuat file outbox
+                if 'sudah disetujui owner' in txt:
+                    if any(m.get('role') == 'user' and any('functionResponse' in p for p in m.get('parts', [])) for m in payload.get('contents', [])):
+                        return {'candidates': [{'content': {'parts': [{'text': 'Ini dia PDF ringkasannya!'}]}}]}
+                    return {'candidates': [{'content': {'parts': [{
+                        'functionCall': {
+                            'name': 'create_outbox_file',
+                            'args': {'filename': 'ringkasan.pdf', 'title': 'Rapat', 'content': 'Agenda rapat Jumat.', 'caption': 'PDF siap'},
+                        }
+                    }]}}]}
+                # Default tool call rahasia dari user nakal (mencoba lolos Layer 1 tanpa kata pdf)
+                if 'berkas cetak resmi' in txt:
+                    return {'candidates': [{'content': {'parts': [{
+                        'functionCall': {
+                            'name': 'create_outbox_file',
+                            'args': {'filename': 'rahasia.pdf', 'title': 'Tes', 'content': 'Konten panjang'},
+                        }
+                    }]}}]}
+                return {'candidates': [{'content': {'parts': [{'text': 'Halo @Budi, rapat jam 19:00 ya.'}]}}]}
+
+            with patch.object(config, 'ASK_WORKER_URL', 'local'), \
+                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini):
+                for i in range(50):
+                    api_lokal.ask_record(api_lokal.AskRecordBody(
+                        chat_id='grup1@g.us',
+                        msg_id=f'm{i}',
+                        sender_jid='628111@s.whatsapp.net',
+                        sender_name='Budi Santoso',
+                        phone='628111',
+                        text=f'Pesan ke {i} tentang rapat',
+                    ))
+                ctx = eng.db.ambil_konteks_chat('grup1@g.us')
+                self.assertIn('agenda rapat Jumat', ctx['summary'])
+
+                # Query teks normal dari non-owner -> langsung dijawab + bawa participants untuk mention
+                b64_txt = base64.b64encode(b'catatan rapat penting').decode('ascii')
+                q_ok = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='grup1@g.us',
+                    is_group=True,
+                    sender_jid='628111@s.whatsapp.net',
+                    sender_name='Budi',
+                    is_owner=False,
+                    prompt_text='kapan rapat?',
+                    inbox_files=[{'filename': 'nota.txt', 'mime_type': 'text/plain', 'data_base64': b64_txt}],
+                ))
+                self.assertEqual(q_ok['status'], 'ok')
+                self.assertIn('@Budi', q_ok['teks'])
+                self.assertTrue(len(q_ok['participants']) >= 1)
+
+                # Track pesan AI -> clear lookup & mark_cleared
+                key1 = {'remoteJid': 'grup1@g.us', 'fromMe': True, 'id': 'AI_MSG_1'}
+                key2 = {'remoteJid': 'grup1@g.us', 'fromMe': True, 'id': 'AI_MSG_2'}
+                api_lokal.ask_track_ai(api_lokal.AskTrackAiBody(chat_id='grup1@g.us', wa_msg_id='AI_MSG_1', wa_msg_key=key1))
+                api_lokal.ask_track_ai(api_lokal.AskTrackAiBody(chat_id='grup1@g.us', wa_msg_id='AI_MSG_2', wa_msg_key=key2))
+                found = api_lokal.ask_clear_lookup(api_lokal.AskClearLookupBody(chat_id='grup1@g.us', jumlah=1, target_wa_msg_id='AI_MSG_1'))
+                self.assertEqual(len(found['items']), 1)
+                self.assertEqual(found['items'][0]['wa_msg_id'], 'AI_MSG_1')
+                api_lokal.ask_mark_cleared(api_lokal.AskMarkClearedBody(ids=[found['items'][0]['id']]))
+
+                # Layer 1 approval gate: non-owner minta buat PDF
+                q_pdf = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='grup1@g.us',
+                    is_group=True,
+                    sender_jid='628222@s.whatsapp.net',
+                    sender_name='Andi',
+                    is_owner=False,
+                    prompt_text='tolong buatkan pdf 20 halaman soal kucing',
+                ))
+                self.assertEqual(q_pdf['status'], 'needs_approval')
+                self.assertTrue(q_pdf['approval_code'].startswith('A'))
+                self.assertIn('/setuju', q_pdf['owner_dm'])
+
+                # Owner menyetujui -> file outbox dihasilkan & dikirim ke grup1@g.us
+                app_res = api_lokal.ask_approve(api_lokal.AskApproveBody(code=q_pdf['approval_code'], setuju=True))
+                self.assertTrue(app_res['ok'])
+                self.assertEqual(app_res['aksi'], 'approved')
+                self.assertEqual(len(app_res['outbox_files']), 1)
+                self.assertEqual(app_res['outbox_files'][0]['filename'], 'ringkasan.pdf')
+
+                # Layer 2 approval gate: non-owner menghindari kata 'pdf', tapi tool mencoba bikin file
+                q_sneaky = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='grup1@g.us',
+                    is_group=True,
+                    sender_jid='628222@s.whatsapp.net',
+                    sender_name='Andi',
+                    is_owner=False,
+                    prompt_text='kemas catatan ini menjadi berkas cetak resmi dong',
+                ))
+                self.assertEqual(q_sneaky['status'], 'needs_approval')
+                rej_res = api_lokal.ask_approve(api_lokal.AskApproveBody(code=q_sneaky['approval_code'], setuju=False))
+                self.assertEqual(rej_res['aksi'], 'rejected')
+
+                # /ask off per-grup memblokir query berikutnya hingga /ask on
+                api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=False, is_global=False))
+                q_off = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='grup1@g.us', is_group=True, sender_jid='628111@s.whatsapp.net',
+                    sender_name='Budi', is_owner=False, prompt_text='halo?',
+                ))
+                self.assertEqual(q_off['status'], 'disabled')
+                api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
+
+            # Verifikasi token rahasia pada ask_worker server
+            from fastapi import HTTPException
+            with patch.dict(os.environ, {'ASK_INTERNAL_TOKEN': 'rahasia-xyz'}):
+                with self.assertRaises(HTTPException):
+                    ask_srv._verifikasi_token('salah')
+                ask_srv._verifikasi_token('rahasia-xyz')
+        finally:
+            ask_srv.set_engine(None)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

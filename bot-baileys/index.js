@@ -43,7 +43,9 @@ muatEnvLokal();
 const API_URL = (process.env.API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const INTERVAL_PENGINGAT_MS = Math.max(15, parseInt(process.env.INTERVAL_PENGINGAT_DETIK || '60', 10) || 60) * 1000;
 const MODE_TERBUKA = ['1', 'true', 'yes', 'on'].includes((process.env.MODE_TERBUKA || '').trim().toLowerCase());
+const ASK_AKTIF = ['1', 'true', 'yes', 'on'].includes((process.env.ASK_AKTIF || '').trim().toLowerCase());
 const MAKS_MEDIA_BYTE = 10 * 1024 * 1024; // 10 MB
+const MAKS_MEDIA_ASK_BYTE = 15 * 1024 * 1024; // 15 MB untuk lampiran inbox /ask
 
 function normalisasiNomor(teks) {
     if (!teks) return '';
@@ -96,6 +98,20 @@ let versiWACache = null;
 let waktuAmbilVersiWA = 0;
 const CACHE_VERSI_WA_MS = 6 * 60 * 60 * 1000; // 6 jam
 const JEDA_RECONNECT_MS = [3000, 6000, 12000, 20000];
+const cacheMetadataGrup = new Map();
+const CACHE_METADATA_GRUP_MS = 15 * 60 * 1000;
+
+function apakahOwner(msg, whitelist = WHITELIST) {
+    const remoteJid = msg?.key?.remoteJid || '';
+    if (!remoteJid || remoteJid === 'status@broadcast') return false;
+    if (whitelist.nomorSet.size === 0 && whitelist.jidLangsungSet.size === 0) return false;
+    const kandidat = remoteJid.endsWith('@g.us')
+        ? [msg.key.participant, msg.key.participantAlt].filter(Boolean)
+        : [remoteJid, msg.key.remoteJidAlt].filter(Boolean);
+    return kandidat.some((jid) =>
+        whitelist.jidLangsungSet.has(jid) || whitelist.nomorSet.has(normalisasiNomor(jid))
+    );
+}
 
 function apakahDiizinkan(msg) {
     const remoteJid = msg.key?.remoteJid || '';
@@ -145,6 +161,154 @@ function bukaIsiPesan(message) {
     return isi;
 }
 
+function identitasBot(sock) {
+    const idRaw = sock?.user?.id || '';
+    const lidRaw = sock?.user?.lid || '';
+    const phoneDigits = normalisasiNomor(idRaw);
+    const lidBase = lidRaw ? lidRaw.split('@')[0].split(':')[0] : '';
+    return { idRaw, lidRaw, phoneDigits, lidBase };
+}
+
+function apakahTagBot(sock, contextInfo) {
+    const mentioned = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+    if (!mentioned.length) return false;
+    const bot = identitasBot(sock);
+    for (const jid of mentioned) {
+        if (!jid) continue;
+        const base = jid.split('@')[0].split(':')[0];
+        if (bot.phoneDigits && normalisasiNomor(jid) === bot.phoneDigits) return true;
+        if (bot.lidBase && base === bot.lidBase) return true;
+    }
+    return false;
+}
+
+function bersihkanPemicuAsk(teks, sockOrBot) {
+    let hasil = (teks || '').trim();
+    const bot = sockOrBot?.user ? identitasBot(sockOrBot) : (sockOrBot || {});
+    if (bot.phoneDigits) {
+        hasil = hasil.replace(new RegExp(`^@${bot.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
+    }
+    if (bot.lidBase) {
+        hasil = hasil.replace(new RegExp(`^@${bot.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
+    }
+    if (/^\/ask(?:@\S+)?(?:\s|$)/i.test(hasil)) {
+        hasil = hasil.replace(/^\/ask(?:@\S+)?\s*/i, '').trim();
+    }
+    return hasil;
+}
+
+function ambilTeksDariQuoted(quotedMessage) {
+    const inner = bukaIsiPesan(quotedMessage);
+    if (!inner) return '';
+    return (
+        inner.conversation ||
+        inner.extendedTextMessage?.text ||
+        inner.imageMessage?.caption ||
+        inner.documentMessage?.caption ||
+        inner.videoMessage?.caption ||
+        ''
+    ).trim();
+}
+
+function ambilInfoPesan(isiPesan) {
+    const teks = (
+        isiPesan?.conversation ||
+        isiPesan?.extendedTextMessage?.text ||
+        isiPesan?.imageMessage?.caption ||
+        isiPesan?.documentMessage?.caption ||
+        isiPesan?.videoMessage?.caption ||
+        ''
+    ).trim();
+    const contextInfo =
+        isiPesan?.extendedTextMessage?.contextInfo ||
+        isiPesan?.imageMessage?.contextInfo ||
+        isiPesan?.documentMessage?.contextInfo ||
+        isiPesan?.audioMessage?.contextInfo ||
+        isiPesan?.videoMessage?.contextInfo ||
+        null;
+    const quotedText = ambilTeksDariQuoted(contextInfo?.quotedMessage);
+    return { teks, contextInfo, quotedText };
+}
+
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function siapkanMentionTeks(teks, pesertaList) {
+    if (!teks || !teks.includes('@') || !Array.isArray(pesertaList) || !pesertaList.length) {
+        return { text: teks || '', mentions: [] };
+    }
+
+    // Pemetaan nama (lowercase) -> Set kandidat JID agar nama ambigu tidak salah mention
+    const petaNama = new Map();
+    for (const p of pesertaList) {
+        const jid = p?.jid || '';
+        if (!jid) continue;
+        const namaKandidat = new Set();
+        for (const sumber of [p.display_name, p.push_name]) {
+            const bersih = String(sumber || '').trim();
+            if (!bersih) continue;
+            namaKandidat.add(bersih);
+            const kataPertama = bersih.split(/\s+/)[0];
+            if (kataPertama.length >= 3) namaKandidat.add(kataPertama);
+        }
+        for (const nm of namaKandidat) {
+            const k = nm.toLowerCase();
+            if (!petaNama.has(k)) petaNama.set(k, new Map());
+            petaNama.get(k).set(jid, nm);
+        }
+    }
+
+    const unik = [];
+    for (const [keyLower, jidMap] of petaNama.entries()) {
+        if (jidMap.size === 1) {
+            const [[jid, namaAsli]] = jidMap.entries();
+            unik.push({ keyLower, jid, namaAsli });
+        }
+    }
+    unik.sort((a, b) => b.namaAsli.length - a.namaAsli.length);
+    if (!unik.length) return { text: teks, mentions: [] };
+
+    const mentionsSet = new Set();
+    const segmen = teks.split(/(```[\s\S]*?```)/g);
+    for (let i = 0; i < segmen.length; i += 2) {
+        let bagian = segmen[i];
+        for (const item of unik) {
+            const localToken = item.jid.split('@')[0].split(':')[0];
+            if (!localToken) continue;
+            const re = new RegExp(`(^|[\\s(\\[{\"'*])@${escapeRegExp(item.namaAsli)}(?=$|[\\s,.:;!?\\])}\"'*])`, 'gi');
+            bagian = bagian.replace(re, (full, prefix) => {
+                mentionsSet.add(item.jid);
+                return `${prefix}@${localToken}`;
+            });
+        }
+        segmen[i] = bagian;
+    }
+    return { text: segmen.join(''), mentions: Array.from(mentionsSet) };
+}
+
+async function ambilPesertaGrup(sock, groupJid) {
+    if (!groupJid || !groupJid.endsWith('@g.us')) return [];
+    const cached = cacheMetadataGrup.get(groupJid);
+    if (cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
+        return cached.peserta;
+    }
+    try {
+        const meta = await sock.groupMetadata(groupJid);
+        const peserta = (meta?.participants || []).map((p) => ({
+            jid: p.id,
+            phone: normalisasiNomor(p.phoneNumber || (String(p.id).endsWith('@s.whatsapp.net') ? p.id : '')),
+            display_name: p.notify || p.name || '',
+            push_name: ''
+        }));
+        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), peserta });
+        return peserta;
+    } catch (err) {
+        console.warn('[Ask] Gagal memuat metadata grup:', err.message);
+        return cached ? cached.peserta : [];
+    }
+}
+
 async function fetchDenganTimeout(url, opsi = {}, timeoutMs = 30000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -153,6 +317,18 @@ async function fetchDenganTimeout(url, opsi = {}, timeoutMs = 30000) {
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function postApiJson(pathEndpoint, body, timeoutMs = 30000) {
+    const resp = await fetchDenganTimeout(`${API_URL}${pathEndpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    }, timeoutMs);
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} pada ${pathEndpoint}`);
+    }
+    return resp.json();
 }
 
 async function kirimBalasan(sock, tujuan, data) {
@@ -167,6 +343,57 @@ async function kirimBalasan(sock, tujuan, data) {
     }
     if (data.balasan) {
         await sock.sendMessage(tujuan, { text: data.balasan });
+    }
+}
+
+async function kirimBalasanAsk(sock, chatId, hasil, quotedMsg, promptMsgId, isGroup) {
+    let peserta = Array.isArray(hasil?.participants) ? hasil.participants : [];
+    if (isGroup && !peserta.length) {
+        peserta = await ambilPesertaGrup(sock, chatId);
+    }
+
+    const opsiQuoted = quotedMsg ? { quoted: quotedMsg } : {};
+    const teksMentah = hasil?.teks || '';
+    if (teksMentah) {
+        const { text, mentions } = isGroup ? siapkanMentionTeks(teksMentah, peserta) : { text: teksMentah, mentions: [] };
+        const sent = await sock.sendMessage(
+            chatId,
+            mentions.length ? { text, mentions } : { text },
+            opsiQuoted
+        );
+        if (sent?.key?.id) {
+            postApiJson('/ask/track_ai', {
+                chat_id: chatId,
+                wa_msg_id: sent.key.id,
+                wa_msg_key: sent.key,
+                prompt_msg_id: promptMsgId || '',
+                reply_text: teksMentah
+            }, 10000).catch(() => {});
+        }
+    }
+
+    const outboxFiles = Array.isArray(hasil?.outbox_files) ? hasil.outbox_files : [];
+    for (const file of outboxFiles) {
+        if (!file?.data_base64) continue;
+        const buffer = Buffer.from(file.data_base64, 'base64');
+        const mime = (file.mime_type || 'application/octet-stream').split(';')[0].trim();
+        const capRaw = file.caption || '';
+        const { text: capText, mentions } = isGroup && capRaw
+            ? siapkanMentionTeks(capRaw, peserta)
+            : { text: capRaw, mentions: [] };
+        const payload = mime.startsWith('image/')
+            ? { image: buffer, caption: capText, ...(mentions.length ? { mentions } : {}) }
+            : { document: buffer, mimetype: mime, fileName: file.filename || 'output.pdf', caption: capText, ...(mentions.length ? { mentions } : {}) };
+        const sentFile = await sock.sendMessage(chatId, payload, opsiQuoted);
+        if (sentFile?.key?.id) {
+            postApiJson('/ask/track_ai', {
+                chat_id: chatId,
+                wa_msg_id: sentFile.key.id,
+                wa_msg_key: sentFile.key,
+                prompt_msg_id: promptMsgId || '',
+                reply_text: `[File Outbox: ${file.filename}]`
+            }, 10000).catch(() => {});
+        }
     }
 }
 
@@ -339,6 +566,238 @@ async function connectToWhatsApp() {
             if (msg.key.fromMe) continue;
 
             const from = msg.key.remoteJid;
+            if (!from || from === 'status@broadcast') continue;
+
+            const isiPesan = bukaIsiPesan(msg.message);
+            if (!isiPesan) continue;
+
+            const isGroup = from.endsWith('@g.us');
+            const isOwner = apakahOwner(msg);
+            // Simpan JID pribadi owner yang valid sebagai tujuan pengingat proaktif & DM approval
+            if (isOwner && !isGroup && (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net'))) {
+                jidTujuanPengingat = from;
+            }
+            const senderJid = isGroup
+                ? (msg.key.participant || msg.key.participantAlt || from)
+                : from;
+            const senderPhone = normalisasiNomor(
+                isGroup
+                    ? (msg.key.participantAlt || msg.key.participant || '')
+                    : (msg.key.remoteJidAlt || from)
+            );
+            const senderName = msg.pushName || '';
+            const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
+
+            if (ASK_AKTIF) {
+                // Rekam seluruh chat grup ke memori SQLite tanpa memblokir socket
+                if (isGroup && teks) {
+                    postApiJson('/ask/record', {
+                        chat_id: from,
+                        msg_id: msg.key.id || '',
+                        sender_jid: senderJid,
+                        sender_name: senderName,
+                        phone: senderPhone,
+                        text: teks
+                    }, 10000).catch((err) => {
+                        console.warn('[Ask Record]', err.message);
+                    });
+                }
+
+                const taggedBot = isGroup && apakahTagBot(sock, contextInfo);
+                const botIds = identitasBot(sock);
+                let tanpaTagAwal = (teks || '').trim();
+                if (botIds.phoneDigits) {
+                    tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+                if (botIds.lidBase) {
+                    tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+
+                // Perintah admin /ask off|on, /clear [n], /persona, /setuju, /tolak (khusus Owner)
+                if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokToggle = tanpaTagAwal.match(/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i);
+                    try {
+                        const resToggle = await postApiJson('/ask/toggle', {
+                            chat_id: from,
+                            enabled: cocokToggle[1].toLowerCase() === 'on',
+                            is_global: Boolean(cocokToggle[2])
+                        }, 15000);
+                        await sock.sendMessage(from, { text: resToggle.teks || 'Status /ask diperbarui.' }, { quoted: msg });
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal mengubah status /ask: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                if (/^\/clear(?:\s+(\d+))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokClear = tanpaTagAwal.match(/^\/clear(?:\s+(\d+))?$/i);
+                    const jumlah = cocokClear[1] ? parseInt(cocokClear[1], 10) : 1;
+                    try {
+                        const resLookup = await postApiJson('/ask/clear_lookup', {
+                            chat_id: from,
+                            jumlah,
+                            target_wa_msg_id: contextInfo?.stanzaId || ''
+                        }, 15000);
+                        const items = Array.isArray(resLookup.items) ? resLookup.items : [];
+                        const terhapusIds = [];
+                        for (const item of items) {
+                            try {
+                                await sock.sendMessage(from, { delete: item.key });
+                                terhapusIds.push(item.id);
+                            } catch (errDel) {
+                                console.warn('[Clear] Gagal hapus pesan WA:', errDel.message);
+                            }
+                        }
+                        if (terhapusIds.length) {
+                            await postApiJson('/ask/mark_cleared', { ids: terhapusIds }, 10000);
+                            await sock.sendMessage(from, { text: `🧹 Dihapus ${terhapusIds.length} pesan jawaban AI.` }, { quoted: msg });
+                        } else {
+                            await sock.sendMessage(from, { text: 'ℹ️ Tidak ditemukan pesan jawaban AI yang bisa dihapus.' }, { quoted: msg });
+                        }
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal menjalankan /clear: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                if (/^\/persona(?:\s+([\s\S]+))?$/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokPersona = tanpaTagAwal.match(/^\/persona(?:\s+([\s\S]+))?$/i);
+                    const argP = (cocokPersona[1] || '').trim();
+                    let aksi = 'get';
+                    let teksP = '';
+                    if (/^reset$/i.test(argP)) {
+                        aksi = 'reset';
+                    } else if (/^set\s+([\s\S]+)$/i.test(argP)) {
+                        aksi = 'set';
+                        teksP = argP.replace(/^set\s+/i, '').trim();
+                    } else if (argP) {
+                        aksi = 'set';
+                        teksP = argP;
+                    }
+                    try {
+                        const resP = await postApiJson('/ask/persona', { aksi, teks: teksP }, 15000);
+                        await sock.sendMessage(from, { text: resP.teks || '' }, { quoted: msg });
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses /persona: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                if (/^\/(setuju|tolak)\s+(\S+)/i.test(tanpaTagAwal)) {
+                    if (!isOwner) continue;
+                    const cocokApp = tanpaTagAwal.match(/^\/(setuju|tolak)\s+(\S+)/i);
+                    const setuju = cocokApp[1].toLowerCase() === 'setuju';
+                    const code = cocokApp[2];
+                    try {
+                        await sock.sendPresenceUpdate('composing', from);
+                        const resApp = await postApiJson('/ask/approve', { code, setuju }, 90000);
+                        if (resApp.ok && resApp.aksi === 'approved' && resApp.chat_id) {
+                            const reqNama = resApp.requester_name ? `@${resApp.requester_name} ` : '';
+                            const pesertaApp = Array.isArray(resApp.participants) ? resApp.participants.slice() : [];
+                            if (resApp.requester_jid && resApp.requester_name) {
+                                pesertaApp.push({
+                                    jid: resApp.requester_jid,
+                                    display_name: resApp.requester_name,
+                                    push_name: resApp.requester_name
+                                });
+                            }
+                            await kirimBalasanAsk(
+                                sock,
+                                resApp.chat_id,
+                                {
+                                    ...resApp,
+                                    participants: pesertaApp,
+                                    teks: reqNama ? `${reqNama}${resApp.teks || ''}` : (resApp.teks || '')
+                                },
+                                null,
+                                msg.key.id || '',
+                                String(resApp.chat_id).endsWith('@g.us')
+                            );
+                        }
+                        await sock.sendMessage(from, { text: resApp.pesan || 'Selesai.' }, { quoted: msg });
+                    } catch (err) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses persetujuan: ${err.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                // Trigger /ask (semua grup/DM) atau @tag bot (grup)
+                const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
+                if (isAskSlash || taggedBot) {
+                    const promptAsk = bersihkanPemicuAsk(teks, sock);
+                    const inboxFiles = [];
+                    const mediaObj = isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage;
+                    if (mediaObj) {
+                        try {
+                            const buffer = await downloadMediaMessage(
+                                { ...msg, message: isiPesan },
+                                'buffer',
+                                {},
+                                { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+                            );
+                            if (buffer.length > MAKS_MEDIA_ASK_BYTE) {
+                                await sock.sendMessage(from, { text: '⚠️ Ukuran file inbox terlalu besar (maksimal 15 MB).' }, { quoted: msg });
+                                continue;
+                            }
+                            const defaultName = isiPesan.imageMessage
+                                ? 'gambar.jpg'
+                                : isiPesan.audioMessage
+                                    ? 'audio.ogg'
+                                    : 'dokumen.bin';
+                            inboxFiles.push({
+                                filename: mediaObj.fileName || defaultName,
+                                mime_type: mediaObj.mimetype || 'application/octet-stream',
+                                data_base64: buffer.toString('base64')
+                            });
+                        } catch (errDl) {
+                            console.warn('[Ask Inbox] Gagal unduh lampiran:', errDl.message);
+                        }
+                    }
+
+                    if (!promptAsk && !inboxFiles.length && !quotedText) {
+                        await sock.sendMessage(
+                            from,
+                            { text: 'Ketik pertanyaan setelah /ask atau tag bot (contoh: `/ask jelaskan teori relativitas`).' },
+                            { quoted: msg }
+                        );
+                        continue;
+                    }
+
+                    try {
+                        await sock.sendPresenceUpdate('composing', from);
+                        const peserta = isGroup ? await ambilPesertaGrup(sock, from) : [];
+                        const resAsk = await postApiJson('/ask/query', {
+                            chat_id: from,
+                            is_group: isGroup,
+                            sender_jid: senderJid,
+                            sender_name: senderName || senderPhone || 'Pengguna',
+                            is_owner: isOwner,
+                            prompt_text: promptAsk,
+                            reply_context: quotedText,
+                            inbox_files: inboxFiles,
+                            participants: peserta
+                        }, 90000);
+
+                        if (resAsk.status === 'disabled') {
+                            continue;
+                        }
+                        await kirimBalasanAsk(sock, from, resAsk, msg, msg.key.id || '', isGroup);
+                        if (resAsk.status === 'needs_approval' && resAsk.owner_dm && jidTujuanPengingat) {
+                            sock.sendMessage(jidTujuanPengingat, { text: resAsk.owner_dm }).catch((errDm) => {
+                                console.warn('[Ask Approval DM]', errDm.message);
+                            });
+                        }
+                    } catch (errAsk) {
+                        console.error('[Ask Error]', errAsk.message);
+                        await sock.sendMessage(from, { text: '⚠️ Maaf, asisten /ask sedang bermasalah. Coba lagi sebentar.' }, { quoted: msg });
+                    }
+                    continue;
+                }
+            }
+
             if (!apakahDiizinkan(msg)) {
                 console.log(`[Abaikan] Pesan dari pengirim tidak terdaftar: ${from}`);
                 continue;
@@ -348,9 +807,6 @@ async function connectToWhatsApp() {
             if (!from.endsWith('@g.us') && (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net'))) {
                 jidTujuanPengingat = from;
             }
-
-            const isiPesan = bukaIsiPesan(msg.message);
-            if (!isiPesan) continue;
 
             // 1. Foto (Scan Struk Belanja)
             if (isiPesan.imageMessage) {
@@ -446,7 +902,21 @@ async function connectToWhatsApp() {
     });
 }
 
-connectToWhatsApp().catch((err) => {
-    console.error('[Baileys] Gagal menghubungkan ke WhatsApp:', err.message);
-    jadwalkanReconnect();
-});
+module.exports = {
+    normalisasiNomor,
+    apakahOwner,
+    apakahDiizinkan,
+    identitasBot,
+    apakahTagBot,
+    bersihkanPemicuAsk,
+    siapkanMentionTeks,
+    ambilInfoPesan,
+    bukaIsiPesan
+};
+
+if (require.main === module) {
+    connectToWhatsApp().catch((err) => {
+        console.error('[Baileys] Gagal menghubungkan ke WhatsApp:', err.message);
+        jadwalkanReconnect();
+    });
+}

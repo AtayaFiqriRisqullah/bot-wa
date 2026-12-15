@@ -16,4 +16,9 @@ morgana_sync.json
 gmail_credentials.json
 gmail_token.json
 gmail_sync.json
+ask_worker/.env
+ask_worker/memori.db*
+ask_worker/inbox/
+ask_worker/outbox/
+ask_worker/persona_ask.md
 *.tmp

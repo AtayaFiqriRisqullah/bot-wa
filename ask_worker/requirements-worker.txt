@@ -1,0 +1,10 @@
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+Pillow>=10.0.0
+# Opsional untuk formatting PDF/Word/Excel kaya (jika tidak ada, bot pakai generator bawaan):
+fpdf2>=2.7.9
+python-docx>=1.1.0
+openpyxl>=3.1.2

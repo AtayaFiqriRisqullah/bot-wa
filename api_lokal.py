@@ -1,6 +1,10 @@
-from fastapi import FastAPI
+from typing import Any
+
+import requests
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+import config
 from otak import pengingat_berkala, proses_media, proses_pesan_lengkap
 
 app = FastAPI(title='Bot WA Keuangan & Produktivitas')
@@ -17,6 +21,104 @@ class MediaMasuk(BaseModel):
     data_base64: str
     caption: str = ''
     pengirim: str = 'default'
+
+
+class AskRecordBody(BaseModel):
+    chat_id: str
+    msg_id: str
+    sender_jid: str = ''
+    sender_name: str = ''
+    phone: str = ''
+    text: str = ''
+
+
+class AskSyncParticipantsBody(BaseModel):
+    chat_id: str
+    participants: list[dict[str, Any]] = []
+
+
+class AskQueryBody(BaseModel):
+    chat_id: str
+    is_group: bool = False
+    sender_jid: str = ''
+    sender_name: str = ''
+    is_owner: bool = False
+    prompt_text: str = ''
+    reply_context: str = ''
+    inbox_files: list[dict[str, Any]] = []
+    participants: list[dict[str, Any]] = []
+
+
+class AskToggleBody(BaseModel):
+    chat_id: str
+    enabled: bool
+    is_global: bool = False
+
+
+class AskTrackAiBody(BaseModel):
+    chat_id: str
+    wa_msg_id: str
+    wa_msg_key: dict[str, Any]
+    prompt_msg_id: str = ''
+    reply_text: str = ''
+
+
+class AskClearLookupBody(BaseModel):
+    chat_id: str
+    jumlah: int = 1
+    target_wa_msg_id: str = ''
+
+
+class AskMarkClearedBody(BaseModel):
+    ids: list[int] = []
+
+
+class AskApproveBody(BaseModel):
+    code: str
+    setuju: bool = True
+
+
+class AskPersonaBody(BaseModel):
+    aksi: str = 'get'
+    teks: str = ''
+
+
+def _panggil_ask_worker(path, body, timeout=60):
+    target = (getattr(config, 'ASK_WORKER_URL', 'local') or 'local').strip().rstrip('/')
+    if target.lower() == 'local':
+        from ask_worker import server as ask_srv
+
+        if path == '/record':
+            return ask_srv.record_message(ask_srv.RecordMessageBody(**body))
+        if path == '/sync_participants':
+            return ask_srv.sync_participants(ask_srv.SyncParticipantsBody(**body))
+        if path == '/query':
+            return ask_srv.query_ask(ask_srv.QueryAskBody(**body))
+        if path == '/toggle':
+            return ask_srv.toggle_ask(ask_srv.ToggleAskBody(**body))
+        if path == '/track_ai':
+            return ask_srv.track_ai(ask_srv.TrackAiBody(**body))
+        if path == '/clear_lookup':
+            return ask_srv.clear_lookup(ask_srv.ClearLookupBody(**body))
+        if path == '/mark_cleared':
+            return ask_srv.mark_cleared(ask_srv.MarkClearedBody(**body))
+        if path == '/approve':
+            return ask_srv.approve_request(ask_srv.ApproveBody(**body))
+        if path == '/persona':
+            return ask_srv.manage_persona(ask_srv.PersonaBody(**body))
+        raise HTTPException(status_code=404, detail=f'Endpoint worker tidak dikenal: {path}')
+
+    headers = {}
+    token = getattr(config, 'ASK_INTERNAL_TOKEN', '') or ''
+    if token:
+        headers['X-Ask-Token'] = token
+    try:
+        resp = requests.post(f'{target}{path}', json=body, headers=headers, timeout=timeout)
+    except requests.exceptions.RequestException as e:
+        raise HTTPException(status_code=503, detail=f'Worker /ask tidak dapat dihubungi ({type(e).__name__})') from e
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:200])
+    return resp.json()
 
 
 @app.get('/health')
@@ -56,3 +158,48 @@ def proses_media_endpoint(media: MediaMasuk):
 def pengingat():
     # Dipanggil berkala oleh bot-baileys (tiap menit) untuk mengirim pengingat proaktif
     return {'pesan': pengingat_berkala()}
+
+
+@app.post('/ask/record')
+def ask_record(body: AskRecordBody):
+    return _panggil_ask_worker('/record', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/sync_participants')
+def ask_sync_participants(body: AskSyncParticipantsBody):
+    return _panggil_ask_worker('/sync_participants', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/query')
+def ask_query(body: AskQueryBody):
+    return _panggil_ask_worker('/query', body.model_dump(), timeout=90)
+
+
+@app.post('/ask/toggle')
+def ask_toggle(body: AskToggleBody):
+    return _panggil_ask_worker('/toggle', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/track_ai')
+def ask_track_ai(body: AskTrackAiBody):
+    return _panggil_ask_worker('/track_ai', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/clear_lookup')
+def ask_clear_lookup(body: AskClearLookupBody):
+    return _panggil_ask_worker('/clear_lookup', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/mark_cleared')
+def ask_mark_cleared(body: AskMarkClearedBody):
+    return _panggil_ask_worker('/mark_cleared', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/approve')
+def ask_approve(body: AskApproveBody):
+    return _panggil_ask_worker('/approve', body.model_dump(), timeout=90)
+
+
+@app.post('/ask/persona')
+def ask_persona(body: AskPersonaBody):
+    return _panggil_ask_worker('/persona', body.model_dump(), timeout=15)
