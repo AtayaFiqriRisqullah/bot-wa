@@ -39,21 +39,19 @@ from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default harian: Gemini 4 Hydrogen -> fallback ke Gemini 3.8 Flash -> fallback 1 langkah lagi ke Gemini 3.6 Flash
-# (Catatan: gemini-3.7-flash sudah deprecated & otomatis diarahkan Google ke gemini-3.8-flash)
+# Default harian: Gemini 4 Hydrogen -> jatuh bertingkat hingga seri Flash-Lite (kuota 10M TPM jauh lebih lega saat 503)
+# (Catatan: gemini-3.7-flash -> 3.8-flash, gemini-3.5-flash -> 3.6-flash, gemini-2.5-flash -> 3.5-flash-lite)
 GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
 GEMINI_FALLBACK_CADANGAN = (
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
+    'gemini-3-flash-preview',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
 )
-# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke Hydrogen -> 3.8 -> 3.6
-GEMINI_DEEP_CADANGAN = (
-    'gemini-4-neon',
-    'gemini-4-hydrogen',
-    'gemini-3.8-flash',
-    'gemini-3.6-flash',
-)
+# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke seluruh rantai harian
+GEMINI_DEEP_CADANGAN = ('gemini-4-neon',) + GEMINI_FALLBACK_CADANGAN
 _STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 _JEDA_BACKOFF_DASAR = (2.0, 5.0, 10.0, 15.0, 20.0)
 _LEVEL_THINKING_SAH = ('low', 'medium', 'high', 'xhigh', 'default', 'auto', 'off')
@@ -231,13 +229,29 @@ class AskEngine:
     def _max_prompt_chars(self):
         return _baca_int_env('ASK_MAX_PROMPT_CHARS', 4000, 500, 20000)
 
+    def _daftar_fallback(self):
+        raw = (os.environ.get('ASK_FALLBACK_MODELS') or '').strip()
+        if not raw:
+            return GEMINI_FALLBACK_CADANGAN
+        hasil = []
+        for item in raw.split(','):
+            bersih = item.strip().lstrip('/').removeprefix('models/').strip('/')
+            if bersih and bersih not in hasil:
+                hasil.append(bersih)
+        return tuple(hasil) if hasil else GEMINI_FALLBACK_CADANGAN
+
     def _kandidat_model(self, mode_deep=False):
+        cadangan = self._daftar_fallback()
         if mode_deep:
-            return GEMINI_DEEP_CADANGAN[0], list(GEMINI_DEEP_CADANGAN)
+            urutan = ['gemini-4-neon']
+            for cad in cadangan:
+                if cad not in urutan:
+                    urutan.append(cad)
+            return urutan[0], urutan
         utama = self._model_utama()
         awal = self._model_cache.get(utama, utama)
         urutan = [awal]
-        for cad in (utama,) + GEMINI_FALLBACK_CADANGAN:
+        for cad in (utama,) + cadangan:
             if cad not in urutan:
                 urutan.append(cad)
         return utama, urutan
@@ -440,7 +454,7 @@ class AskEngine:
                 msg = resp.text[:160]
             raise AskAIGagal(f'Gemini API error {resp.status_code} ({model}): {msg}')
 
-        # Mode FALLBACK (default): gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.6-flash
+        # Mode FALLBACK (default): hydrogen -> 3.8-flash -> 3.6-flash -> 3-flash-preview -> 3.5-flash-lite -> 3.1-flash-lite
         # Jika semua kandidat sementara sibuk (503/429) & sisa waktu cukup, ulang 1 ronde setelah backoff + jitter
         utama, kandidat = self._kandidat_model(mode_deep=mode_deep)
         resp = None
@@ -451,7 +465,15 @@ class AskEngine:
 
         daftar_percobaan = list(kandidat)
         for ronde in range(2):
-            urutan = daftar_percobaan if ronde == 0 else daftar_percobaan[:2]
+            if ronde == 0:
+                urutan = daftar_percobaan
+            else:
+                # Ronde 2 fokus ke model utama + kandidat ekor (Flash-Lite) yang kuota TPM-nya paling lega
+                kandidat_r2 = [daftar_percobaan[0]]
+                for m_ekor in daftar_percobaan[-2:]:
+                    if m_ekor not in kandidat_r2:
+                        kandidat_r2.append(m_ekor)
+                urutan = kandidat_r2
             if ronde == 1:
                 sisa_r = batas_waktu - time.monotonic()
                 if sisa_r < 8.0:
@@ -467,7 +489,8 @@ class AskEngine:
                     kena_timeout = True
                     break
                 masih_ada = idx < len(urutan) - 1
-                timeout_req = min(sisa, max(12.0, sisa / 2.2)) if masih_ada else max(5.0, sisa)
+                sisa_model = max(1, len(urutan) - idx)
+                timeout_req = min(sisa, max(10.0, min(25.0, sisa / max(2.0, sisa_model * 0.7)))) if masih_ada else max(5.0, sisa)
                 payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
                 url = GEMINI_ENDPOINT.format(model=model)
                 try:
