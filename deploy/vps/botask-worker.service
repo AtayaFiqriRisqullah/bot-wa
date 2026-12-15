@@ -1,0 +1,26 @@
+[Unit]
+Description=Bot-WA Isolated Gemini /ask Worker (Sandboxed User: botask)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botask
+Group=botask
+WorkingDirectory=/opt/botask-app
+Environment=PYTHONUNBUFFERED=1
+Environment=ASK_DATA_DIR=/home/botask/agent
+ExecStart=/opt/botask-app/.venv/bin/uvicorn ask_worker.server:app --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=5
+# Isolasi OS ketat: tidak bisa membaca /home/botwa (kredensial Gmail/Sheets/WA)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/botask/agent
+ReadOnlyPaths=/opt/botask-app
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

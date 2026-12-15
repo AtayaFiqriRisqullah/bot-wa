@@ -1,0 +1,18 @@
+[Unit]
+Description=Bot-WA Baileys WhatsApp Socket
+After=network-online.target botwa-api.service
+Wants=network-online.target botwa-api.service
+
+[Service]
+Type=simple
+User=botwa
+Group=botwa
+WorkingDirectory=/home/botwa/bot-wa/bot-baileys
+ExecStart=/usr/bin/node /home/botwa/bot-wa/bot-baileys/index.js
+Restart=always
+RestartSec=8
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

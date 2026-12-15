@@ -1,0 +1,19 @@
+[Unit]
+Description=Bot-WA Python FastAPI Core (Keuangan, Gmail, Morgana, Media Hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botwa
+Group=botwa
+WorkingDirectory=/home/botwa/bot-wa
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/botwa/bot-wa/.venv/bin/uvicorn api_lokal:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+# Contoh konfigurasi Caddy TLS (simpan ke /etc/caddy/Caddyfile)
+# Ganti media.domainkamu.com dengan subdomain yang diarahkan (A record) ke IP VPS.
+#
+# Keamanan: HANYA endpoint Media Bridge (/media/* dan /ws/media) yang diekspos ke internet
+# dan dilindungi header X-Media-Token. Endpoint internal (/proses, /ask/*, /pengingat)
+# tetap terisolasi di 127.0.0.1 dan mengembalikan 404 dari internet publik.
+
+media.domainkamu.com {
+    @media_bridge {
+        path /media/poll /media/result /media/status /ws/media /health
+    }
+    handle @media_bridge {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+        }
+    }
+    handle {
+        respond "Not Found" 404
+    }
+}
