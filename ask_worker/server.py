@@ -18,12 +18,15 @@ from ask_worker.gemini_ask import AskEngine
 app = FastAPI(title='Bot-WA Ask Worker Terisolasi')
 
 _ENGINE = None
+_SLASH_EXECUTOR = None
 
 
 def get_engine():
     global _ENGINE
     if _ENGINE is None:
-        _ENGINE = AskEngine()
+        _ENGINE = AskEngine(slash_executor=_SLASH_EXECUTOR)
+    elif _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
+        _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
     return _ENGINE
 
 
@@ -31,6 +34,16 @@ def set_engine(engine):
     """Override instance AskEngine (khusus untuk pengujian otomatis)."""
     global _ENGINE
     _ENGINE = engine
+    if _ENGINE is not None and _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
+        _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
+
+
+def set_slash_executor(fn):
+    """Pasang eksekutor command slash lokal pada AskEngine aktif."""
+    global _SLASH_EXECUTOR
+    _SLASH_EXECUTOR = fn
+    if _ENGINE is not None:
+        _ENGINE.set_slash_executor(fn)
 
 
 def _verifikasi_token(x_ask_token: str = Header(default='')):

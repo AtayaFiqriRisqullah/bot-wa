@@ -66,9 +66,13 @@ MAKS_URL_AUTO = 2
 MAKS_TOOL_SEARCH = 2
 MAKS_TOOL_FETCH = 2
 MAKS_TOOL_PROJECT = 3
+MAKS_TOOL_SLASH = 3
 MAKS_LOOP_TOOL = 4
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
+
+_PERINTAH_SLASH_TERLARANG = {'/ask', '/setuju', '/tolak', '/clear', '/persona'}
+_POLA_CMD_SLASH_RE = re.compile(r'^/[a-z0-9_]+$')
 
 _POLA_MINTA_FILE_RE = re.compile(
     r'\b(buat(?:kan)?|bikin(?:kan)?|make|create|jadikan|ubah\s+jadi|export|ekspor|konversi|convert|'
@@ -188,13 +192,36 @@ def _prune_old_files(root_dir, max_age_hours=RETENSI_FILE_JAM):
                 pass
 
 
-class AskEngine:
-    """Layanan terisolasi Gemini /ask (Fairy) beserta memori SQLite, inbox, outbox, dan approval."""
+def _validasi_perintah_slash(cmd, rahasia_ekstra=()):
+    """Validasi argumen tool run_slash_command agar aman, satu baris, bukan command terlarang, dan tidak membocorkan rahasia."""
+    teks = str(cmd or '').strip()
+    if not teks:
+        return False, 'Perintah slash kosong.'
+    if '\n' in teks or '\r' in teks:
+        return False, 'Perintah slash harus satu baris.'
+    if len(teks) > 300:
+        return False, 'Perintah slash terlalu panjang (maks 300 karakter).'
+    if not teks.startswith('/'):
+        return False, 'Perintah harus diawali tanda "/".'
+    token_cmd = teks.split(None, 1)[0].split('@', 1)[0].lower()
+    if not _POLA_CMD_SLASH_RE.match(token_cmd):
+        return False, f'Format perintah slash tidak valid: {token_cmd}'
+    if token_cmd in _PERINTAH_SLASH_TERLARANG:
+        return False, f'Perintah {token_cmd} tidak boleh dijalankan otomatis melalui AI.'
+    aman, alasan = validasi_argumen_tool('run_slash_command', teks, rahasia_ekstra=rahasia_ekstra)
+    if not aman:
+        return False, alasan
+    return True, teks
 
-    def __init__(self, data_dir=None, api_key=None, model=None, project_root=None):
+
+class AskEngine:
+    """Layanan terisolasi Gemini /ask beserta memori SQLite, inbox, outbox, dan approval."""
+
+    def __init__(self, data_dir=None, api_key=None, model=None, project_root=None, slash_executor=None):
         dasar = os.path.abspath(data_dir or os.environ.get('ASK_DATA_DIR') or os.path.dirname(__file__))
         self.data_dir = dasar
         self.project_root = tentukan_project_root(project_root)
+        self.slash_executor = slash_executor
         self.inbox_dir = os.path.join(dasar, 'inbox')
         self.outbox_dir = os.path.join(dasar, 'outbox')
         self.persona_file = os.path.join(dasar, 'persona_ask.md')
@@ -217,6 +244,60 @@ class AskEngine:
         self._lock_chat = threading.Lock()
         self._chat_aktif = {}
         self._pastikan_persona_ada()
+
+    def set_slash_executor(self, fn):
+        """Pasang callback eksekutor command slash lokal (mode ASK_WORKER_URL=local / pengujian)."""
+        self.slash_executor = fn
+
+    def _jalankan_slash_command(self, command, chat_id, is_owner, tenggat=None):
+        """Eksekusi perintah slash bot-wa secara aman (in-process di mode lokal, atau HTTP terotentikasi di mode VPS)."""
+        if not is_owner:
+            raise PermissionError('Eksekusi command slash melalui AI hanya diizinkan untuk Owner.')
+        if callable(self.slash_executor):
+            res = self.slash_executor(command, chat_id, True)
+            if isinstance(res, dict):
+                return res
+            return {'teks': str(res or '')}
+
+        bot_api_url = (os.environ.get('ASK_BOT_API_URL') or '').strip().rstrip('/')
+        if bot_api_url:
+            if requests is None:
+                raise RuntimeError('Library requests belum terpasang.')
+            sisa = (float(tenggat) - time.monotonic()) if tenggat is not None else 25.0
+            if sisa <= 3.0:
+                raise AskTimeout('Sisa waktu tidak cukup untuk menjalankan perintah slash.')
+            headers = {}
+            token = (os.environ.get('ASK_INTERNAL_TOKEN') or '').strip()
+            if token:
+                headers['X-Ask-Token'] = token
+            resp = requests.post(
+                f'{bot_api_url}/internal/slash',
+                json={'teks': command, 'pengirim': chat_id, 'is_owner': True},
+                headers=headers,
+                timeout=min(25.0, max(5.0, sisa * 0.5)),
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f'Gagal menjalankan command ({resp.status_code}): {resp.text[:160]}')
+            data = resp.json()
+            return {
+                'teks': str(data.get('balasan') or data.get('teks') or ''),
+                'gambar_base64': data.get('gambar_base64'),
+                'caption': data.get('caption'),
+            }
+
+        # Fallback lokal bila AskEngine dipanggil langsung dari repo utama tanpa api_lokal
+        try:
+            import otak as _otak_lokal
+            return _otak_lokal.proses_pesan_lengkap(
+                command,
+                pengirim=chat_id,
+                izinkan_fallback_ai_chat=False,
+                is_owner=True,
+            )
+        except ImportError as e:
+            raise RuntimeError(
+                'Bridge eksekutor command slash (ASK_BOT_API_URL) belum dikonfigurasi pada worker terisolasi.'
+            ) from e
 
     def _api_key(self):
         if self.api_key_override is not None:
@@ -829,7 +910,7 @@ class AskEngine:
                 {
                     'name': 'read_project_file',
                     'description': (
-                        'Baca isi file sumber/dokumentasi project bot-wa secara read-only (khusus Master).'
+                        'Baca isi file sumber/dokumentasi project bot-wa secara read-only (khusus Owner).'
                     ),
                     'parameters': {
                         'type': 'object',
@@ -839,6 +920,26 @@ class AskEngine:
                             'num_lines': {'type': 'integer', 'description': 'Jumlah baris yang dibaca (maks 200).'},
                         },
                         'required': ['path'],
+                    },
+                },
+                {
+                    'name': 'run_slash_command',
+                    'description': (
+                        'Jalankan perintah slash bot-wa milik Owner secara langsung (misal /saldo, /rekap, /hariini, '
+                        '/riwayat, /out, /qris, /in, /transfer, /tarik, /topup, /undo, /grafik, /cari_transaksi, '
+                        '/gmail, /koreksi, /pintasan, /batas, /tagihan, /cuaca, /ingatkan, /deadline, /morgana, '
+                        '/tugas, /todo, /pagi, /malam, /catat, /catatan, /cari, /play, /pause, /stop, /next, /prev, '
+                        '/lagu, /bantuan). WAJIB hanya dipanggil bila diminta langsung oleh Owner di PROMPT_USER.'
+                    ),
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'command': {
+                                'type': 'string',
+                                'description': 'Perintah slash lengkap satu baris diawali "/", misal "/saldo", "/cuaca bandung", atau "/qris mandiri 18rb kopi".',
+                            },
+                        },
+                        'required': ['command'],
                     },
                 },
             ])
@@ -860,7 +961,7 @@ class AskEngine:
             '4. Jika menjawab memakai hasil `web_search` atau `fetch_url`, cantumkan sumber/domain asli secara ringkas tanpa mengarang URL.'
         )
         bagian = [
-            aturan_keamanan_sistem(nonce_aktif),
+            aturan_keamanan_sistem(nonce_aktif, is_owner=is_owner),
             aturan_akurasi,
             ringkasan_fitur_bot(is_owner=is_owner),
             f'Waktu saat ini (WIB): {sekarang_wib().strftime("%Y-%m-%d %H:%M")}',
@@ -1059,6 +1160,7 @@ class AskEngine:
             hitung_search = 0
             hitung_fetch = 0
             hitung_project = 0
+            hitung_slash = 0
 
             for _ in range(MAKS_LOOP_TOOL):
                 sisa_loop = tenggat_total - time.monotonic()
@@ -1233,6 +1335,51 @@ class AskEngine:
                                 hasil_tool = {'result': bungkus_data_tak_dipercaya('FILE_PROJECT', teks_proj, nonce)}
                             except Exception as e:
                                 hasil_tool = {'error': str(e)}
+                    elif nama_fn == 'run_slash_command':
+                        cmd_raw = str(args.get('command') or '').strip()
+                        if not is_owner:
+                            hasil_tool = {'error': 'Eksekusi command slash melalui AI hanya diizinkan untuk Owner.'}
+                        elif hitung_slash >= MAKS_TOOL_SLASH:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_SLASH} eksekusi command slash per permintaan tercapai.'}
+                        else:
+                            aman_cmd, nilai_cmd = _validasi_perintah_slash(cmd_raw, rahasia_ekstra=[kunci_api])
+                            if not aman_cmd:
+                                hasil_tool = {'error': nilai_cmd}
+                            else:
+                                hitung_slash += 1
+                                try:
+                                    res_cmd = self._jalankan_slash_command(
+                                        nilai_cmd,
+                                        chat_id,
+                                        is_owner=True,
+                                        tenggat=tenggat_total,
+                                    )
+                                    teks_cmd = sanitasi_output_rahasia(
+                                        str(res_cmd.get('teks') or res_cmd.get('balasan') or ''),
+                                        rahasia_ekstra=[kunci_api],
+                                    )
+                                    gambar_b64 = res_cmd.get('gambar_base64')
+                                    if gambar_b64 and len(outbox_files) < MAKS_FILE_OUTBOX:
+                                        cap_gbr = sanitasi_output_rahasia(
+                                            str(res_cmd.get('caption') or f'Hasil {nilai_cmd}'),
+                                            rahasia_ekstra=[kunci_api],
+                                        )
+                                        outbox_files.append({
+                                            'filename': f'hasil_command_{hitung_slash}.png',
+                                            'mime_type': 'image/png',
+                                            'data_base64': str(gambar_b64),
+                                            'caption': cap_gbr[:400],
+                                        })
+                                        teks_cmd = (teks_cmd + '\n[Gambar grafik/hasil turut dilampirkan ke chat.]').strip()
+                                    hasil_tool = {
+                                        'result': bungkus_data_tak_dipercaya(
+                                            'HASIL_COMMAND',
+                                            teks_cmd or '(perintah selesai tanpa teks tambahan)',
+                                            nonce,
+                                        )
+                                    }
+                                except Exception as e:
+                                    hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
                     else:
                         hasil_tool = {'error': f'Tool tidak dikenal: {nama_fn}'}
 

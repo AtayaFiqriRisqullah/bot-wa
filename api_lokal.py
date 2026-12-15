@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 from typing import Any
 
 import requests
@@ -91,10 +92,26 @@ def _timeout_ask_proxy():
     return max(30, int(getattr(config, 'ASK_TIMEOUT_DETIK', 75) or 75) + 15)
 
 
+def _eksekusi_slash_lokal(command, pengirim='default', is_owner=True):
+    """Eksekutor in-process untuk tool run_slash_command milik AI (khusus Owner)."""
+    if not is_owner:
+        raise PermissionError('Eksekusi command slash melalui AI hanya diizinkan untuk Owner.')
+    cmd = str(command or '').strip()
+    if not cmd.startswith('/'):
+        raise ValueError('Perintah harus diawali "/".')
+    return proses_pesan_lengkap(
+        cmd,
+        pengirim=pengirim,
+        izinkan_fallback_ai_chat=False,
+        is_owner=True,
+    )
+
+
 def _panggil_ask_worker(path, body, timeout=60):
     target = (getattr(config, 'ASK_WORKER_URL', 'local') or 'local').strip().rstrip('/')
     if target.lower() == 'local':
         from ask_worker import server as ask_srv
+        ask_srv.set_slash_executor(_eksekusi_slash_lokal)
 
         if path == '/record':
             return ask_srv.record_message(ask_srv.RecordMessageBody(**body))
@@ -162,9 +179,28 @@ def health():
     return {'ok': True}
 
 
+@app.post('/internal/slash')
+def internal_slash(pesan: PesanMasuk, x_ask_token: str = Header(default='')):
+    """Bridge internal terotentikasi agar worker /ask terisolasi (VPS) bisa mengeksekusi slash command Owner."""
+    expected = (getattr(config, 'ASK_INTERNAL_TOKEN', '') or '').strip()
+    if expected and not hmac.compare_digest((x_ask_token or '').encode('utf-8'), expected.encode('utf-8')):
+        raise HTTPException(status_code=401, detail='Token worker /ask tidak valid')
+    if not pesan.is_owner:
+        raise HTTPException(status_code=403, detail='Eksekusi command slash melalui AI hanya untuk Owner.')
+    cmd = (pesan.teks or '').strip()
+    if not cmd.startswith('/') or '\n' in cmd or '\r' in cmd:
+        raise HTTPException(status_code=400, detail='Perintah slash harus satu baris dan diawali "/".')
+    hasil = _eksekusi_slash_lokal(cmd, pengirim=pesan.pengirim, is_owner=True)
+    return {
+        'balasan': hasil['teks'],
+        'gambar_base64': hasil.get('gambar_base64'),
+        'caption': hasil.get('caption'),
+    }
+
+
 @app.post('/proses')
 def proses(pesan: PesanMasuk):
-    # Memasukkan teks dari Node.js ke otak botmu (teruskan ke Fairy AI jika mode_dm_ask aktif & bukan perintah lokal)
+    # Memasukkan teks dari Node.js ke otak botmu (teruskan ke AI jika mode_dm_ask aktif & bukan perintah lokal)
     boleh_fallback_ask = bool(pesan.mode_dm_ask and getattr(config, 'ASK_AKTIF', False))
     hasil = proses_pesan_lengkap(
         pesan.teks,

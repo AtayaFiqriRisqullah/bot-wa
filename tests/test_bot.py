@@ -1752,6 +1752,142 @@ class TestBotWA(unittest.TestCase):
             res_priv = api_lokal.proses(api_lokal.PesanMasuk(teks=cmd_privat, is_owner=False))
             self.assertIn('khusus untuk Owner', res_priv['balasan'])
 
+    def test_ask_run_slash_command(self):
+        import tempfile
+        from fastapi import HTTPException
+        from ask_worker import gemini_ask, server as ask_srv
+
+        # 1. Validasi argumen run_slash_command
+        self.assertTrue(gemini_ask._validasi_perintah_slash('/saldo')[0])
+        self.assertTrue(gemini_ask._validasi_perintah_slash('/qris mandiri 18rb kopi')[0])
+        for buruk in ('', 'saldo', '/saldo\n/undo', '/ask halo', '/setuju A1', '/tolak A1', '/clear 2', '/persona reset', '/saldo secret-key-999'):
+            ok_v, _ = gemini_ask._validasi_perintah_slash(buruk, rahasia_ekstra=['secret-key-999'])
+            self.assertFalse(ok_v, f'Seharusnya ditolak: {buruk}')
+
+        with tempfile.TemporaryDirectory() as data_tmp:
+            eng = gemini_ask.AskEngine(data_dir=data_tmp, api_key='KEY_UJI_SLASH_99')
+            tools_owner = [d['name'] for d in eng._deklarasi_tools(is_owner=True)[0]['function_declarations']]
+            tools_tamu = [d['name'] for d in eng._deklarasi_tools(is_owner=False)[0]['function_declarations']]
+            self.assertIn('run_slash_command', tools_owner)
+            self.assertNotIn('run_slash_command', tools_tamu)
+
+            # 2. End-to-end via api_lokal.ask_query (mode local -> otomatis pasang _eksekusi_slash_lokal ke otak.py)
+            ask_srv.set_engine(eng)
+            langkah = {'n': 0}
+
+            def fake_gemini_slash(payload, **kwargs):
+                langkah['n'] += 1
+                if langkah['n'] == 1:
+                    return {
+                        'candidates': [{
+                            'content': {
+                                'parts': [
+                                    {'functionCall': {'name': 'run_slash_command', 'args': {'command': '/out 15rb kopi'}}},
+                                    {'functionCall': {'name': 'run_slash_command', 'args': {'command': '/saldo'}}},
+                                ]
+                            }
+                        }]
+                    }
+                # Verifikasi kedua hasil command nyata dari otak.py masuk ke respons tool
+                resps = [p['functionResponse']['response'] for p in payload['contents'][-1]['parts']]
+                self.assertIn('kopi Rp15.000', resps[0]['result'])
+                self.assertIn('Saldo', resps[1]['result'])
+                return {'candidates': [{'content': {'parts': [{'text': 'Udah aku catat kopi 15rb dan cek saldomu ya.'}]}}]}
+
+            with patch.object(config, 'ASK_WORKER_URL', 'local'), \
+                 patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_slash):
+                res_o = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='628123@s.whatsapp.net',
+                    is_group=False,
+                    sender_jid='628123@s.whatsapp.net',
+                    sender_name='Owner',
+                    is_owner=True,
+                    prompt_text='catat kopi 15rb terus cek saldo',
+                ))
+                self.assertEqual(res_o['status'], 'ok')
+                self.assertIn('15rb', res_o['teks'])
+                # Pastikan benar-benar tercatat di riwayat transaksi
+                self.assertIn('kopi', otak.proses_pesan('/riwayat').lower())
+
+            # 3. Command yang menghasilkan gambar (/grafik) otomatis melampirkan PNG ke outbox_files
+            langkah_g = {'n': 0}
+
+            def fake_exec_grafik(cmd, pengirim, is_owner):
+                return {'teks': 'Grafik bulan ini siap.', 'gambar_base64': 'iVBORw0KGgo=', 'caption': 'Grafik Desember'}
+
+            eng.set_slash_executor(fake_exec_grafik)
+
+            def fake_gemini_grafik(payload, **kwargs):
+                langkah_g['n'] += 1
+                if langkah_g['n'] == 1:
+                    return {
+                        'candidates': [{
+                            'content': {
+                                'parts': [{'functionCall': {'name': 'run_slash_command', 'args': {'command': '/grafik'}}}]
+                            }
+                        }]
+                    }
+                return {'candidates': [{'content': {'parts': [{'text': 'Ini grafik bulan ini ya.'}]}}]}
+
+            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_grafik):
+                res_g = eng.jawab_ask(
+                    chat_id='628123@s.whatsapp.net', is_group=False,
+                    sender_jid='628123@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='kasih lihat grafik pengeluaran bulan ini',
+                )
+                self.assertEqual(res_g['status'], 'ok')
+                self.assertEqual(len(res_g['outbox_files']), 1)
+                self.assertEqual(res_g['outbox_files'][0]['mime_type'], 'image/png')
+                self.assertEqual(res_g['outbox_files'][0]['data_base64'], 'iVBORw0KGgo=')
+
+            # 4. Layer-2 Hard Gate: Non-owner tidak boleh eksekusi run_slash_command meski model memanggilnya
+            dipanggil_tamu = []
+            eng.set_slash_executor(lambda cmd, pengirim, is_owner: dipanggil_tamu.append(cmd) or {'teks': 'BAHAYA'})
+            langkah_t = {'n': 0}
+
+            def fake_gemini_tamu(payload, **kwargs):
+                langkah_t['n'] += 1
+                if langkah_t['n'] == 1:
+                    return {
+                        'candidates': [{
+                            'content': {
+                                'parts': [{'functionCall': {'name': 'run_slash_command', 'args': {'command': '/saldo'}}}]
+                            }
+                        }]
+                    }
+                err_msg = payload['contents'][-1]['parts'][0]['functionResponse']['response'].get('error', '')
+                self.assertIn('hanya diizinkan untuk Owner', err_msg)
+                return {'candidates': [{'content': {'parts': [{'text': 'Maaf, perintah itu khusus Owner.'}]}}]}
+
+            with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_gemini_tamu):
+                res_t = eng.jawab_ask(
+                    chat_id='628999@s.whatsapp.net', is_group=False,
+                    sender_jid='628999@s.whatsapp.net', sender_name='Budi',
+                    is_owner=False, prompt_text='cek saldo dong',
+                )
+                self.assertEqual(res_t['status'], 'ok')
+                self.assertEqual(dipanggil_tamu, [])
+
+            # 5. Endpoint VPS /internal/slash: wajib token sah, is_owner=True, dan diawali '/'
+            with patch.object(config, 'ASK_INTERNAL_TOKEN', 'tok-rahasia-vps'):
+                with self.assertRaises(HTTPException) as cm401:
+                    api_lokal.internal_slash(api_lokal.PesanMasuk(teks='/saldo', is_owner=True), x_ask_token='salah')
+                self.assertEqual(cm401.exception.status_code, 401)
+                with self.assertRaises(HTTPException) as cm403:
+                    api_lokal.internal_slash(api_lokal.PesanMasuk(teks='/saldo', is_owner=False), x_ask_token='tok-rahasia-vps')
+                self.assertEqual(cm403.exception.status_code, 403)
+                with self.assertRaises(HTTPException) as cm400:
+                    api_lokal.internal_slash(api_lokal.PesanMasuk(teks='saldo', is_owner=True), x_ask_token='tok-rahasia-vps')
+                self.assertEqual(cm400.exception.status_code, 400)
+                ok_vps = api_lokal.internal_slash(
+                    api_lokal.PesanMasuk(teks='/saldo', pengirim='628123@s.whatsapp.net', is_owner=True),
+                    x_ask_token='tok-rahasia-vps',
+                )
+                self.assertIn('Saldo', ok_vps['balasan'])
+
+            ask_srv.set_slash_executor(None)
+            ask_srv.set_engine(None)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

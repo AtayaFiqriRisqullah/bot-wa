@@ -66,6 +66,7 @@ ASK_TIMEOUT_DETIK=75
 ASK_RATE_LIMIT_MENIT=6
 ASK_RATE_LIMIT_JAM=30
 ASK_PROJECT_ROOT=/opt/botask-app/project_src
+ASK_BOT_API_URL=http://127.0.0.1:8000
 ASK_INTERNAL_TOKEN=${ASK_TOKEN}
 EOF
   chown botask:botask /home/botask/agent/.env

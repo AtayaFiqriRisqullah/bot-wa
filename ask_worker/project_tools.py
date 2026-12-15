@@ -202,5 +202,6 @@ def ringkasan_fitur_bot(is_owner=False):
         '  - `/ingatkan` (`/remind`), `/deadline`, `/morgana` (`/tugas`), `/todo`, `/cuaca [kota]` (bisa tanpa `/`), `/pagi`, `/malam`, `/catat` (`/ide`), `/catatan`, `/cari`.\n'
         '  - Musik PC: `/play` (`putar <judul>`), `pause`/`jeda`, `stop`, `next`/`skip`, `prev`, `lagu`/`musik`.\n'
         '- Perintah bantuan: `/bantuan` (alias `/help`, `/menu`).\n'
+        '- Eksekusi Command Slash (Khusus Owner): Kamu bisa langsung menjalankan perintah slash bot-wa di atas lewat tool `run_slash_command` (misal `"/saldo"`, `"/cuaca bandung"`, `"/qris mandiri 18rb kopi"`, `"/play lofi"`, `"/grafik"`, `"/gmail cek"`, `"/morgana"`, `"/ingatkan 30m cek kompor"`) saat Owner memintanya dalam bahasa natural maupun lewat command. Jangan panggil `run_slash_command` untuk `/ask`, `/clear`, `/persona`, `/setuju`, atau `/tolak`.\n'
         '- Akses File Project (Khusus Owner): Kamu terhubung secara read-only dengan file project `bot-wa` melalui tool `list_project_files`, `search_project_files`, dan `read_project_file`. Gunakan tool ini bila Owner menanyakan isi kode, struktur project, daftar command terbaru di source code, atau cara kerja fitur tertentu.'
     )
