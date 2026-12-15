@@ -1,6 +1,7 @@
 import functools
 import json
 import os
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -74,6 +75,9 @@ KONFIRMASI_FILE = os.path.join(_DIREKTORI, 'konfirmasi.json')
 # Daftar deadline tugas yang disinkronkan dari Morgana Companion + antrean outbox selesai.
 MORGANA_SYNC_FILE = os.path.join(_DIREKTORI, 'morgana_sync.json')
 
+# State & riwayat sinkronisasi Gmail Bank Monitor (gmail_sync.json).
+GMAIL_SYNC_FILE = os.path.join(_DIREKTORI, 'gmail_sync.json')
+
 # Gangguan jaringan sesaat: koneksi di-reset, sinyal HP pindah, timeout, dan sejenisnya.
 # Panggilan ke Google yang gagal karena ini aman diulang, sebab semua panggilan di file
 # ini idempotent (membaca, menulis ke rentang yang sama persis, atau mengosongkan rentang),
@@ -130,6 +134,7 @@ _kunci_pengingat_cepat = threading.Lock()
 _kunci_tagihan = threading.Lock()
 _kunci_konfirmasi = threading.Lock()
 _kunci_morgana = threading.Lock()
+_kunci_gmail = threading.Lock()
 
 
 def _dapatkan_buku():
@@ -829,3 +834,189 @@ def batalkan_terakhir():
         if not aman:
             raise RiwayatBerubah(entri['ringkasan'])
         return entri['ringkasan'], entri['waktu']
+
+
+# ---------------------------------------------------------------------------
+# Gmail Bank Monitor state, deduplikasi riwayat, dan koreksi kategori
+# ---------------------------------------------------------------------------
+
+def _normalisasi_gmail_state(data):
+    if not isinstance(data, dict):
+        data = {}
+    processed = data.get('processed_ids')
+    entries = data.get('entries')
+    try:
+        next_seq = max(1, int(data.get('next_seq') or 1))
+    except (TypeError, ValueError):
+        next_seq = 1
+    return {
+        'processed_ids': [str(x) for x in processed if str(x).strip()][-500:] if isinstance(processed, list) else [],
+        'mulai_sejak': str(data.get('mulai_sejak') or ''),
+        'last_poll': str(data.get('last_poll') or ''),
+        'entries': [dict(e) for e in entries if isinstance(e, dict)][-50:] if isinstance(entries, list) else [],
+        'next_seq': next_seq,
+    }
+
+
+def baca_gmail_sync():
+    """Salinan state Gmail Bank Monitor."""
+    with _kunci_gmail:
+        return _normalisasi_gmail_state(_baca_json(GMAIL_SYNC_FILE))
+
+
+def ubah_gmail_sync(ubah):
+    """Baca state Gmail Bank Monitor, jalankan ubah(state), dan simpan secara atomik jika berubah."""
+    with _kunci_gmail:
+        state = _normalisasi_gmail_state(_baca_json(GMAIL_SYNC_FILE))
+        sebelum = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        hasil = ubah(state)
+        state['processed_ids'] = state['processed_ids'][-500:]
+        state['entries'] = state['entries'][-50:]
+        if json.dumps(state, ensure_ascii=False, sort_keys=True) != sebelum:
+            _tulis_json_atomik(GMAIL_SYNC_FILE, state)
+        return hasil
+
+
+def _cocok_jenis_riwayat(tulisan, ringkasan_low, jenis):
+    if not jenis:
+        return True
+    if jenis == 'pemasukan_bank':
+        return any(str(t.get('rentang', '')).upper().startswith('T') for t in tulisan)
+    if jenis == 'tarik_tunai':
+        return 'tarik' in ringkasan_low or any('tarik uang' in str(t.get('nama', '')).lower() for t in tulisan)
+    # qris_debit / transfer_keluar -> pengeluaran dari rekening bank
+    ada_pengeluaran = any(
+        any(str(t.get('rentang', '')).upper().startswith(col) for col, _ in KATEGORI.values())
+        for t in tulisan
+    )
+    return ada_pengeluaran or 'qris' in ringkasan_low
+
+
+def cari_kemiripan_riwayat(bank, nominal, waktu_ref=None, jenis=None, toleransi_menit=30):
+    """Kembalikan ringkasan entri riwayat yang mirip (bank & nominal sama dalam +/-30 menit), atau None."""
+    try:
+        nominal_int = int(round(float(nominal)))
+    except (TypeError, ValueError):
+        return None
+    if nominal_int <= 0:
+        return None
+    ref = waktu_ref or sekarang()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=WIB)
+    else:
+        ref = ref.astimezone(WIB)
+    bank_low = (bank or '').strip().lower()
+    batas_detik = max(1, int(toleransi_menit)) * 60
+
+    with _kunci_riwayat:
+        daftar = _baca_riwayat()
+
+    for entri in reversed(daftar):
+        try:
+            wt = datetime.fromisoformat(str(entri.get('waktu') or ''))
+        except ValueError:
+            continue
+        if wt.tzinfo is None:
+            wt = wt.replace(tzinfo=WIB)
+        else:
+            wt = wt.astimezone(WIB)
+        if abs((ref - wt).total_seconds()) > batas_detik:
+            continue
+
+        tulisan = entri.get('tulisan') or []
+        ringkasan = str(entri.get('ringkasan') or '')
+        gabungan = (ringkasan + ' ' + ' '.join(str(t.get('nama', '')) for t in tulisan)).lower()
+        if bank_low and bank_low not in gabungan:
+            continue
+        if not _cocok_jenis_riwayat(tulisan, ringkasan.lower(), jenis):
+            continue
+
+        for t in tulisan:
+            try:
+                if t.get('jenis') == 'tambah':
+                    delta = float(t['nominal']) - float(t.get('sebelum') or 0)
+                else:
+                    delta = abs(float(t.get('nominal') or 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if int(round(delta)) == nominal_int:
+                return ringkasan
+    return None
+
+
+def _cari_tulisan_pengeluaran(tulisan):
+    """Cari entri tulis milik tabel pengeluaran (salah satu dari 4 kategori KATEGORI)."""
+    for idx, t in enumerate(tulisan):
+        rentang = str(t.get('rentang') or '').strip().upper()
+        m = re.match(r'^([A-Z]+)(\d+):([A-Z]+)(\d+)$', rentang)
+        if not m:
+            continue
+        kol_awal, baris_awal = m.group(1), int(m.group(2))
+        if baris_awal < BARIS_AWAL:
+            continue
+        for kat, (ka, kb) in KATEGORI.items():
+            if kol_awal == ka:
+                return idx, kat, t
+    return None, None, None
+
+
+@_satu_per_satu
+def ubah_kategori_pengeluaran(tulisan, kategori_baru, ringkasan_lama=None, ringkasan_baru=None):
+    """Pindahkan baris pengeluaran pada `tulisan` ke `kategori_baru` di sheet yang sama.
+
+    Mengembalikan (tab, kategori_lama, baris_baru, rentang_baru).
+    """
+    if kategori_baru not in KATEGORI:
+        raise ValueError('Kategori tidak valid: ' + str(kategori_baru))
+    idx_exp, kat_lama, t_exp = _cari_tulisan_pengeluaran(tulisan)
+    if t_exp is None:
+        raise ValueError('Catatan ini tidak memiliki baris pengeluaran untuk dikoreksi.')
+    if kat_lama == kategori_baru:
+        return t_exp['tab'], kat_lama, int(re.search(r'(\d+)$', t_exp['rentang']).group(1)), t_exp['rentang']
+
+    ws = _tab(t_exp['tab'])
+    if not _sel_masih_sama(ws, t_exp):
+        raise RiwayatBerubah(str(t_exp.get('nama') or ''))
+
+    sel = ws.get(t_exp['rentang'], value_render_option='UNFORMATTED_VALUE')
+    nilai_baris = list(sel[0]) if sel else []
+    tgl_obj = _tanggal_dari_sel(nilai_baris[1]) if len(nilai_baris) >= 2 else None
+
+    kol_awal, kol_akhir = KATEGORI[kategori_baru]
+    baris_baru = _baris_kosong(ws, kol_awal)
+    rentang_baru = f'{kol_awal}{baris_baru}:{kol_akhir}{baris_baru}'
+    nama_asli = str(t_exp['nama']).lstrip("'")
+    nominal = t_exp['nominal']
+    ws.update(
+        range_name=rentang_baru,
+        values=[[_aman_teks_sel(nama_asli), _tanggal(tgl_obj), nominal]],
+        raw=False,
+    )
+    ws.batch_clear([t_exp['rentang']])
+
+    t_baru = {
+        'tab': ws.title,
+        'rentang': rentang_baru,
+        'nama': nama_asli,
+        'nominal': nominal,
+    }
+    rentang_lama = t_exp['rentang']
+    tulisan[idx_exp] = t_baru
+
+    with _kunci_riwayat:
+        daftar = _baca_riwayat()
+        berubah = False
+        for entri in reversed(daftar):
+            for i, tw in enumerate(entri.get('tulisan') or []):
+                if tw.get('tab') == ws.title and tw.get('rentang') == rentang_lama:
+                    entri['tulisan'][i] = dict(t_baru)
+                    if ringkasan_baru and (not ringkasan_lama or entri.get('ringkasan') == ringkasan_lama):
+                        entri['ringkasan'] = ringkasan_baru
+                    berubah = True
+                    break
+            if berubah:
+                break
+        if berubah:
+            _tulis_riwayat(daftar)
+
+    return ws.title, kat_lama, baris_baru, rentang_baru

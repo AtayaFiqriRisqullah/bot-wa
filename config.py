@@ -48,3 +48,16 @@ MORGANA_SYNC_INTERVAL_MENIT = max(
 MORGANA_PENGINGAT_AKTIF = os.environ.get('MORGANA_PENGINGAT_AKTIF', 'true').strip().lower() not in (
     '0', 'false', 'no', 'off'
 )
+
+# Gmail Bank Monitor (OAuth 2.0 gmail.readonly -> Monthly Budget)
+GMAIL_AKTIF = os.environ.get('GMAIL_AKTIF', 'true').strip().lower() not in (
+    '0', 'false', 'no', 'off'
+)
+GMAIL_CREDENTIALS_FILE = os.environ.get('GMAIL_CREDENTIALS_FILE', 'gmail_credentials.json').strip()
+GMAIL_TOKEN_FILE = os.environ.get('GMAIL_TOKEN_FILE', 'gmail_token.json').strip()
+GMAIL_TOKEN_JSON = os.environ.get('GMAIL_TOKEN_JSON', '').strip()
+GMAIL_POLL_INTERVAL_MENIT = max(
+    1, int(os.environ.get('GMAIL_POLL_INTERVAL_MENIT', '3') or '3')
+)
+GMAIL_QUERY_HARI = max(1, int(os.environ.get('GMAIL_QUERY_HARI', '2') or '2'))
+GMAIL_BANK_SENDERS = os.environ.get('GMAIL_BANK_SENDERS', '').strip()

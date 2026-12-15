@@ -13,4 +13,7 @@ pengingat_cepat.json
 tagihan.json
 konfirmasi.json
 morgana_sync.json
+gmail_credentials.json
+gmail_token.json
+gmail_sync.json
 *.tmp

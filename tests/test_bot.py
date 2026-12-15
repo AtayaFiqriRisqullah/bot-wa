@@ -61,19 +61,42 @@ def _pasang_stub_jika_perlu():
             mod_h.HttpLib2Error = HttpLib2Error
             sys.modules['httplib2'] = mod_h
 
-    if 'google.auth.exceptions' not in sys.modules:
+    if 'google.auth.exceptions' not in sys.modules or 'google.oauth2.credentials' not in sys.modules:
         try:
             import google.auth.exceptions  # noqa: F401
+            import google.auth.transport.requests  # noqa: F401
+            import google.oauth2.credentials  # noqa: F401
         except ImportError:
             for nama in ('google', 'google.auth', 'google.auth.exceptions',
-                         'google.oauth2', 'google.oauth2.service_account'):
+                         'google.auth.transport', 'google.auth.transport.requests',
+                         'google.oauth2', 'google.oauth2.service_account',
+                         'google.oauth2.credentials'):
                 sys.modules.setdefault(nama, types.ModuleType(nama))
 
             class TransportError(Exception):
                 pass
 
+            class _FakeCredentials:
+                def __init__(self, expired=False, refresh_token='rt'):
+                    self.expired = expired
+                    self.refresh_token = refresh_token
+
+                @classmethod
+                def from_authorized_user_info(cls, info, scopes=None):
+                    return cls(expired=False, refresh_token=info.get('refresh_token', ''))
+
+                def refresh(self, req):
+                    self.expired = False
+
+                def to_json(self):
+                    return '{"token":"t","refresh_token":"rt"}'
+
             sys.modules['google.auth.exceptions'].TransportError = TransportError
+            sys.modules['google.auth.transport'].requests = sys.modules['google.auth.transport.requests']
+            sys.modules['google.auth.transport.requests'].Request = type('Request', (), {})
             sys.modules['google.oauth2'].service_account = sys.modules['google.oauth2.service_account']
+            sys.modules['google.oauth2'].credentials = sys.modules['google.oauth2.credentials']
+            sys.modules['google.oauth2.credentials'].Credentials = _FakeCredentials
             sys.modules['google.oauth2.service_account'].Credentials = type(
                 'Credentials', (), {'from_service_account_info': staticmethod(lambda *a, **kw: object())}
             )
@@ -125,6 +148,7 @@ _pasang_stub_jika_perlu()
 import ai_input  # noqa: E402
 import api_lokal  # noqa: E402
 import config  # noqa: E402
+import gmail_monitor  # noqa: E402
 import grafik  # noqa: E402
 import kalender  # noqa: E402
 import otak  # noqa: E402
@@ -320,6 +344,8 @@ class TestBotWA(unittest.TestCase):
             patch.object(penyimpanan, 'PENGINGAT_CEPAT_FILE', os.path.join(self.tmpdir.name, 'pengingat_cepat.json')),
             patch.object(penyimpanan, 'TAGIHAN_FILE', os.path.join(self.tmpdir.name, 'tagihan.json')),
             patch.object(penyimpanan, 'KONFIRMASI_FILE', os.path.join(self.tmpdir.name, 'konfirmasi.json')),
+            patch.object(penyimpanan, 'MORGANA_SYNC_FILE', os.path.join(self.tmpdir.name, 'morgana_sync.json')),
+            patch.object(penyimpanan, 'GMAIL_SYNC_FILE', os.path.join(self.tmpdir.name, 'gmail_sync.json')),
             patch.object(penyimpanan, 'sekarang', side_effect=lambda: self.kini),
             patch.object(otak, 'sekarang', side_effect=lambda: self.kini),
             patch.object(config, 'GEMINI_API_KEY', ''),
@@ -808,6 +834,194 @@ class TestBotWA(unittest.TestCase):
                           return_value=RespPalsu(200, {'candidates': [{'content': {'parts': [{'thought': True, 'text': 'hmm'}]}}]})):
             with self.assertRaises(ai_input.InputAIGagal):
                 ai_input._panggil_gemini([{'text': 'hi'}])
+
+    def test_gmail_bank_monitor_dan_koreksi(self):
+        # 1. Parsing nominal Rupiah / IDR & prioritas label transaksi di atas saldo
+        self.assertEqual(gmail_monitor.parse_nominal_email('Saldo: Rp 5.000.000\nNominal Transaksi: Rp 27.500,00'), 27500)
+        self.assertEqual(gmail_monitor.parse_nominal_email('Pembayaran QRIS sebesar IDR 125,000.00 berhasil'), 125000)
+        self.assertIsNone(gmail_monitor.parse_nominal_email('Sisa Saldo Anda Rp 4.000.000'))
+
+        # 2. Ekstraksi payload MIME HTML + abaikan OTP/promo
+        html_raw = base64.urlsafe_b64encode(
+            '<html><body><p>Transaksi QRIS BNI berhasil!</p><p>Merchant: Kopi Kenangan</p>'
+            '<p>Nominal: Rp 24.000</p></body></html>'.encode('utf-8')
+        ).decode('ascii')
+        teks_ekstrak = gmail_monitor.ekstrak_teks_email({'mimeType': 'text/html', 'body': {'data': html_raw}})
+        self.assertIn('Kopi Kenangan', teks_ekstrak)
+
+        self.assertIsNone(gmail_monitor.parse_email_bank_lokal(
+            'notifikasi@bni.co.id', 'Kode OTP wondr', 'Kode verifikasi OTP Anda 123456 Rp 10.000'
+        ))
+        self.assertIsNone(gmail_monitor.parse_email_bank_lokal(
+            'livin@bankmandiri.co.id', 'Transaksi Gagal', 'Pembayaran QRIS Rp 50.000 ditolak'
+        ))
+
+        # 3. Klasifikasi lokal QRIS BNI, Transfer Keluar Mandiri, Pemasukan Bank, Tarik Tunai
+        tx_qris = gmail_monitor.parse_email_bank_lokal(
+            'wondr@bni.co.id',
+            'Notifikasi Transaksi QRIS BNI',
+            'Pembayaran QRIS berhasil.\nMerchant: Kopi Kenangan BNI Mall\nNominal: Rp 24.000',
+        )
+        self.assertEqual(tx_qris['bank'], 'BNI')
+        self.assertEqual(tx_qris['jenis'], 'qris_debit')
+        self.assertEqual(tx_qris['nominal'], 24000)
+        self.assertEqual(tx_qris['kategori'], 'Jajan')
+
+        tx_masuk = gmail_monitor.parse_email_bank_lokal(
+            'noreply@bankmandiri.co.id',
+            'Dana Masuk ke Rekening Mandiri',
+            'Anda menerima transfer masuk sebesar IDR 500,000.00\nPengirim: BNI Payroll',
+        )
+        self.assertEqual(tx_masuk['bank'], 'Mandiri')
+        self.assertEqual(tx_masuk['jenis'], 'pemasukan_bank')
+        self.assertEqual(tx_masuk['nominal'], 500000)
+
+        # 4. Integrasi penuh dengan SheetPalsu: poll Gmail, sanitasi SUMIF, dedup manual, /koreksi, /undo
+        kini = datetime(2026, 11, 15, 10, 0, tzinfo=penyimpanan.WIB)
+        sheet_nov = SheetPalsu('November', sisa_bulanan=160000, modal_bni=4000000, modal_mandiri=500000)
+        buku = BukuPalsu({'November': sheet_nov})
+
+        def _b64(txt):
+            return base64.urlsafe_b64encode(txt.encode('utf-8')).decode('ascii')
+
+        pesan_gmail = {
+            'm1': {
+                'id': 'm1',
+                'internalDate': str(int(kini.timestamp() * 1000)),
+                'payload': {
+                    'headers': [
+                        {'name': 'From', 'value': 'wondr@bni.co.id'},
+                        {'name': 'Subject', 'value': 'Notifikasi Transaksi QRIS BNI'},
+                    ],
+                    'mimeType': 'text/plain',
+                    'body': {'data': _b64('Pembayaran QRIS\nMerchant: Toko Buku BNI Corner\nNominal: Rp 40.000')},
+                },
+            },
+            'm2': {
+                'id': 'm2',
+                'internalDate': str(int((kini + timedelta(minutes=1)).timestamp() * 1000)),
+                'payload': {
+                    'headers': [
+                        {'name': 'From', 'value': 'livin@bankmandiri.co.id'},
+                        {'name': 'Subject', 'value': 'Dana Masuk Livin Mandiri'},
+                    ],
+                    'mimeType': 'text/plain',
+                    'body': {'data': _b64('Transfer masuk ke rekening Mandiri\nPengirim: PT BNI Bonus\nNominal: IDR 300,000.00')},
+                },
+            },
+            'm_lama': {
+                'id': 'm_lama',
+                'internalDate': str(int((kini - timedelta(hours=3)).timestamp() * 1000)),
+                'payload': {
+                    'headers': [
+                        {'name': 'From', 'value': 'wondr@bni.co.id'},
+                        {'name': 'Subject', 'value': 'QRIS BNI'},
+                    ],
+                    'mimeType': 'text/plain',
+                    'body': {'data': _b64('Pembayaran QRIS\nMerchant: Kopi Lama\nNominal: Rp 15.000')},
+                },
+            },
+        }
+
+        class FakeGmailService:
+            def users(self):
+                return self
+
+            def messages(self):
+                return self
+
+            def list(self, userId='me', q='', maxResults=20):
+                return types.SimpleNamespace(
+                    execute=lambda: {'messages': [{'id': 'm2'}, {'id': 'm1'}, {'id': 'm_lama'}]}
+                )
+
+            def get(self, userId='me', id='', format='full'):
+                return types.SimpleNamespace(execute=lambda mid=id: pesan_gmail[mid])
+
+        gmail_monitor.reset_layanan_gmail()
+        with patch.object(penyimpanan, '_dapatkan_buku', return_value=buku), \
+             patch.object(penyimpanan, 'sekarang', return_value=kini), \
+             patch.object(otak, 'sekarang', return_value=kini), \
+             patch.object(gmail_monitor, 'sekarang', return_value=kini), \
+             patch.object(config, 'GMAIL_AKTIF', True), \
+             patch.object(gmail_monitor, 'muat_token_gmail', return_value={'token': 'ok', 'refresh_token': 'rt'}), \
+             patch.object(gmail_monitor, '_dapatkan_layanan_gmail', return_value=FakeGmailService()):
+            # Poll pertama memproses m1 & m2, melewati m_lama (< mulai_sejak)
+            laporan = gmail_monitor.periksa_email_bank(paksa=True)
+            self.assertIn('#g1', laporan)
+            self.assertIn('#g2', laporan)
+            self.assertNotIn('Kopi Lama', laporan)
+
+            rumus = sheet_nov.hitung_rumus()
+            # Modal BNI 4.000.000 - QRIS 40.000 = 3.960.000 (tidak terpotong ganda meski nama merchant ada kata BNI!)
+            self.assertEqual(rumus['BNI'], 3960000)
+            # Modal Mandiri 500.000 + masuk 300.000 = 800.000
+            self.assertEqual(rumus['Mandiri'], 800000)
+            # Sisa Uang tunai tidak berubah oleh transaksi QRIS bank
+            self.assertEqual(rumus['Sisa Uang'], 160000)
+
+            # Poll ulang tidak mencatat ganda (idempotent via processed_ids)
+            self.assertIsNone(gmail_monitor.periksa_email_bank(paksa=True))
+
+            # /koreksi #g1 jajan memindahkan baris dari Alat ke Jajan & /undo tetap akurat setelah /koreksi
+            res_kor = otak.proses_pesan('/koreksi #g1 jajan')
+            self.assertIn('→ Jajan', res_kor)
+            rumus_setelah = sheet_nov.hitung_rumus()
+            self.assertEqual(rumus_setelah['D35'], 40000)
+            self.assertEqual(rumus_setelah['I35'], 0)
+            self.assertEqual(rumus_setelah['BNI'], 3960000)
+
+            # Deduplikasi terhadap pencatatan manual /qris dalam +/-30 menit
+            otak.proses_pesan('/qris 18rb kopi pagi')
+            laporan_dup = gmail_monitor.catat_transaksi_email(
+                {'bank': 'BNI', 'jenis': 'qris_debit', 'nominal': 18000, 'merchant': 'Kopi', 'kategori': 'Jajan'},
+                waktu_email=kini + timedelta(minutes=5),
+                msg_id='m_dup_manual',
+            )
+            self.assertIn('dilewati karena mirip catatan manual', laporan_dup)
+            # Undo /qris 18rb kopi pagi + m2 pemasukan + m1 hasil koreksi -> semua kembali bersih
+            self.assertIn('Dibatalkan', otak.proses_pesan('/undo'))
+            self.assertIn('Dibatalkan', otak.proses_pesan('/undo'))
+            self.assertIn('Dibatalkan', otak.proses_pesan('/undo'))
+            rumus_undo = sheet_nov.hitung_rumus()
+            self.assertEqual(rumus_undo['D35'], 0)
+            self.assertEqual(rumus_undo['BNI'], 4000000)
+            self.assertEqual(rumus_undo['Mandiri'], 500000)
+
+            # /gmail status melaporkan info terbaru
+            status_msg = otak.proses_pesan('/gmail status')
+            self.assertIn('Gmail Bank Monitor aktif', status_msg)
+            self.assertIn('#g1', status_msg)
+
+        # 5. Transfer keluar & Tarik Tunai regex lokal + Gemini fallback
+        tx_tf = gmail_monitor.parse_email_bank_lokal(
+            'notifikasi@bni.co.id',
+            'Bukti Transfer BI-FAST',
+            'Transfer ke Budi Santoso\nNominal: Rp 150.000\nKeterangan: Bayar listrik kos',
+        )
+        self.assertEqual(tx_tf['jenis'], 'transfer_keluar')
+        self.assertEqual(tx_tf['kategori'], 'Mingguan&Bulanan')
+
+        tx_tarik = gmail_monitor.parse_email_bank_lokal(
+            'livin@bankmandiri.co.id',
+            'Informasi Penarikan Tunai ATM',
+            'Tarik Tunai berhasil\nLokasi: ATM Mandiri\nNominal: Rp 200.000',
+        )
+        self.assertEqual(tx_tarik['jenis'], 'tarik_tunai')
+        self.assertEqual(tx_tarik['bank'], 'Mandiri')
+
+        with patch.object(config, 'GEMINI_API_KEY', 'k-test'), \
+             patch.object(config, 'AI_AKTIF', True), \
+             patch.object(gmail_monitor, '_panggil_gemini', return_value='{"cocok": true, "bank": "Mandiri", "jenis": "transfer_keluar", "nominal": 75000, "merchant": "PLN Pascabayar", "kategori": "Mingguan&Bulanan"}'):
+            tx_ai = gmail_monitor.parse_email_bank(
+                'livin@bankmandiri.co.id',
+                'Pemberitahuan',
+                'Transaksi sukses di platform eksternal.',
+            )
+            self.assertIsNotNone(tx_ai)
+            self.assertEqual(tx_ai['sumber_parse'], 'gemini')
+            self.assertEqual(tx_ai['kategori'], 'Mingguan&Bulanan')
+            self.assertEqual(tx_ai['nominal'], 75000)
 
 
 if __name__ == '__main__':

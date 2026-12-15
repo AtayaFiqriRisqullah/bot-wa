@@ -14,6 +14,7 @@ from ai_input import (InputAIGagal, analisis_struk, parse_bahasa_natural_ai,
                       parse_bahasa_natural_lokal, transkrip_audio)
 from catatan import MAKS_CATATAN, CatatanGagal, ambil_entri, tambah_catatan
 from cuaca import CUACA_WMO, ambil_cuaca_singkat, perintah_cuaca
+from gmail_monitor import gmail_tersedia, periksa_email_bank
 from grafik import GrafikGagal, buat_grafik_bulanan, buat_grafik_mingguan
 from kalender import (GAGAL_KALENDER, TugasGagal, event_hari_ini, hapus_event,
                       tambah_event, tambah_penanda_deadline, tambah_tugas)
@@ -22,13 +23,15 @@ from penyimpanan import (BULAN, GAGAL_JARINGAN, RIWAYAT_MAKS, WIB, RiwayatBeruba
                          ambil_konfirmasi, ambil_pengeluaran_hari_ini, ambil_riwayat,
                          ambil_saldo, ambil_semua_pengeluaran, ambil_total_kategori,
                          ambil_tugas_morgana_sheet,
-                         baca_deadline, baca_morgana_sync, baca_pengaturan, baca_pengingat_cepat,
+                         baca_deadline, baca_gmail_sync, baca_morgana_sync,
+                         baca_pengaturan, baca_pengingat_cepat,
                          baca_tagihan, batalkan_terakhir, hapus_konfirmasi,
                          nama_bulan, pengingat_sudah_dicek, sekarang,
                          simpan_konfirmasi, simpan_pemasukan, simpan_pemasukan_bank,
                          simpan_pengeluaran, simpan_riwayat, simpan_transfer,
                          status_sudah, status_tandai, tambah_pemasukan,
                          tandai_pengingat_dicek, tulis_pengaturan, ubah_deadline,
+                         ubah_gmail_sync, ubah_kategori_pengeluaran,
                          ubah_morgana_sync, ubah_pengingat_cepat, ubah_tagihan)
 
 # Kata kategori yang boleh diketik -> nama tabel di spreadsheet
@@ -2391,7 +2394,8 @@ def perintah_bantuan(argumen):
             '• /topup <bni|mandiri> <nominal> [ket]\n'
             '• /pintasan (' + pintasan + ')\n'
             '• /batas (batas bulanan per kategori)\n'
-            '• /tagihan (tagihan rutin bulanan, alias /rutin)\n\n'
+            '• /tagihan (tagihan rutin bulanan, alias /rutin)\n'
+            '• /gmail [cek] · /koreksi [id] <kategori> (auto-catat email bank)\n\n'
             '📊 Laporan & Pencarian:\n'
             '• /saldo · /rekap · /hariini\n'
             '• /grafik [mingguan | nama_bulan]\n'
@@ -2409,6 +2413,123 @@ def perintah_bantuan(argumen):
             '• Kirim foto struk belanja untuk scan otomatis\n'
             '• Kirim voice note untuk catat/tanya lewat suara\n'
             '• Ketik kalimat santai (contoh: "tadi bayar parkir 5rb qris")')
+
+
+def perintah_gmail(argumen):
+    """/gmail | /gmail status | /gmail cek -> lihat status atau tarik email bank terbaru."""
+    bagian = argumen.split()
+    sub = bagian[0].lower() if bagian else 'status'
+    if not gmail_tersedia():
+        return (
+            '📧 Gmail Bank Monitor belum aktif / token belum tersedia.\n'
+            'Jalankan `python3 setup_gmail_oauth.py` (pakai `--headless` di VPS) '
+            'lalu pastikan `GMAIL_AKTIF=true` di `.env`.'
+        )
+    if sub in ('cek', 'sync', 'sinkron', 'tarik', 'refresh'):
+        laporan = periksa_email_bank(paksa=True)
+        if laporan:
+            return laporan
+        return '📧 Tidak ada email transaksi bank BNI/Mandiri baru di Gmail.'
+    if sub in ('status', 'info'):
+        st = baca_gmail_sync()
+        entries = st.get('entries') or []
+        baris = [
+            f'📧 Gmail Bank Monitor aktif (tiap {config.GMAIL_POLL_INTERVAL_MENIT} menit)',
+            f'• Email terindeks: {len(st.get("processed_ids") or [])}',
+            f'• Cek terakhir: {st.get("last_poll") or "belum pernah"}',
+        ]
+        if entries:
+            baris.append('• Catatan email terakhir:')
+            for e in entries[-5:]:
+                kat = f' [{e["kategori"]}]' if e.get('kategori') else ''
+                baris.append(
+                    f'  - #{e["id"]} {e["bank"]}: {e["nama"]} {rupiah(e["nominal"])}{kat}'
+                )
+        baris.append('Periksa sekarang: /gmail cek · Ubah kategori: /koreksi #id <kategori>')
+        return '\n'.join(baris)
+    return 'Format: /gmail status  atau  /gmail cek'
+
+
+def perintah_koreksi(argumen):
+    """/koreksi [#g1] <jajan|alat|bulanan|hiburan> -> pindahkan kategori pengeluaran Gmail."""
+    bagian = argumen.split()
+    if not bagian:
+        return (
+            'Format: /koreksi [#id] <jajan|alat|bulanan|hiburan>\n'
+            'Contoh: /koreksi #g1 alat  atau  /koreksi bulanan (untuk catatan email terakhir)'
+        )
+
+    target_id = None
+    kat_tok = None
+    if len(bagian) == 1:
+        kat_tok = bagian[0].lower()
+    elif len(bagian) == 2:
+        raw_id = bagian[0].strip().lstrip('#').lower()
+        target_id = ('g' + raw_id) if raw_id.isdigit() else raw_id
+        kat_tok = bagian[1].lower()
+    else:
+        return 'Format: /koreksi [#id] <jajan|alat|bulanan|hiburan>'
+
+    if kat_tok not in KATEGORI_ALIAS:
+        return 'Kategori harus salah satu dari: jajan, alat, bulanan (mingguan), hiburan.'
+    kategori_baru = KATEGORI_ALIAS[kat_tok]
+
+    state = baca_gmail_sync()
+    entries = state.get('entries') or []
+    terpilih = None
+    if target_id:
+        for e in reversed(entries):
+            if str(e.get('id') or '').lower() == target_id:
+                terpilih = e
+                break
+        if terpilih is None:
+            return f'Catatan email #{target_id} tidak ditemukan. Cek riwayatnya dengan /gmail status'
+    else:
+        for e in reversed(entries):
+            if e.get('kategori'):
+                terpilih = e
+                break
+        if terpilih is None:
+            return 'Belum ada transaksi pengeluaran dari Gmail yang bisa dikoreksi.'
+
+    if not terpilih.get('kategori'):
+        return f'Catatan #{terpilih["id"]} ({terpilih.get("jenis")}) bukan pengeluaran berkategori.'
+
+    tulisan = [dict(t) for t in (terpilih.get('tulisan') or [])]
+    ringkasan_lama = terpilih.get('ringkasan') or ''
+    sumber_qris = SUMBER_QRIS_BANK.get(terpilih.get('bank', 'BNI'), 'QRIS BNI')
+    ringkasan_baru = (
+        f'Email {sumber_qris} {kategori_baru} {terpilih.get("nama", "")} '
+        f'{rupiah(int(terpilih.get("nominal", 0)))}'
+    )
+    try:
+        tab, kat_lama, baris_baru, _ = ubah_kategori_pengeluaran(
+            tulisan,
+            kategori_baru,
+            ringkasan_lama=ringkasan_lama,
+            ringkasan_baru=ringkasan_baru,
+        )
+    except RiwayatBerubah:
+        return (
+            f'Catatan #{terpilih["id"]} sudah diubah/dihapus manual di spreadsheet, '
+            'jadi tidak kupindahkan otomatis.'
+        )
+
+    def perbarui_entri(st):
+        for e in reversed(st['entries']):
+            if e.get('id') == terpilih['id']:
+                e['kategori'] = kategori_baru
+                e['ringkasan'] = ringkasan_baru
+                e['tulisan'] = tulisan
+                break
+
+    ubah_gmail_sync(perbarui_entri)
+    if kat_lama == kategori_baru:
+        return f'ℹ️ #{terpilih["id"]} sudah berada di kategori {kategori_baru}.'
+    return (
+        f'✅ #{terpilih["id"]} ({terpilih.get("nama")} {rupiah(int(terpilih.get("nominal", 0)))}) '
+        f'dipindahkan: {kat_lama} → {kategori_baru} (tab {tab}, baris {baris_baru})'
+    )
 
 
 PERINTAH = {
@@ -2429,6 +2550,8 @@ PERINTAH = {
     '/transaksi': perintah_cari_transaksi,
     '/tagihan': perintah_tagihan,
     '/rutin': perintah_tagihan,
+    '/gmail': perintah_gmail,
+    '/koreksi': perintah_koreksi,
     '/pintasan': perintah_pintasan,
     '/batas': perintah_batas,
     '/hariini': perintah_hariini,
@@ -2925,6 +3048,7 @@ def pengingat_berkala():
     jadi satu yang error tidak menghalangi yang lain."""
     pesan = []
     for sumber in (pengingat_pagi, pengingat_deadline, pengingat_morgana,
+                   periksa_email_bank,
                    pengingat_cepat, pengingat_tagihan,
                    pengingat_catat_pengeluaran, pengingat_rekap_harian):
         try:
