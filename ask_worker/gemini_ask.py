@@ -23,10 +23,20 @@ except ImportError:
 
 from ask_worker.memori_db import MemoriDB, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
-from ask_worker.web_tools import fetch_url
+from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-GEMINI_FALLBACK_CADANGAN = ('gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash')
+# Default /ask memakai Gemini 4 Hydrogen (tersedia di free tier; ganti via ASK_GEMINI_MODEL=gemini-4-neon untuk paid tier)
+GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
+GEMINI_FALLBACK_CADANGAN = (
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+)
+_STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 
 MAKS_INBOX_BYTE = 15 * 1024 * 1024  # 15 MB
 MAKS_FILE_INBOX = 3
@@ -109,9 +119,9 @@ class AskEngine:
         return (os.environ.get('ASK_GEMINI_API_KEY') or os.environ.get('GEMINI_API_KEY') or '').strip()
 
     def _model_utama(self):
-        raw = self.model_override if self.model_override is not None else os.environ.get('ASK_GEMINI_MODEL') or os.environ.get('GEMINI_MODEL') or ''
+        raw = self.model_override if self.model_override is not None else os.environ.get('ASK_GEMINI_MODEL') or ''
         bersih = str(raw).strip().lstrip('/').removeprefix('models/').strip('/')
-        return bersih or 'gemini-3.5-flash-lite'
+        return bersih or GEMINI_DEFAULT_ASK_MODEL
 
     def _kandidat_model(self):
         utama = self._model_utama()
@@ -162,7 +172,7 @@ class AskEngine:
     # ------------------------------------------------------------------
     # Panggilan Gemini HTTP (REST v1beta)
     # ------------------------------------------------------------------
-    def _panggil_gemini_raw(self, payload, timeout=45):
+    def _panggil_gemini_raw(self, payload, timeout=60):
         if requests is None:
             raise AskAIGagal('Library requests belum terpasang.')
         kunci = self._api_key()
@@ -170,52 +180,91 @@ class AskEngine:
             raise AskAIGagal('GEMINI_API_KEY untuk /ask belum dikonfigurasi.')
 
         utama, kandidat = self._kandidat_model()
+        batas_waktu = time.monotonic() + timeout
         resp = None
         galat_net = None
         utama_404 = False
-        per_req_timeout = max(12, timeout // 2) if len(kandidat) > 1 else timeout
 
-        for idx, model in enumerate(kandidat):
-            url = GEMINI_ENDPOINT.format(model=model)
-            masih_ada = idx < len(kandidat) - 1
-            try:
-                resp = requests.post(
-                    url,
-                    headers={'x-goog-api-key': kunci},
-                    json=payload,
-                    timeout=per_req_timeout if idx == 0 else timeout,
-                )
-            except requests.exceptions.RequestException as e:
-                galat_net = e
-                if masih_ada:
+        # Coba seluruh kandidat model; jika semua sibuk (503/429) dan waktu masih cukup, ulangi 2 model teratas setelah jeda singkat
+        daftar_percobaan = list(kandidat)
+        for ronde in range(2):
+            urutan = daftar_percobaan if ronde == 0 else daftar_percobaan[:2]
+            if ronde == 1:
+                if (batas_waktu - time.monotonic()) < 8:
+                    break
+                time.sleep(1.5)
+
+            kena_sementara = False
+            for idx, model in enumerate(urutan):
+                sisa = batas_waktu - time.monotonic()
+                if idx > 0 and sisa < 4:
+                    break
+                masih_ada = idx < len(urutan) - 1
+                timeout_req = min(sisa, max(12, timeout / 3)) if masih_ada else max(8, sisa)
+                url = GEMINI_ENDPOINT.format(model=model)
+                try:
+                    resp = requests.post(
+                        url,
+                        headers={'x-goog-api-key': kunci},
+                        json=payload,
+                        timeout=max(5, timeout_req),
+                    )
+                    galat_net = None
+                except requests.exceptions.RequestException as e:
+                    galat_net = e
+                    kena_sementara = True
+                    if masih_ada:
+                        print(f'[ask] Model {model} gagal jaringan ({type(e).__name__}), mencoba {urutan[idx + 1]}')
+                        continue
+                    break
+
+                if resp.status_code == 200:
+                    if utama_404 and model != utama:
+                        self._model_cache[utama] = model
+                    try:
+                        return resp.json()
+                    except ValueError as e:
+                        raise AskAIGagal('Respons Gemini bukan JSON valid.') from e
+
+                if resp.status_code == 404 and masih_ada:
+                    if ronde == 0 and idx == 0:
+                        utama_404 = True
+                    print(f'[ask] Model {model} tidak tersedia (404), mencoba {urutan[idx + 1]}')
                     continue
-                raise AskAIGagal(f'Gagal menghubungi Gemini API ({type(e).__name__})') from e
 
-            if resp.status_code == 404 and masih_ada:
-                if idx == 0:
-                    utama_404 = True
-                continue
-            if resp.status_code in (429, 503) and masih_ada:
-                continue
-            if resp.status_code == 200 and utama_404 and model != utama:
-                self._model_cache[utama] = model
-            break
+                if resp.status_code in _STATUS_SEMENTARA:
+                    kena_sementara = True
+                    if masih_ada:
+                        print(f'[ask] Model {model} sibuk/error ({resp.status_code}), mencoba {urutan[idx + 1]}')
+                        continue
+                    break
+
+                # Jika model berbayar (mis. gemini-4-neon) ditolak pada kunci free tier -> fallback ke model gratis
+                if resp.status_code in (400, 403) and masih_ada:
+                    isi_err = (resp.text or '').lower()
+                    if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
+                        print(f'[ask] Model {model} tidak tersedia untuk tier akun ({resp.status_code}), mencoba {urutan[idx + 1]}')
+                        continue
+                break
+
+            if not kena_sementara:
+                break
 
         if resp is None:
             raise AskAIGagal(f'Gagal menghubungi Gemini API ({type(galat_net).__name__})')
-        if resp.status_code != 200:
-            try:
-                msg = resp.json().get('error', {}).get('message', '')
-            except ValueError:
-                msg = resp.text[:160]
-            raise AskAIGagal(f'Gemini API error {resp.status_code}: {msg}')
+        if resp.status_code in (429, 503):
+            raise AskAIGagal(
+                f'Server Gemini sedang sibuk ({resp.status_code}) pada semua model cadangan. '
+                'Tunggu beberapa detik lalu kirim ulang.'
+            )
         try:
-            return resp.json()
-        except ValueError as e:
-            raise AskAIGagal('Respons Gemini bukan JSON valid.') from e
+            msg = resp.json().get('error', {}).get('message', '')
+        except ValueError:
+            msg = resp.text[:160]
+        raise AskAIGagal(f'Gemini API error {resp.status_code}: {msg}')
 
     def _panggil_web_search(self, query):
-        """Jalankan pencarian web via Gemini Google Search grounding (panggilan terpisah agar kompatibel semua model)."""
+        """Jalankan pencarian web via Gemini Google Search grounding, fallback ke DuckDuckGo HTML."""
         payload = {
             'contents': [{'role': 'user', 'parts': [{'text': (
                 f'Cari informasi terbaru dan faktual tentang: {query}\n'
@@ -223,22 +272,27 @@ class AskEngine:
             )}]}],
             'tools': [{'google_search': {}}],
         }
-        data = self._panggil_gemini_raw(payload, timeout=35)
-        cand = (data.get('candidates') or [{}])[0]
-        parts = (cand.get('content') or {}).get('parts') or []
-        teks = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
-        meta = cand.get('groundingMetadata') or {}
-        chunks = meta.get('groundingChunks') or []
-        sumber = []
-        for c in chunks[:5]:
-            web = c.get('web') or {}
-            uri = web.get('uri') or ''
-            title = web.get('title') or uri
-            if uri:
-                sumber.append(f'- {title}: {uri}')
-        if sumber:
-            teks += '\n\nSumber:\n' + '\n'.join(sumber)
-        return teks or 'Tidak ada hasil pencarian yang ditemukan.'
+        try:
+            data = self._panggil_gemini_raw(payload, timeout=35)
+            cand = (data.get('candidates') or [{}])[0]
+            parts = (cand.get('content') or {}).get('parts') or []
+            teks = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
+            meta = cand.get('groundingMetadata') or {}
+            chunks = meta.get('groundingChunks') or []
+            sumber = []
+            for c in chunks[:5]:
+                web = c.get('web') or {}
+                uri = web.get('uri') or ''
+                title = web.get('title') or uri
+                if uri:
+                    sumber.append(f'- {title}: {uri}')
+            if sumber:
+                teks += '\n\nSumber:\n' + '\n'.join(sumber)
+            if teks:
+                return teks
+        except AskAIGagal as e:
+            print(f'[ask] Google Search grounding gagal ({e}), beralih ke DuckDuckGo')
+        return cari_web_ddg(query)
 
     # ------------------------------------------------------------------
     # Memori Grup & Ringkasan Otomatis
@@ -518,7 +572,15 @@ class AskEngine:
                 'contents': contents,
                 'tools': tools,
             }
-            data = self._panggil_gemini_raw(payload, timeout=50)
+            try:
+                data = self._panggil_gemini_raw(payload, timeout=60)
+            except AskAIGagal as e:
+                print(f'[ask] Gagal memanggil Gemini: {e}')
+                return {
+                    'status': 'error',
+                    'teks': f'⚠️ {e}',
+                    'outbox_files': outbox_files,
+                }
             cand = (data.get('candidates') or [{}])[0]
             content_model = cand.get('content') or {}
             parts = content_model.get('parts') or []

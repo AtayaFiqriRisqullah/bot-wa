@@ -56,7 +56,7 @@ if [[ ! -f /home/botask/agent/.env ]]; then
   cat > /home/botask/agent/.env <<EOF
 # Kredensial khusus worker /ask (user botask) - terpisah dari .env keuangan botwa
 ASK_GEMINI_API_KEY=
-ASK_GEMINI_MODEL=gemini-3.5-flash-lite
+ASK_GEMINI_MODEL=gemini-4-hydrogen
 ASK_INTERNAL_TOKEN=${ASK_TOKEN}
 EOF
   chown botask:botask /home/botask/agent/.env

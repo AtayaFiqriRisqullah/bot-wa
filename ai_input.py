@@ -450,7 +450,14 @@ def _ekstrak_json(teks):
     return json.loads(teks)
 
 
-_GEMINI_MODEL_CADANGAN = ('gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash')
+_GEMINI_MODEL_CADANGAN = (
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+)
 _GEMINI_STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 _gemini_pengganti = {}   # model_lama -> model_aktif hasil fallback permanen (404)
 

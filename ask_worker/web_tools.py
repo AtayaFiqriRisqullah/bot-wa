@@ -154,3 +154,40 @@ def fetch_url(url, timeout=15):
     if len(bersih) > MAKS_TEKS_BALIK:
         bersih = bersih[:MAKS_TEKS_BALIK] + '\n...[dipotong karena batas ukuran]'
     return f'URL: {saat_ini}\n{bersih}'
+
+
+def cari_web_ddg(query, maks_hasil=5, timeout=15):
+    """Fallback pencarian web ringan via DuckDuckGo HTML bila Google Search grounding tidak tersedia."""
+    if requests is None:
+        raise RuntimeError('Library requests belum terpasang.')
+    q = (query or '').strip()
+    if not q:
+        return 'Kata kunci pencarian kosong.'
+    resp = requests.post(
+        'https://html.duckduckgo.com/html/',
+        data={'q': q},
+        headers={'User-Agent': 'Mozilla/5.0 (compatible; BotWA-Ask/1.0)'},
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        raise ValueError(f'Pencarian web fallback gagal (HTTP {resp.status_code})')
+
+    hasil = []
+    pola = re.compile(
+        r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?'
+        r'(?:<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>)',
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for m in pola.finditer(resp.text):
+        href = html.unescape(m.group(1))
+        if 'uddg=' in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            href = (qs.get('uddg') or [href])[0]
+        judul = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', m.group(2))).split())
+        snip_raw = m.group(3) or m.group(4) or ''
+        snip = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', snip_raw)).split())
+        if judul:
+            hasil.append(f'- {judul}\n  {snip}\n  Sumber: {href}')
+        if len(hasil) >= maks_hasil:
+            break
+    return '\n'.join(hasil) if hasil else 'Tidak ada hasil pencarian yang ditemukan.'

@@ -1184,6 +1184,47 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_off['status'], 'disabled')
                 api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
 
+            # Verifikasi default gemini-4-hydrogen, fallback 503, dan tidak melempar HTTP 500 saat semua sibuk
+            self.assertEqual(eng._model_utama(), 'gemini-4-hydrogen')
+            urutan_dipanggil = []
+
+            class FakeResp:
+                def __init__(self, code, data):
+                    self.status_code = code
+                    self._data = data
+                    self.text = str(data)
+
+                def json(self):
+                    return self._data
+
+            def fake_post_503_lalu_ok(url, **kwargs):
+                urutan_dipanggil.append(url)
+                if 'gemini-4-hydrogen' in url:
+                    return FakeResp(503, {'error': {'message': 'high demand'}})
+                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Berhasil dari cadangan!'}]}}]})
+
+            with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_503_lalu_ok):
+                q_fb = eng.jawab_ask(
+                    chat_id='dm1@s.whatsapp.net', is_group=False,
+                    sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='tes fallback',
+                )
+                self.assertEqual(q_fb['status'], 'ok')
+                self.assertIn('Berhasil dari cadangan', q_fb['teks'])
+                self.assertTrue(any('gemini-4-hydrogen' in u for u in urutan_dipanggil))
+                self.assertTrue(any('gemini-3.5-flash-lite' in u for u in urutan_dipanggil))
+
+            # Jika semua model tetap 503 -> kembalikan status 'error' ramah (BUKAN HTTP 500 crash)
+            with patch.object(gemini_ask.time, 'sleep', return_value=None), \
+                 patch.object(gemini_ask.requests, 'post', return_value=FakeResp(503, {'error': {'message': 'high demand'}})):
+                q_err = api_lokal.ask_query(api_lokal.AskQueryBody(
+                    chat_id='dm1@s.whatsapp.net', is_group=False,
+                    sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='tes semua sibuk',
+                ))
+                self.assertEqual(q_err['status'], 'error')
+                self.assertIn('sedang sibuk (503)', q_err['teks'])
+
             # Verifikasi token rahasia pada ask_worker server
             from fastapi import HTTPException
             with patch.dict(os.environ, {'ASK_INTERNAL_TOKEN': 'rahasia-xyz'}):
