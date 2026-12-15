@@ -36,6 +36,13 @@ from ask_worker.keamanan import (
 )
 from ask_worker.memori_db import MemoriDB, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
+from ask_worker.project_tools import (
+    baca_file_project,
+    cari_teks_project,
+    daftar_file_project,
+    ringkasan_fitur_bot,
+    tentukan_project_root,
+)
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
@@ -58,6 +65,7 @@ MAKS_FILE_INBOX = 3
 MAKS_URL_AUTO = 2
 MAKS_TOOL_SEARCH = 2
 MAKS_TOOL_FETCH = 2
+MAKS_TOOL_PROJECT = 3
 MAKS_LOOP_TOOL = 4
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
@@ -183,9 +191,10 @@ def _prune_old_files(root_dir, max_age_hours=RETENSI_FILE_JAM):
 class AskEngine:
     """Layanan terisolasi Gemini /ask (Fairy) beserta memori SQLite, inbox, outbox, dan approval."""
 
-    def __init__(self, data_dir=None, api_key=None, model=None):
+    def __init__(self, data_dir=None, api_key=None, model=None, project_root=None):
         dasar = os.path.abspath(data_dir or os.environ.get('ASK_DATA_DIR') or os.path.dirname(__file__))
         self.data_dir = dasar
+        self.project_root = tentukan_project_root(project_root)
         self.inbox_dir = os.path.join(dasar, 'inbox')
         self.outbox_dir = os.path.join(dasar, 'outbox')
         self.persona_file = os.path.join(dasar, 'persona_ask.md')
@@ -262,13 +271,13 @@ class AskEngine:
 
     def _kandidat_model(self, mode_deep=False):
         cadangan = self._daftar_fallback()
+        utama = self._model_utama()
         if mode_deep:
             urutan = ['gemini-4-neon']
-            for cad in cadangan:
+            for cad in (utama,) + cadangan:
                 if cad not in urutan:
                     urutan.append(cad)
             return urutan[0], urutan
-        utama = self._model_utama()
         awal = self._model_cache.get(utama, utama)
         urutan = [awal]
         for cad in (utama,) + cadangan:
@@ -747,52 +756,95 @@ class AskEngine:
     # ------------------------------------------------------------------
     # Eksekusi /ask + Tool Calling + Gerbang Persetujuan Owner
     # ------------------------------------------------------------------
-    def _deklarasi_tools(self):
-        return [{
-            'function_declarations': [
+    def _deklarasi_tools(self, is_owner=False):
+        dekl = [
+            {
+                'name': 'web_search',
+                'description': 'Cari informasi terkini di internet menggunakan Google Search.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'query': {'type': 'string', 'description': 'Kata kunci pencarian dalam bahasa yang relevan.'},
+                    },
+                    'required': ['query'],
+                },
+            },
+            {
+                'name': 'fetch_url',
+                'description': 'Ambil dan baca isi teks dari sebuah URL web publik (http/https).',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'url': {'type': 'string', 'description': 'URL lengkap dimulai dengan http:// atau https://'},
+                    },
+                    'required': ['url'],
+                },
+            },
+            {
+                'name': 'create_outbox_file',
+                'description': (
+                    'Buat file output untuk dikirim ke chat pengguna (mendukung .pdf, .png, .jpg, '
+                    '.docx, .xlsx, .csv, .txt, .json, .md).'
+                ),
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'filename': {'type': 'string', 'description': 'Nama file beserta ekstensi, misal laporan.pdf'},
+                        'title': {'type': 'string', 'description': 'Judul dokumen/gambar'},
+                        'content': {'type': 'string', 'description': 'Isi lengkap dokumen/data/tabel (untuk xlsx pisahkan kolom dengan koma/tab per baris).'},
+                        'caption': {'type': 'string', 'description': 'Keterangan singkat saat file dikirim ke WhatsApp.'},
+                    },
+                    'required': ['filename', 'content'],
+                },
+            },
+        ]
+        if is_owner:
+            dekl.extend([
                 {
-                    'name': 'web_search',
-                    'description': 'Cari informasi terkini di internet menggunakan Google Search.',
+                    'name': 'list_project_files',
+                    'description': (
+                        'Lihat daftar file sumber & dokumentasi project bot-wa (read-only, khusus Master; '
+                        'file rahasia seperti .env/token/db otomatis disembunyikan).'
+                    ),
                     'parameters': {
                         'type': 'object',
                         'properties': {
-                            'query': {'type': 'string', 'description': 'Kata kunci pencarian dalam bahasa yang relevan.'},
+                            'subdir': {'type': 'string', 'description': 'Subdirektori relatif opsional, misal "ask_worker" atau "bot-baileys".'},
+                        },
+                    },
+                },
+                {
+                    'name': 'search_project_files',
+                    'description': (
+                        'Cari kata kunci/nama fungsi/command di seluruh file project bot-wa secara read-only (khusus Master).'
+                    ),
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'query': {'type': 'string', 'description': 'Kata kunci pencarian (min 2 karakter), misal "/cuaca" atau "perintah_bantuan".'},
                         },
                         'required': ['query'],
                     },
                 },
                 {
-                    'name': 'fetch_url',
-                    'description': 'Ambil dan baca isi teks dari sebuah URL web publik (http/https).',
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {
-                            'url': {'type': 'string', 'description': 'URL lengkap dimulai dengan http:// atau https://'},
-                        },
-                        'required': ['url'],
-                    },
-                },
-                {
-                    'name': 'create_outbox_file',
+                    'name': 'read_project_file',
                     'description': (
-                        'Buat file output untuk dikirim ke chat pengguna (mendukung .pdf, .png, .jpg, '
-                        '.docx, .xlsx, .csv, .txt, .json, .md).'
+                        'Baca isi file sumber/dokumentasi project bot-wa secara read-only (khusus Master).'
                     ),
                     'parameters': {
                         'type': 'object',
                         'properties': {
-                            'filename': {'type': 'string', 'description': 'Nama file beserta ekstensi, misal laporan.pdf'},
-                            'title': {'type': 'string', 'description': 'Judul dokumen/gambar'},
-                            'content': {'type': 'string', 'description': 'Isi lengkap dokumen/data/tabel (untuk xlsx pisahkan kolom dengan koma/tab per baris).'},
-                            'caption': {'type': 'string', 'description': 'Keterangan singkat saat file dikirim ke WhatsApp.'},
+                            'path': {'type': 'string', 'description': 'Path relatif file, misal "otak.py" atau "ask_worker/gemini_ask.py".'},
+                            'start_line': {'type': 'integer', 'description': 'Nomor baris awal (mulai dari 1).'},
+                            'num_lines': {'type': 'integer', 'description': 'Jumlah baris yang dibaca (maks 200).'},
                         },
-                        'required': ['filename', 'content'],
+                        'required': ['path'],
                     },
                 },
-            ]
-        }]
+            ])
+        return [{'function_declarations': dekl}]
 
-    def _bangun_system_prompt(self, chat_id, is_group, nonce=None):
+    def _bangun_system_prompt(self, chat_id, is_group, is_owner=False, nonce=None):
         nonce_aktif = nonce or buat_nonce()
         persona = self.baca_persona()
         peserta = self.db.ambil_peserta(chat_id) if is_group else []
@@ -810,6 +862,7 @@ class AskEngine:
         bagian = [
             aturan_keamanan_sistem(nonce_aktif),
             aturan_akurasi,
+            ringkasan_fitur_bot(is_owner=is_owner),
             f'Waktu saat ini (WIB): {sekarang_wib().strftime("%Y-%m-%d %H:%M")}',
             '=== PERSONALITY & ATURAN GAYA ===\n' + persona,
         ]
@@ -999,12 +1052,13 @@ class AskEngine:
                 mode_deep=mode_deep,
             )
             contents = [{'role': 'user', 'parts': bagian_user}]
-            system_prompt = self._bangun_system_prompt(chat_id, is_group, nonce=nonce)
-            tools = self._deklarasi_tools()
+            system_prompt = self._bangun_system_prompt(chat_id, is_group, is_owner=is_owner, nonce=nonce)
+            tools = self._deklarasi_tools(is_owner=is_owner)
             outbox_files = []
             teks_akhir = ''
             hitung_search = 0
             hitung_fetch = 0
+            hitung_project = 0
 
             for _ in range(MAKS_LOOP_TOOL):
                 sisa_loop = tenggat_total - time.monotonic()
@@ -1149,6 +1203,34 @@ class AskEngine:
                                     'caption': caption_bersih,
                                 })
                                 hasil_tool = {'result': f'File {fmeta["filename"]} ({fmeta["size"]} byte) berhasil dibuat.'}
+                            except Exception as e:
+                                hasil_tool = {'error': str(e)}
+                    elif nama_fn in ('list_project_files', 'search_project_files', 'read_project_file'):
+                        if not is_owner:
+                            hasil_tool = {'error': 'Akses file project hanya diizinkan untuk Master (Owner).'}
+                        elif hitung_project >= MAKS_TOOL_PROJECT:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_PROJECT} baca file project per permintaan tercapai.'}
+                        else:
+                            hitung_project += 1
+                            try:
+                                if nama_fn == 'list_project_files':
+                                    daftar = daftar_file_project(self.project_root, subdir=str(args.get('subdir') or ''))
+                                    teks_proj = '\n'.join(daftar) if daftar else '(tidak ada file yang cocok)'
+                                elif nama_fn == 'search_project_files':
+                                    teks_proj = cari_teks_project(
+                                        self.project_root,
+                                        str(args.get('query') or ''),
+                                        rahasia_ekstra=[kunci_api],
+                                    )
+                                else:
+                                    teks_proj = baca_file_project(
+                                        self.project_root,
+                                        str(args.get('path') or ''),
+                                        baris_mulai=args.get('start_line', 1),
+                                        jumlah_baris=args.get('num_lines', 150),
+                                        rahasia_ekstra=[kunci_api],
+                                    )
+                                hasil_tool = {'result': bungkus_data_tak_dipercaya('FILE_PROJECT', teks_proj, nonce)}
                             except Exception as e:
                                 hasil_tool = {'error': str(e)}
                     else:

@@ -282,6 +282,18 @@ function bersihkanPemicuAsk(teks, sockOrBot) {
     return hasil;
 }
 
+function klasifikasiPerintahSlash(teks) {
+    const bersih = String(teks || '').trim();
+    if (!bersih.startsWith('/')) return null;
+    if (/^\/(?:bantuan|help|menu)(?:@\S+)?$/i.test(bersih)) return 'bantuan';
+    if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(bersih)) return 'admin_ask';
+    if (/^\/clear(?:\s+(\d+))?$/i.test(bersih)) return 'admin_ask';
+    if (/^\/persona(?:\s+([\s\S]+))?$/i.test(bersih)) return 'admin_ask';
+    if (/^\/(setuju|tolak)\s+(\S+)/i.test(bersih)) return 'admin_ask';
+    if (/^\/ask(?:@\S+)?(?:\s|$)/i.test(bersih)) return null;
+    return 'owner_slash';
+}
+
 function ambilTeksDariQuoted(quotedMessage) {
     const inner = bukaIsiPesan(quotedMessage);
     if (!inner) return '';
@@ -887,7 +899,7 @@ async function connectToWhatsApp() {
                             const respCtx = await fetchDenganTimeout(`${API_URL}/proses`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ teks: aksiReply.teks, pengirim: from, mode_dm_ask: false })
+                                body: JSON.stringify({ teks: aksiReply.teks, pengirim: from, mode_dm_ask: false, is_owner: isOwner })
                             }, 30000);
                             const dataCtx = await respCtx.json();
                             await kirimBalasan(sock, from, dataCtx);
@@ -896,6 +908,39 @@ async function connectToWhatsApp() {
                         }
                         continue;
                     }
+                }
+
+                // 1b. Perintah /bantuan (/help, /menu): menampilkan menu berbeda untuk Owner vs Non-Owner
+                const jenisSlash = klasifikasiPerintahSlash(tanpaTagAwal);
+                if (jenisSlash === 'bantuan') {
+                    try {
+                        const respHelp = await fetchDenganTimeout(`${API_URL}/proses`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ teks: '/bantuan', pengirim: from, mode_dm_ask: false, is_owner: isOwner })
+                        }, 15000);
+                        const dataHelp = await respHelp.json();
+                        if (dataHelp.balasan) {
+                            const sHelp = await sock.sendMessage(from, { text: dataHelp.balasan }, { quoted: msg });
+                            catatPesanBotTerkirim(sHelp);
+                        }
+                    } catch (errHelp) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memuat menu bantuan: ${errHelp.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                // Tolak perintah slash khusus Owner bila dikirim oleh Non-Owner (DM atau saat tag/reply di grup)
+                if (!isOwner && (jenisSlash === 'admin_ask' || jenisSlash === 'owner_slash')) {
+                    if (!isGroup || taggedBot || replyKeBot) {
+                        const sTolak = await sock.sendMessage(
+                            from,
+                            { text: '🔒 Perintah ini khusus untuk Owner. Ketik /bantuan untuk melihat fitur yang bisa kamu gunakan.' },
+                            { quoted: msg }
+                        );
+                        catatPesanBotTerkirim(sTolak);
+                    }
+                    continue;
                 }
 
                 // 2. Perintah admin /ask off|on, /clear [n], /persona, /setuju, /tolak (khusus Owner)
@@ -980,7 +1025,7 @@ async function connectToWhatsApp() {
                         const response = await fetchDenganTimeout(`${API_URL}/proses`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ teks, pengirim: from, mode_dm_ask: true })
+                            body: JSON.stringify({ teks, pengirim: from, mode_dm_ask: true, is_owner: true })
                         }, 45000);
                         const data = await response.json();
                         if (data.teruskan_ke_ask) {
@@ -1094,7 +1139,7 @@ async function connectToWhatsApp() {
                 const response = await fetchDenganTimeout(`${API_URL}/proses`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ teks: text, pengirim: from, mode_dm_ask: false })
+                    body: JSON.stringify({ teks: text, pengirim: from, mode_dm_ask: false, is_owner: apakahOwner(msg) })
                 }, 45000);
 
                 const data = await response.json();
@@ -1119,6 +1164,7 @@ module.exports = {
     deteksiBalasanKontekstual,
     apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
+    klasifikasiPerintahSlash,
     siapkanMentionTeks,
     ambilInfoPesan,
     bukaIsiPesan

@@ -42,9 +42,11 @@ if command -v npm >/dev/null 2>&1; then
   sudo -u botwa bash -c 'cd /home/botwa/bot-wa/bot-baileys && npm ci --omit=dev'
 fi
 
-echo "==> 5. Menyalin kode ask_worker ke /opt/botask-app (read-only bagi botask)..."
-mkdir -p /opt/botask-app/ask_worker
+echo "==> 5. Menyalin kode ask_worker & snapshot sumber read-only ke /opt/botask-app (aman tanpa .env/rahasia)..."
+mkdir -p /opt/botask-app/ask_worker /opt/botask-app/project_src
 cp -r /home/botwa/bot-wa/ask_worker/* /opt/botask-app/ask_worker/
+rm -rf /opt/botask-app/project_src/*
+git -C /home/botwa/bot-wa archive HEAD | tar -x -C /opt/botask-app/project_src
 python3 -m venv /opt/botask-app/.venv
 /opt/botask-app/.venv/bin/pip install -q --upgrade pip
 /opt/botask-app/.venv/bin/pip install -q -r /opt/botask-app/ask_worker/requirements-worker.txt
@@ -63,6 +65,7 @@ ASK_MAX_RETRIES=3
 ASK_TIMEOUT_DETIK=75
 ASK_RATE_LIMIT_MENIT=6
 ASK_RATE_LIMIT_JAM=30
+ASK_PROJECT_ROOT=/opt/botask-app/project_src
 ASK_INTERNAL_TOKEN=${ASK_TOKEN}
 EOF
   chown botask:botask /home/botask/agent/.env

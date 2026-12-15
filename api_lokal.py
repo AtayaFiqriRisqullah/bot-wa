@@ -16,6 +16,7 @@ class PesanMasuk(BaseModel):
     teks: str
     pengirim: str = 'default'
     mode_dm_ask: bool = False
+    is_owner: bool = True
 
 
 class MediaMasuk(BaseModel):
@@ -169,6 +170,7 @@ def proses(pesan: PesanMasuk):
         pesan.teks,
         pengirim=pesan.pengirim,
         izinkan_fallback_ai_chat=boleh_fallback_ask,
+        is_owner=pesan.is_owner,
     )
     return {
         'balasan': hasil['teks'],

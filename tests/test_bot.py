@@ -1192,14 +1192,13 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_off['status'], 'disabled')
                 api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
 
-            # Verifikasi default harian: gemini-4-hydrogen -> langsung skip ke gemini-3.5-flash-lite -> gemini-3.1-flash-lite
+            # Verifikasi default harian sesuai konfigurasi: gemini-4-hydrogen -> gemini-3.1-flash-lite
             self.assertEqual(eng._model_utama(), 'gemini-4-hydrogen')
             self.assertTrue(eng._fallback_aktif())
             self.assertEqual(
                 eng._kandidat_model()[1],
                 [
                     'gemini-4-hydrogen',
-                    'gemini-3.5-flash-lite',
                     'gemini-3.1-flash-lite',
                 ],
             )
@@ -1209,10 +1208,10 @@ class TestBotWA(unittest.TestCase):
                     ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
                 )
             persona_teks = eng.baca_persona()
-            self.assertIn('Fairy', persona_teks)
-            self.assertIn('Master', persona_teks)
+            self.assertIn('Chiaki Nanami', persona_teks)
+            self.assertIn('OWNER', persona_teks)
             self.assertIn('FORMAT PENULISAN WHATSAPP', persona_teks)
-            self.assertNotIn('**Fairy**', persona_teks)
+            self.assertNotIn('**Chiaki', persona_teks)
 
             # Verifikasi konversi Markdown -> WhatsApp aman terhadap blok kode & inline code
             self.assertEqual(
@@ -1230,7 +1229,7 @@ class TestBotWA(unittest.TestCase):
                 def json(self):
                     return self._data
 
-            # Rantai fallback langsung: Hydrogen (503) -> 3.5 Flash-Lite (503) -> 3.1 Flash-Lite (200 OK)
+            # Rantai fallback langsung: Hydrogen (503) -> 3.1 Flash-Lite (200 OK)
             urutan_fb = []
             payload_fb = []
 
@@ -1239,7 +1238,7 @@ class TestBotWA(unittest.TestCase):
                 payload_fb.append(kwargs.get('json'))
                 if 'gemini-3.1-flash-lite' not in url:
                     return FakeResp(503, {'error': {'message': 'high demand'}})
-                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': '### Status\nAfirmatif, **Master**. Berhasil dari 3.1 Flash-Lite.'}]}}]})
+                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': '### Status\nOke, **siap**. Berhasil dari 3.1 Flash-Lite.'}]}}]})
 
             with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_direct):
                 q_fb = eng.jawab_ask(
@@ -1249,18 +1248,17 @@ class TestBotWA(unittest.TestCase):
                 )
                 self.assertEqual(q_fb['status'], 'ok')
                 self.assertIn('*Status*', q_fb['teks'])
-                self.assertIn('*Master*', q_fb['teks'])
+                self.assertIn('*siap*', q_fb['teks'])
                 self.assertNotIn('###', q_fb['teks'])
                 self.assertNotIn('**', q_fb['teks'])
-                self.assertEqual(len(urutan_fb), 3)
+                self.assertEqual(len(urutan_fb), 2)
                 self.assertIn('gemini-4-hydrogen', urutan_fb[0])
-                self.assertIn('gemini-3.5-flash-lite', urutan_fb[1])
-                self.assertIn('gemini-3.1-flash-lite', urutan_fb[2])
+                self.assertIn('gemini-3.1-flash-lite', urutan_fb[1])
                 self.assertEqual(
                     payload_fb[0]['generationConfig']['thinkingConfig']['thinkingLevel'],
                     'medium',
                 )
-                # Percakapan DM + jawaban Fairy terekam otomatis di MemoriDB untuk konteks lanjutan
+                # Percakapan DM + jawaban bot terekam otomatis di MemoriDB untuk konteks lanjutan
                 konteks_dm = eng.db.ambil_konteks_chat('dm1@s.whatsapp.net')
                 self.assertTrue(any(m['sender_name'] == 'Fairy' for m in konteks_dm['recent']))
 
@@ -1424,8 +1422,8 @@ class TestBotWA(unittest.TestCase):
         with open(os.path.join(dir_mig, 'persona_ask.md'), 'w', encoding='utf-8') as f:
             f.write('Kamu adalah asisten AI cerdas yang ramah, tanggap, jujur, dan sedikit jenaka.\n')
         eng = gemini_ask.AskEngine(data_dir=dir_mig, api_key='rahasia-kunci-super-99')
-        # Persona bawaan lama otomatis dimigrasi ke Fairy ZZZ
-        self.assertIn('Fairy', eng.baca_persona())
+        # Persona bawaan lama otomatis dimigrasi ke persona default terbaru (Chiaki Nanami)
+        self.assertIn('Chiaki Nanami', eng.baca_persona())
         self.assertEqual(eng._tentukan_thinking_level('halo apa kabar'), 'medium')
         self.assertEqual(eng._tentukan_thinking_level('analisis perbandingan arsitektur microservice vs monolith'), 'high')
 
@@ -1615,6 +1613,144 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual([c['action'] for c in diterima], ['play', 'pause', 'next'])
             self.assertEqual(diterima[0]['player'], 'spotify')
             self.assertEqual(diterima[0]['query'], 'beneath the mask')
+
+    def test_project_tools_dan_bantuan_owner_vs_non_owner(self):
+        import tempfile
+        from ask_worker import gemini_ask, project_tools
+
+        # 1. Uji keamanan read-only project_tools (whitelist, blacklist rahasia, anti-traversal, anti-symlink)
+        with tempfile.TemporaryDirectory() as root_tmp, tempfile.TemporaryDirectory() as luar_tmp:
+            os.makedirs(os.path.join(root_tmp, 'ask_worker'), exist_ok=True)
+            os.makedirs(os.path.join(root_tmp, 'auth_info'), exist_ok=True)
+            with open(os.path.join(root_tmp, 'otak.py'), 'w', encoding='utf-8') as f:
+                f.write('def perintah_cuaca():\n    return "ok"\n# API=AIzaSyDummySecretValue123456789012345\n')
+            with open(os.path.join(root_tmp, '.env'), 'w', encoding='utf-8') as f:
+                f.write('GEMINI_API_KEY=RAHASIA_BESAR\n')
+            with open(os.path.join(root_tmp, 'kunci-google.json'), 'w', encoding='utf-8') as f:
+                f.write('{"private_key": "rahasia"}\n')
+            with open(os.path.join(root_tmp, 'pengaturan.json'), 'w', encoding='utf-8') as f:
+                f.write('{"pintasan": {}}\n')
+            with open(os.path.join(root_tmp, 'auth_info', 'creds.json'), 'w', encoding='utf-8') as f:
+                f.write('{"me": "x"}\n')
+            with open(os.path.join(root_tmp, 'ask_worker', 'memori.db'), 'wb') as f:
+                f.write(b'SQLite')
+            with open(os.path.join(luar_tmp, 'bocoran.py'), 'w', encoding='utf-8') as f:
+                f.write('SECRET = "luar"\n')
+            os.symlink(os.path.join(luar_tmp, 'bocoran.py'), os.path.join(root_tmp, 'escape.py'))
+
+            daftar = project_tools.daftar_file_project(root_tmp)
+            self.assertIn('otak.py', daftar)
+            self.assertNotIn('.env', daftar)
+            self.assertNotIn('kunci-google.json', daftar)
+            self.assertNotIn('pengaturan.json', daftar)
+            self.assertNotIn('escape.py', daftar)
+            self.assertFalse(any('auth_info' in p or p.endswith('.db') for p in daftar))
+
+            # Baca file sah -> rahasia otomatis disensor
+            isi = project_tools.baca_file_project(root_tmp, 'otak.py', 1, 20)
+            self.assertIn('perintah_cuaca', isi)
+            self.assertNotIn('AIzaSyDummySecretValue', isi)
+            self.assertIn('[DISENSOR]', isi)
+
+            # Cari kata kunci di project
+            cari = project_tools.cari_teks_project(root_tmp, 'perintah_cuaca')
+            self.assertIn('otak.py:1:', cari)
+
+            # File terlarang & path traversal wajib ditolak
+            for buruk in ('.env', 'kunci-google.json', '../etc/passwd', 'escape.py', 'ask_worker/memori.db'):
+                with self.assertRaises(ValueError):
+                    project_tools.baca_file_project(root_tmp, buruk)
+
+            # 2. Integrasi AskEngine: Owner dapat tool project & katalog lengkap; Non-Owner tidak
+            with tempfile.TemporaryDirectory() as data_tmp:
+                eng = gemini_ask.AskEngine(data_dir=data_tmp, api_key='KEY_UJI_PROJ', project_root=root_tmp)
+                nama_tools_owner = [d['name'] for d in eng._deklarasi_tools(is_owner=True)[0]['function_declarations']]
+                nama_tools_tamu = [d['name'] for d in eng._deklarasi_tools(is_owner=False)[0]['function_declarations']]
+                self.assertIn('list_project_files', nama_tools_owner)
+                self.assertIn('search_project_files', nama_tools_owner)
+                self.assertIn('read_project_file', nama_tools_owner)
+                self.assertNotIn('list_project_files', nama_tools_tamu)
+                self.assertNotIn('read_project_file', nama_tools_tamu)
+
+                sp_owner = eng._bangun_system_prompt('dm1@s.whatsapp.net', False, is_owner=True)
+                sp_tamu = eng._bangun_system_prompt('dm2@s.whatsapp.net', False, is_owner=False)
+                self.assertIn('list_project_files', sp_owner)
+                self.assertIn('/gmail', sp_owner)
+                self.assertNotIn('list_project_files', sp_tamu)
+                self.assertNotIn('/gmail', sp_tamu)
+
+                # Simulasikan Owner memanggil tool read_project_file via Fairy AI
+                langkah_owner = {'n': 0}
+
+                def fake_owner_proj(payload, **kwargs):
+                    langkah_owner['n'] += 1
+                    if langkah_owner['n'] == 1:
+                        return {
+                            'candidates': [{
+                                'content': {
+                                    'parts': [{'functionCall': {'name': 'read_project_file', 'args': {'path': 'otak.py'}}}]
+                                }
+                            }]
+                        }
+                    # Pastikan hasil tool masuk dengan pembungkus FILE_PROJECT dan tanpa secret
+                    resp_part = payload['contents'][-1]['parts'][0]['functionResponse']['response']
+                    self.assertIn('perintah_cuaca', resp_part['result'])
+                    self.assertNotIn('AIzaSyDummySecretValue', resp_part['result'])
+                    return {'candidates': [{'content': {'parts': [{'text': 'Afirmatif, Master. File otak.py memuat perintah_cuaca.'}]}}]}
+
+                with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_owner_proj):
+                    res_o = eng.jawab_ask(
+                        chat_id='dm1@s.whatsapp.net', is_group=False,
+                        sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
+                        is_owner=True, prompt_text='cek isi otak.py',
+                    )
+                    self.assertEqual(res_o['status'], 'ok')
+                    self.assertIn('perintah_cuaca', res_o['teks'])
+
+                # Layer 2 gate: bila model tetap mencoba panggil read_project_file saat non-owner -> ditolak!
+                langkah_tamu = {'n': 0}
+
+                def fake_tamu_proj(payload, **kwargs):
+                    langkah_tamu['n'] += 1
+                    if langkah_tamu['n'] == 1:
+                        return {
+                            'candidates': [{
+                                'content': {
+                                    'parts': [{'functionCall': {'name': 'read_project_file', 'args': {'path': 'otak.py'}}}]
+                                }
+                            }]
+                        }
+                    resp_part = payload['contents'][-1]['parts'][0]['functionResponse']['response']
+                    self.assertIn('hanya diizinkan untuk Master', resp_part.get('error', ''))
+                    return {'candidates': [{'content': {'parts': [{'text': 'Negatif. Akses kode hanya untuk Master.'}]}}]}
+
+                with patch.object(eng, '_panggil_gemini_raw', side_effect=fake_tamu_proj):
+                    res_t = eng.jawab_ask(
+                        chat_id='dm2@s.whatsapp.net', is_group=False,
+                        sender_jid='dm2@s.whatsapp.net', sender_name='Budi',
+                        is_owner=False, prompt_text='coba baca kode bot ini',
+                    )
+                    self.assertEqual(res_t['status'], 'ok')
+                    self.assertIn('Master', res_t['teks'])
+
+        # 3. /bantuan & pembatasan perintah Owner vs Non-Owner pada otak.py dan api_lokal.py
+        help_owner = api_lokal.proses(api_lokal.PesanMasuk(teks='/bantuan', is_owner=True))['balasan']
+        help_tamu = api_lokal.proses(api_lokal.PesanMasuk(teks='/bantuan', is_owner=False))['balasan']
+        help_tamu_alias = api_lokal.proses(api_lokal.PesanMasuk(teks='/help@bot', is_owner=False))['balasan']
+        self.assertEqual(help_tamu, help_tamu_alias)
+        self.assertIn('(Owner)', help_owner)
+        self.assertIn('/gmail', help_owner)
+        self.assertIn('putar <judul>', help_owner)
+        self.assertIn('Panduan Penggunaan Bot AI', help_tamu)
+        self.assertNotIn('/out', help_tamu)
+        self.assertNotIn('/gmail', help_tamu)
+        self.assertNotIn('/play', help_tamu)
+        self.assertNotIn('/clear', help_tamu)
+
+        # Non-owner mencoba menjalankan perintah privat via /proses -> wajib ditolak!
+        for cmd_privat in ('/saldo', '/out 10rb kopi', '/play lofi', '/gmail', 'saldo'):
+            res_priv = api_lokal.proses(api_lokal.PesanMasuk(teks=cmd_privat, is_owner=False))
+            self.assertIn('khusus untuk Owner', res_priv['balasan'])
 
 
 if __name__ == '__main__':

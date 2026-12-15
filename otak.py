@@ -2383,40 +2383,56 @@ def perintah_malam(argumen):
     return susun_rekap_harian()
 
 
-def perintah_bantuan(argumen):
+def perintah_bantuan_publik(argumen=''):
+    """Menu bantuan khusus Non-Owner (hanya menampilkan fitur yang boleh dipakai)."""
+    return (
+        '📚 *Panduan Penggunaan Bot AI*\n\n'
+        '🤖 *Cara Memanggil Asisten AI:*\n'
+        '• Di grup: tag `@Bot`, balas (reply) pesan bot, atau ketik `/ask <pertanyaan>`\n'
+        '• Di DM: langsung kirim teks, foto, atau dokumen (tanpa perlu `/ask`)\n\n'
+        '✨ *Fitur yang Tersedia:*\n'
+        '• Tanya jawab umum, diskusi, coding, analisis teks, gambar, & dokumen\n'
+        '• Pencarian informasi terbaru di internet & baca isi tautan (link)\n'
+        '• Pembuatan file (PDF, DOCX, XLSX, PNG/JPG, CSV, TXT, JSON, MD) — _memerlukan persetujuan Owner terlebih dahulu_\n\n'
+        '📌 *Perintah Publik:*\n'
+        '• `/bantuan` (alias `/help`, `/menu`) — menampilkan panduan ini\n'
+        '• `/ask <pertanyaan>` — memanggil Asisten AI secara eksplisit\n\n'
+        '_Catatan: Fitur keuangan, produktivitas pribadi, kontrol musik PC, dan perintah admin khusus untuk Owner._'
+    )
+
+
+def perintah_bantuan(argumen='', is_owner=True):
+    if not is_owner:
+        return perintah_bantuan_publik(argumen)
     pintasan = ', '.join(daftar_pintasan()) or 'belum ada'
-    return ('📚 Daftar Perintah Bot WA\n\n'
-            '💸 Pengeluaran & Pemasukan:\n'
-            '• /out [tgl] <nominal> [kat] <barang> (atau langsung: 13rb lotek)\n'
-            '• /qris [mandiri] [tgl] <nominal> [kat] <barang>\n'
-            '• /in [tgl] <nominal> <sumber>  |  /in <bni|mandiri> <nominal> [ket]\n'
-            '• /transfer <asal> <tujuan> <nominal> (alias /tf; dompet: bni, mandiri, tunai)\n'
-            '• /tarik [bni|mandiri] <nominal>\n'
-            '• /topup <bni|mandiri> <nominal> [ket]\n'
-            '• /pintasan (' + pintasan + ')\n'
-            '• /batas (batas bulanan per kategori)\n'
-            '• /tagihan (tagihan rutin bulanan, alias /rutin)\n'
-            '• /gmail [cek] · /koreksi [id] <kategori> (auto-catat email bank)\n\n'
-            '📊 Laporan & Pencarian:\n'
-            '• /saldo · /rekap · /hariini\n'
-            '• /grafik [mingguan | nama_bulan]\n'
-            '• /cari_transaksi <kata> [bulan]\n'
-            '• /riwayat · /undo\n\n'
-            '⏰ Produktivitas & Catatan:\n'
-            '• /ingatkan <30m|21:00|besok 09:00> <pesan> (alias /remind)\n'
-            '• /deadline <judul> <tgl> <jam> (otomatis sinkron ke Google Calendar)\n'
-            '• /morgana [sync | selesai <no/judul>] (tugas Morgana via Sheets, alias /tugas)\n'
-            '• /todo <tgl> <jam> <judul>\n'
-            '• /cuaca [kota/kelurahan | set <lokasi>] (BMKG + Open-Meteo)\n'
-            '• /pagi · /malam\n'
-            '• /catat (alias /ide) · /catatan · /cari\n\n'
-            '🎵 Kontrol Lagu PC & AI VPS:\n'
-            '• /play [judul/link] · /pause · /stop · /next · /prev · /lagu\n'
-            '• /ask <pertanyaan> · /ask on|off · /clear [n] · /persona\n\n'
-            '✨ Input Cerdas:\n'
-            '• Kirim foto struk belanja untuk scan otomatis\n'
-            '• Kirim voice note untuk catat/tanya lewat suara\n'
-            '• Ketik kalimat santai (contoh: "tadi bayar parkir 5rb qris")')
+    return (
+        '📚 *Daftar Perintah Bot WA (Owner)*\n\n'
+        '🤖 *Asisten AI (Tanpa /ask):*\n'
+        '• DM langsung (chat/kode/dokumen/foto tanya) · Grup via `@Bot`, reply pesan bot, atau `/ask <pertanyaan>`\n'
+        '• Mode mendalam: `! <pertanyaan>` (coba Gemini 4 Neon sebelum fallback)\n'
+        '• Terhubung read-only ke file project `bot-wa` (bisa tanya soal kode, command, atau struktur repo)\n'
+        '• Admin: `/ask on|off [all]` · `/clear [n]` (atau reply `hapus`) · `/persona [set|reset]` · `/setuju` / `/tolak` (atau reply `ok`/`tolak`)\n\n'
+        '💸 *Pengeluaran & Pemasukan:*\n'
+        '• `/out [tgl] <nominal> [kat] <barang>` (atau langsung: `13rb lotek`)\n'
+        '• `/qris [mandiri] [tgl] <nominal> [kat] <barang>`\n'
+        '• `/in [tgl] <nominal> <sumber>` · `/in <bni|mandiri> <nominal> [ket]`\n'
+        '• `/transfer <asal> <tujuan> <nominal>` (alias `/tf`; dompet: bni, mandiri, tunai)\n'
+        '• `/tarik [bni|mandiri] <nominal>` · `/topup <bni|mandiri> <nominal> [ket]`\n'
+        '• `/pintasan` (' + pintasan + ') · `/batas` · `/tagihan` (`/rutin`)\n'
+        '• `/gmail [cek]` · `/koreksi [id] <kat>` (atau reply notif `#gN` dgn kategori/`undo`)\n\n'
+        '📊 *Laporan (bisa tanpa `/`):*\n'
+        '• `saldo` · `rekap` · `hariini` · `riwayat` · `undo`\n'
+        '• `/grafik [mingguan | nama_bulan]` · `/cari_transaksi <kata> [bulan]`\n\n'
+        '⏰ *Produktivitas, Cuaca & Catatan:*\n'
+        '• `tugas` (`/morgana [sync|selesai]`) · `deadline` (`/deadline <judul> <tgl> <jam>`)\n'
+        '• `cuaca [kota]` (`/cuaca [kota | set <lokasi>]`)\n'
+        '• `/ingatkan <30m|21:00|besok 09:00> <pesan>` (`/remind`) · `/todo <tgl> <jam> <judul>`\n'
+        '• `/pagi` · `/malam` · `/catat` (`/ide`) · `/catatan` · `/cari`\n\n'
+        '🎵 *Kontrol Lagu PC (bisa tanpa `/`):*\n'
+        '• `putar <judul>` (`/play [judul/link]`) · `pause` · `stop` · `next` · `prev` · `lagu`\n\n'
+        '✨ *Input Cerdas:*\n'
+        '• Foto struk belanja (scan otomatis) · Voice note (catat/tanya) · Kalimat santai (`tadi bayar parkir 5rb qris`)'
+    )
 
 
 def _format_hasil_media(ikon, judul_aksi, res):
@@ -2674,13 +2690,18 @@ PERINTAH = {
     '/cari': perintah_cari,
     '/todo': perintah_todo,
     '/bantuan': perintah_bantuan,
+    '/help': perintah_bantuan,
+    '/menu': perintah_bantuan,
 }
+
+# Perintah yang boleh diakses Non-Owner melalui endpoint /proses
+_PERINTAH_PUBLIK = {'/bantuan', '/help', '/menu'}
 
 # Perintah hanya-baca (aman dijalankan langsung dari voice note tanpa perlu konfirmasi ya/batal).
 _PERINTAH_BACA = {
     '/saldo', '/rekap', '/hariini', '/riwayat', '/grafik', '/chart',
     '/cari_transaksi', '/caritransaksi', '/transaksi', '/cuaca', '/weather',
-    '/pagi', '/malam', '/catatan', '/cari', '/bantuan',
+    '/pagi', '/malam', '/catatan', '/cari', '/bantuan', '/help', '/menu',
 }
 
 
@@ -2813,20 +2834,32 @@ def terjemahkan_shortcut_ringkas(baris):
     return None
 
 
-def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False, izinkan_fallback_ai_chat=False):
+def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False, izinkan_fallback_ai_chat=False, is_owner=True):
     """Satu baris pesan -> teks balasan (atau dict gambar untuk /grafik / flag teruskan_ke_ask).
     Exception sengaja tidak ditangkap di sini.
     kategori_banyak (set) hanya diisi kalau pesannya terdiri dari beberapa baris."""
     if baris.startswith('/'):
-        perintah, argumen = (baris.split(None, 1) + [''])[:2]
-        fungsi = PERINTAH.get(perintah.lower())
+        perintah_raw, argumen = (baris.split(None, 1) + [''])[:2]
+        perintah = perintah_raw.split('@', 1)[0].lower()
+        if not is_owner:
+            if perintah in _PERINTAH_PUBLIK:
+                return perintah_bantuan(argumen, is_owner=False)
+            return '🔒 Perintah ini khusus untuk Owner. Ketik /bantuan untuk melihat fitur yang bisa kamu gunakan.'
+        fungsi = PERINTAH.get(perintah)
         if fungsi is None:
             return 'Perintah tidak dikenal. Coba: /bantuan'
         if kategori_banyak is not None:
             if fungsi not in (perintah_out, perintah_qris):
-                return perintah.lower() + ' tidak bisa digabung dalam pesan beberapa baris. Kirim terpisah.'
+                return perintah + ' tidak bisa digabung dalam pesan beberapa baris. Kirim terpisah.'
             return fungsi(argumen, kategori_banyak=kategori_banyak)
+        if fungsi is perintah_bantuan:
+            return fungsi(argumen, is_owner=is_owner)
         return fungsi(argumen)
+
+    if not is_owner:
+        if izinkan_fallback_ai_chat:
+            return {'teks': '', 'teruskan_ke_ask': True}
+        return '🔒 Fitur ini khusus untuk Owner. Ketik /bantuan untuk melihat fitur yang bisa kamu gunakan.'
 
     bebas = baca_pesan_bebas(baris)
     if bebas is not None:
@@ -2838,7 +2871,7 @@ def jalankan_baris(baris, kategori_banyak=None, izinkan_nlp=False, izinkan_fallb
     if kategori_banyak is None:
         cmd_pendek = terjemahkan_shortcut_ringkas(baris)
         if cmd_pendek:
-            return jalankan_baris(cmd_pendek)
+            return jalankan_baris(cmd_pendek, is_owner=is_owner)
 
     if izinkan_nlp and kategori_banyak is None:
         daftar_p = daftar_pintasan()
@@ -3122,12 +3155,25 @@ def _baris_mirip_pengeluaran(baris):
     return baca_pesan_bebas(baris) is not None
 
 
-def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=False):
+def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=False, is_owner=True):
     """Pintu masuk utama untuk API lokal (mendukung balasan teks maupun gambar base64
     serta state konfirmasi per pengirim)."""
     teks_bersih = (teks or '').strip()
     if not teks_bersih:
         return _bungkus_hasil('')
+
+    if not is_owner:
+        try:
+            return _bungkus_hasil(
+                jalankan_baris(
+                    teks_bersih,
+                    izinkan_nlp=False,
+                    izinkan_fallback_ai_chat=izinkan_fallback_ai_chat,
+                    is_owner=False,
+                )
+            )
+        except Exception as e:
+            return _bungkus_hasil(pesan_kesalahan(e))
 
     # 1. Cek apakah pengguna menjawab draft konfirmasi (struk / voice note)
     hasil_konf = _tangani_konfirmasi(teks_bersih, pengirim)
@@ -3160,15 +3206,16 @@ def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=Fals
                 teks_bersih,
                 izinkan_nlp=True,
                 izinkan_fallback_ai_chat=izinkan_fallback_ai_chat,
+                is_owner=True,
             )
         )
     except Exception as e:
         return _bungkus_hasil(pesan_kesalahan(e))
 
 
-def proses_pesan(teks, pengirim='default'):
+def proses_pesan(teks, pengirim='default', is_owner=True):
     """Versi balasan teks saja (kompatibel dengan test.py dan pemanggil lama)."""
-    return proses_pesan_lengkap(teks, pengirim=pengirim)['teks']
+    return proses_pesan_lengkap(teks, pengirim=pengirim, is_owner=is_owner)['teks']
 
 
 def pengingat_catat_pengeluaran():

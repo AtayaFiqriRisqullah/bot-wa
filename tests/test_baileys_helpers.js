@@ -30,6 +30,7 @@ const {
     deteksiBalasanKontekstual,
     apakahCaptionUntukAsk,
     bersihkanPemicuAsk,
+    klasifikasiPerintahSlash,
     siapkanMentionTeks,
     ambilInfoPesan,
     bukaIsiPesan
@@ -155,5 +156,19 @@ assert.strictEqual(info.teks, '/clear 2');
 assert.strictEqual(info.quotedText, 'Ini jawaban AI sebelumnya');
 assert.strictEqual(info.contextInfo.stanzaId, 'MSG_TARGET_1');
 assert.strictEqual(normalisasiNomor('0812-3456-789'), '628123456789');
+
+// 8. Klasifikasi perintah slash (bantuan publik vs admin vs owner-only vs /ask)
+assert.strictEqual(klasifikasiPerintahSlash('/bantuan'), 'bantuan');
+assert.strictEqual(klasifikasiPerintahSlash('/help'), 'bantuan');
+assert.strictEqual(klasifikasiPerintahSlash('/menu@bot'), 'bantuan');
+assert.strictEqual(klasifikasiPerintahSlash('/ask off'), 'admin_ask');
+assert.strictEqual(klasifikasiPerintahSlash('/clear 2'), 'admin_ask');
+assert.strictEqual(klasifikasiPerintahSlash('/persona reset'), 'admin_ask');
+assert.strictEqual(klasifikasiPerintahSlash('/setuju A12'), 'admin_ask');
+assert.strictEqual(klasifikasiPerintahSlash('/saldo'), 'owner_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/out 15rb kopi'), 'owner_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/play lofi'), 'owner_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/ask halo fairy'), null);
+assert.strictEqual(klasifikasiPerintahSlash('halo biasa'), null);
 
 console.log('ALL BAILEYS HELPER TESTS PASSED');
