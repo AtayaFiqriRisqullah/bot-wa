@@ -724,153 +724,187 @@ class AskEngine:
                 f'⏳ Server Gemini sedang dalam jeda pemulihan ({sisa_cb} detik) dan belum ada provider cadangan.'
             )
 
-        kandidat_sehat = []
-        for prov, m, cfg in semua_kandidat:
-            kunci_cd = f'{prov}:{m}'
-            aktif_cd, sisa_cd = self.cooldown_model.dalam_cooldown(kunci_cd)
-            if aktif_cd:
-                print(f'[ask] Bypass {kunci_cd} (cooldown sisa {sisa_cd}d)')
-                continue
-            kandidat_sehat.append((prov, m, cfg))
-
-        # Safeguard anti-deadlock: jika seluruh model di semua provider sedang cooldown, probe 1 yang paling cepat habis
-        if not kandidat_sehat:
-            kunci_map = {f'{p}:{m}': (p, m, c) for p, m, c in semua_kandidat}
-            terpilih = self.cooldown_model.tercepat_selesai(list(kunci_map.keys()))
-            kandidat_sehat = [kunci_map[terpilih]] if terpilih in kunci_map else [semua_kandidat[0]]
-
         ada_alternatif = len(semua_kandidat) > 1
         kena_timeout = False
         kena_upstream_gemini = False
         utama_404 = False
         status_terakhir = None
         pesan_error_terakhir = ''
+        ronde = 0
+        maks_ronde = _baca_int_env('ASK_MAX_ROUNDS', 6, 1, 12)
 
-        for idx, (prov, model, cfg) in enumerate(kandidat_sehat):
-            sisa = batas_waktu - time.monotonic()
-            if idx > 0 and sisa < 4.0:
-                kena_timeout = True
-                break
-            masih_ada = idx < len(kandidat_sehat) - 1
-            sisa_kand = max(1, len(kandidat_sehat) - idx)
-            timeout_req = min(sisa, max(10.0, min(20.0, sisa / max(1.5, sisa_kand * 0.7)))) if masih_ada else max(5.0, sisa)
-            kunci_cd = f'{prov}:{model}'
+        while True:
+            kandidat_sehat = []
+            for prov, m, cfg in semua_kandidat:
+                kunci_cd = f'{prov}:{m}'
+                aktif_cd, sisa_cd = self.cooldown_model.dalam_cooldown(kunci_cd)
+                if aktif_cd:
+                    if ronde == 0:
+                        print(f'[ask] Bypass {kunci_cd} (cooldown sisa {sisa_cd}d)')
+                    continue
+                kandidat_sehat.append((prov, m, cfg))
 
-            if prov == 'gemini':
-                payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
-                url = GEMINI_ENDPOINT.format(model=model)
-                try:
-                    resp = requests.post(
-                        url,
-                        headers={'x-goog-api-key': kunci},
-                        json=payload_model,
-                        timeout=max(5.0, timeout_req),
-                    )
-                except requests.exceptions.Timeout as e:
+            # Safeguard anti-deadlock: jika seluruh model sedang cooldown, probe yang paling cepat habis
+            if not kandidat_sehat:
+                kunci_map = {f'{p}:{m}': (p, m, c) for p, m, c in semua_kandidat}
+                terpilih = self.cooldown_model.tercepat_selesai(list(kunci_map.keys()))
+                kandidat_sehat = [kunci_map[terpilih]] if terpilih in kunci_map else [semua_kandidat[0]]
+
+            kena_sementara_ronde = False
+            berhenti_fatal = False
+
+            for idx, (prov, model, cfg) in enumerate(kandidat_sehat):
+                sisa = batas_waktu - time.monotonic()
+                if (ronde > 0 or idx > 0) and sisa < 4.0:
                     kena_timeout = True
-                    kena_upstream_gemini = True
-                    pesan_error_terakhir = f'Model {model} melewati batas waktu tunggu ({type(e).__name__})'
-                    if ada_alternatif or mode_deep:
-                        self.cooldown_model.tandai_gagal(kunci_cd, 'timeout')
-                    if masih_ada:
-                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                        print(f'[ask] Model {kunci_cd} timeout, beralih ke {nxt}')
-                        continue
+                    kena_sementara_ronde = True
                     break
-                except requests.exceptions.RequestException as e:
-                    kena_upstream_gemini = True
-                    pesan_error_terakhir = f'Gagal menghubungi Gemini API ({type(e).__name__})'
-                    if ada_alternatif or mode_deep:
-                        self.cooldown_model.tandai_gagal(kunci_cd, type(e).__name__)
-                    if masih_ada:
-                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                        print(f'[ask] Model {kunci_cd} gagal jaringan ({type(e).__name__}), beralih ke {nxt}')
-                        continue
-                    break
+                masih_ada = idx < len(kandidat_sehat) - 1
+                sisa_kand = max(1, len(kandidat_sehat) - idx)
+                timeout_req = min(sisa, max(10.0, min(20.0, sisa / max(1.5, sisa_kand * 0.7)))) if masih_ada else max(5.0, sisa)
+                kunci_cd = f'{prov}:{model}'
 
-                if resp.status_code == 200:
-                    self.sirkuit.catat_sukses()
-                    self.cooldown_model.catat_sukses(kunci_cd)
-                    if utama_404 and model != utama_gemini and not mode_deep:
-                        self._model_cache[utama_gemini] = model
+                if prov == 'gemini':
+                    payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
+                    url = GEMINI_ENDPOINT.format(model=model)
                     try:
-                        return resp.json()
-                    except ValueError as e:
-                        raise AskAIGagal('Respons Gemini bukan JSON valid.') from e
-
-                status_terakhir = resp.status_code
-                if resp.status_code == 404:
-                    if idx == 0 and not mode_deep:
-                        utama_404 = True
-                    self.cooldown_model.tandai_gagal(kunci_cd, '404')
-                    pesan_error_terakhir = f'Model {model} tidak ditemukan (404)'
-                    if masih_ada:
-                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                        print(f'[ask] Model {kunci_cd} tidak tersedia (404), beralih ke {nxt}')
-                        continue
-                    break
-
-                if resp.status_code in _STATUS_SEMENTARA:
-                    kena_upstream_gemini = True
-                    pesan_error_terakhir = f'Server Gemini sedang sibuk ({resp.status_code})'
-                    if ada_alternatif or mode_deep:
-                        self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
-                    if masih_ada:
-                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                        print(f'[ask] Model {kunci_cd} sibuk/error ({resp.status_code}), beralih ke {nxt}')
-                        continue
-                    break
-
-                if resp.status_code in (400, 403):
-                    isi_err = (resp.text or '').lower()
-                    if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
-                        if idx == 0 and not mode_deep:
-                            utama_404 = True
-                        self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
-                        pesan_error_terakhir = f'Model {model} ditolak untuk tier akun ({resp.status_code})'
+                        resp = requests.post(
+                            url,
+                            headers={'x-goog-api-key': kunci},
+                            json=payload_model,
+                            timeout=max(5.0, timeout_req),
+                        )
+                    except requests.exceptions.Timeout as e:
+                        kena_timeout = True
+                        kena_upstream_gemini = True
+                        kena_sementara_ronde = True
+                        pesan_error_terakhir = f'Model {model} melewati batas waktu tunggu ({type(e).__name__})'
+                        if ada_alternatif or mode_deep:
+                            self.cooldown_model.tandai_gagal(kunci_cd, 'timeout')
                         if masih_ada:
                             nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                            print(f'[ask] Model {kunci_cd} ditolak tier akun ({resp.status_code}), beralih ke {nxt}')
+                            print(f'[ask] Model {kunci_cd} timeout, beralih ke {nxt}')
                             continue
+                        break
+                    except requests.exceptions.RequestException as e:
+                        kena_upstream_gemini = True
+                        kena_sementara_ronde = True
+                        pesan_error_terakhir = f'Gagal menghubungi Gemini API ({type(e).__name__})'
+                        if ada_alternatif or mode_deep:
+                            self.cooldown_model.tandai_gagal(kunci_cd, type(e).__name__)
+                        if masih_ada:
+                            nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                            print(f'[ask] Model {kunci_cd} gagal jaringan ({type(e).__name__}), beralih ke {nxt}')
+                            continue
+                        break
+
+                    if resp.status_code == 200:
+                        self.sirkuit.catat_sukses()
+                        self.cooldown_model.catat_sukses(kunci_cd)
+                        if utama_404 and model != utama_gemini and not mode_deep:
+                            self._model_cache[utama_gemini] = model
+                        try:
+                            return resp.json()
+                        except ValueError as e:
+                            raise AskAIGagal('Respons Gemini bukan JSON valid.') from e
+
+                    status_terakhir = resp.status_code
+                    if resp.status_code == 404:
+                        if idx == 0 and not mode_deep:
+                            utama_404 = True
+                        self.cooldown_model.tandai_gagal(kunci_cd, '404')
+                        pesan_error_terakhir = f'Model {model} tidak ditemukan (404)'
+                        if masih_ada:
+                            nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                            print(f'[ask] Model {kunci_cd} tidak tersedia (404), beralih ke {nxt}')
+                            continue
+                        berhenti_fatal = True
+                        break
+
+                    if resp.status_code in _STATUS_SEMENTARA:
+                        kena_upstream_gemini = True
+                        kena_sementara_ronde = True
+                        pesan_error_terakhir = f'Server Gemini sedang sibuk ({resp.status_code})'
+                        if ada_alternatif or mode_deep:
+                            self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                        if masih_ada:
+                            nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                            print(f'[ask] Model {kunci_cd} sibuk/error ({resp.status_code}), beralih ke {nxt}')
+                            continue
+                        break
+
+                    if resp.status_code in (400, 403):
+                        isi_err = (resp.text or '').lower()
+                        if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
+                            if idx == 0 and not mode_deep:
+                                utama_404 = True
+                            self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                            pesan_error_terakhir = f'Model {model} ditolak untuk tier akun ({resp.status_code})'
+                            if masih_ada:
+                                nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                                print(f'[ask] Model {kunci_cd} ditolak tier akun ({resp.status_code}), beralih ke {nxt}')
+                                continue
+                    try:
+                        msg_err = resp.json().get('error', {}).get('message', '')
+                    except ValueError:
+                        msg_err = resp.text[:160]
+                    pesan_error_terakhir = f'Gemini API error {resp.status_code}: {msg_err}'
+                    if masih_ada and resp.status_code in (401, 403):
+                        self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                        continue
+                    berhenti_fatal = True
+                    break
+
+                # Provider fallback REST gratis (Groq / OpenRouter :free)
                 try:
-                    msg_err = resp.json().get('error', {}).get('message', '')
-                except ValueError:
-                    msg_err = resp.text[:160]
-                pesan_error_terakhir = f'Gemini API error {resp.status_code}: {msg_err}'
-                if masih_ada and resp.status_code in (401, 403):
-                    self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
-                    continue
+                    hasil_prov = panggil_openai_compatible(cfg, model, payload, timeout=max(5.0, timeout_req))
+                    self.cooldown_model.catat_sukses(kunci_cd)
+                    print(f'[ask] Berhasil dijawab melalui provider cadangan {kunci_cd}')
+                    return hasil_prov
+                except ProviderFallbackGagal as e:
+                    pesan_error_terakhir = str(e)
+                    status_terakhir = e.status_code or status_terakhir
+                    if e.timeout:
+                        kena_timeout = True
+                    if e.sementara:
+                        kena_sementara_ronde = True
+                    if ada_alternatif or e.permanen:
+                        alasan_cd = f'http_{e.status_code}' if e.status_code else ('timeout' if e.timeout else 'error')
+                        self.cooldown_model.tandai_gagal(kunci_cd, alasan_cd)
+                    if masih_ada:
+                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                        print(f'[ask] Provider {kunci_cd} gagal ({e}), beralih ke {nxt}')
+                        continue
+                    if not e.sementara:
+                        berhenti_fatal = True
+                    break
+
+            if berhenti_fatal or not kena_sementara_ronde:
                 break
 
-            # Provider fallback REST gratis (Groq / OpenRouter :free)
-            try:
-                hasil_prov = panggil_openai_compatible(cfg, model, payload, timeout=max(5.0, timeout_req))
-                self.cooldown_model.catat_sukses(kunci_cd)
-                print(f'[ask] Berhasil dijawab melalui provider cadangan {kunci_cd}')
-                return hasil_prov
-            except ProviderFallbackGagal as e:
-                pesan_error_terakhir = str(e)
-                status_terakhir = e.status_code or status_terakhir
-                if e.timeout:
-                    kena_timeout = True
-                if ada_alternatif or e.permanen:
-                    alasan_cd = f'http_{e.status_code}' if e.status_code else ('timeout' if e.timeout else 'error')
-                    self.cooldown_model.tandai_gagal(kunci_cd, alasan_cd)
-                if masih_ada:
-                    nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
-                    print(f'[ask] Provider {kunci_cd} gagal ({e}), beralih ke {nxt}')
-                    continue
+            sisa_ronde = batas_waktu - time.monotonic()
+            if ronde + 1 >= maks_ronde or sisa_ronde <= 6.0:
+                kena_timeout = True
                 break
+
+            base_jeda = _JEDA_BACKOFF_DASAR[min(ronde, len(_JEDA_BACKOFF_DASAR) - 1)]
+            jeda = min(12.0, base_jeda + random.uniform(0.0, 0.8), max(0.5, sisa_ronde - 5.0))
+            print(
+                f'[ask] Semua kandidat sementara belum merespons ({status_terakhir or "timeout"}), '
+                f'ulang diam-diam dalam {jeda:.1f}d (ronde {ronde + 2}/{maks_ronde}, sisa {sisa_ronde:.0f}d)'
+            )
+            time.sleep(jeda)
+            ronde += 1
 
         if kena_upstream_gemini:
             self.sirkuit.catat_gagal_upstream()
-        if kena_timeout and status_terakhir not in (429, 503):
+        if kena_timeout or status_terakhir in (429, 503):
+            if status_terakhir in (429, 503):
+                raise AskTimeout(
+                    f'⏱️ Server AI sedang sibuk ({status_terakhir}) hingga melewati batas waktu tunggu. '
+                    'Coba kirim ulang sebentar lagi.'
+                )
             raise AskTimeout('⏱️ Permintaan AI melewati batas waktu tunggu pada semua model/provider.')
-        if status_terakhir in (429, 503):
-            raise AskAIGagal(
-                f'Server AI sedang sibuk ({status_terakhir}) pada semua model/provider cadangan. '
-                'Tunggu beberapa detik lalu kirim ulang.'
-            )
         raise AskAIGagal(pesan_error_terakhir or 'Gagal menghubungi layanan AI.')
 
     def _panggil_web_search(self, query, tenggat=None):

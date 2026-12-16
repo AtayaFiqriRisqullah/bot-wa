@@ -1332,16 +1332,24 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(len(urutan_ketat), 3)
                 self.assertTrue(all('gemini-3.1-flash-lite' in u for u in urutan_ketat))
 
-            # Jika tetap 503 di semua model -> kembalikan status 'error' ramah (BUKAN HTTP 500 crash)
+            # Jika tetap 503 di semua model -> retry diam-diam hingga batas waktu, BARU kirim pesan sibuk berstatus 'timeout'
+            hitung_503 = [0]
+
+            def fake_post_always_503(url, **kwargs):
+                hitung_503[0] += 1
+                return FakeResp(503, {'error': {'message': 'high demand'}})
+
             with patch.object(gemini_ask.time, 'sleep', return_value=None), \
-                 patch.object(gemini_ask.requests, 'post', return_value=FakeResp(503, {'error': {'message': 'high demand'}})):
+                 patch.object(gemini_ask.requests, 'post', side_effect=fake_post_always_503):
                 q_err = api_lokal.ask_query(api_lokal.AskQueryBody(
                     chat_id='dm1@s.whatsapp.net', is_group=False,
                     sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
                     is_owner=True, prompt_text='tes semua sibuk',
                 ))
-                self.assertEqual(q_err['status'], 'error')
+                self.assertEqual(q_err['status'], 'timeout')
+                self.assertGreater(hitung_503[0], 1)
                 self.assertIn('sedang sibuk (503)', q_err['teks'])
+                self.assertIn('batas waktu', q_err['teks'])
 
             # Verifikasi /health menampilkan diagnostik aman tanpa membocorkan API key
             info_health = ask_srv.health()
