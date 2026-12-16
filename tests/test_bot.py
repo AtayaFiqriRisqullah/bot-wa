@@ -718,8 +718,8 @@ class TestBotWA(unittest.TestCase):
                     raise self._payload
                 return self._payload
 
-        # 1. Default model adalah gemini-3.5-flash-lite (hemat kuota & minim 503 di free tier)
-        self.assertEqual(config.GEMINI_MODEL, 'gemini-3.5-flash-lite')
+        # 1. Default model adalah gemini-3.1-flash-lite (paling cepat & stabil di free tier)
+        self.assertEqual(config.GEMINI_MODEL, 'gemini-3.1-flash-lite')
 
         # 2. Fallback otomatis 404 saat .env masih pakai gemini-2.5-flash + cache permanen di panggilan ke-2
         panggilan = []
@@ -745,9 +745,9 @@ class TestBotWA(unittest.TestCase):
              patch.object(ai_input.requests, 'post', side_effect=fake_post):
             hasil1 = ai_input._panggil_gemini([{'text': 'tes'}], minta_json=True)
             self.assertEqual(hasil1, '{"ok": true}')
-            # Panggilan pertama: 404 ke 2.5-flash -> fallback ke 3.5-flash-lite
+            # Panggilan pertama: 404 ke 2.5-flash -> fallback ke 3.1-flash-lite
             self.assertEqual(len(panggilan), 2)
-            self.assertIn('/models/gemini-3.5-flash-lite:generateContent', panggilan[1][0])
+            self.assertIn('/models/gemini-3.1-flash-lite:generateContent', panggilan[1][0])
             # API key dikirim lewat header, bukan query string; tanpa parameter temperature
             self.assertEqual(panggilan[1][1], {'x-goog-api-key': 'test-key-123'})
             self.assertNotIn('params', panggilan[1][4])
@@ -756,20 +756,20 @@ class TestBotWA(unittest.TestCase):
             # Timeout percobaan pertama dibatasi separuh budget agar cadangan kebagian waktu
             self.assertLessEqual(panggilan[0][3], 23)
 
-            # Panggilan kedua langsung ke gemini-3.5-flash-lite (cached, tidak 404 lagi)
+            # Panggilan kedua langsung ke gemini-3.1-flash-lite (cached, tidak 404 lagi)
             hasil2 = ai_input._panggil_gemini([{'text': 'tes2'}], minta_json=False)
             self.assertEqual(hasil2, '{"ok": true}')
             self.assertEqual(len(panggilan), 3)
-            self.assertIn('/models/gemini-3.5-flash-lite:generateContent', panggilan[2][0])
+            self.assertIn('/models/gemini-3.1-flash-lite:generateContent', panggilan[2][0])
             self.assertNotIn('generationConfig', panggilan[2][2])
 
         # 3. Normalisasi prefix 'models/', '/models/.../', bare 'models/', dan kosong
         ai_input._gemini_pengganti.clear()
         for nilai_env, harapan in (
             ('models/gemini-3.8-flash', 'gemini-3.8-flash'),
-            ('/models/gemini-3.5-flash-lite/', 'gemini-3.5-flash-lite'),
-            ('models/', 'gemini-3.5-flash-lite'),
-            ('   ', 'gemini-3.5-flash-lite'),
+            ('/models/gemini-3.1-flash-lite/', 'gemini-3.1-flash-lite'),
+            ('models/', 'gemini-3.1-flash-lite'),
+            ('   ', 'gemini-3.1-flash-lite'),
         ):
             with patch.object(config, 'GEMINI_MODEL', nilai_env):
                 utama, urutan = ai_input._kandidat_model_gemini()
@@ -784,14 +784,14 @@ class TestBotWA(unittest.TestCase):
             url_503.append(url)
             if 'gemini-3.8-flash' in url:
                 return RespPalsu(503, {'error': {'message': 'high demand'}})
-            if 'gemini-3.5-flash-lite' in url:
+            if 'gemini-3.1-flash-lite' in url:
                 return RespPalsu(404, {'error': {'message': 'not found'}})
-            return RespPalsu(200, {'candidates': [{'content': {'parts': [{'text': 'ok 3.6'}]}}]})
+            return RespPalsu(200, {'candidates': [{'content': {'parts': [{'text': 'ok 3.5'}]}}]})
 
         with patch.object(config, 'GEMINI_API_KEY', 'k'), \
              patch.object(config, 'GEMINI_MODEL', 'gemini-3.8-flash'), \
              patch.object(ai_input.requests, 'post', side_effect=fake_post_503):
-            self.assertEqual(ai_input._panggil_gemini([{'text': 'hi'}]), 'ok 3.6')
+            self.assertEqual(ai_input._panggil_gemini([{'text': 'hi'}]), 'ok 3.5')
             self.assertEqual(len(url_503), 3)
             # Karena model utama (3.8-flash) hanya 503 (bukan 404), cache permanen tidak ditulis
             self.assertNotIn('gemini-3.8-flash', ai_input._gemini_pengganti)
@@ -1214,20 +1214,14 @@ class TestBotWA(unittest.TestCase):
                 self.assertEqual(q_off['status'], 'disabled')
                 api_lokal.ask_toggle(api_lokal.AskToggleBody(chat_id='grup1@g.us', enabled=True, is_global=False))
 
-            # Verifikasi default harian sesuai konfigurasi: gemini-4-hydrogen -> gemini-3.1-flash-lite
-            self.assertEqual(eng._model_utama(), 'gemini-4-hydrogen')
+            # Verifikasi default harian cepat: langsung gemini-3.1-flash-lite (tanpa antre 4-hydrogen)
+            self.assertEqual(eng._model_utama(), 'gemini-3.1-flash-lite')
             self.assertTrue(eng._fallback_aktif())
-            self.assertEqual(
-                eng._kandidat_model()[1],
-                [
-                    'gemini-4-hydrogen',
-                    'gemini-3.1-flash-lite',
-                ],
-            )
+            self.assertEqual(eng._kandidat_model()[1], ['gemini-3.1-flash-lite'])
             with patch.dict(os.environ, {'ASK_FALLBACK_MODELS': 'models/gemini-3.5-flash-lite, gemini-3.1-flash-lite'}):
                 self.assertEqual(
                     eng._kandidat_model()[1],
-                    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+                    ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'],
                 )
             persona_teks = eng.baca_persona()
             self.assertIn('Chiaki Nanami', persona_teks)
@@ -1251,31 +1245,28 @@ class TestBotWA(unittest.TestCase):
                 def json(self):
                     return self._data
 
-            # Rantai fallback langsung: Hydrogen (503) -> 3.1 Flash-Lite (200 OK)
+            # Chat harian langsung memakai gemini-3.1-flash-lite dalam 1 panggilan (0 wasted latency)
             urutan_fb = []
             payload_fb = []
 
             def fake_post_direct(url, **kwargs):
                 urutan_fb.append(url)
                 payload_fb.append(kwargs.get('json'))
-                if 'gemini-3.1-flash-lite' not in url:
-                    return FakeResp(503, {'error': {'message': 'high demand'}})
                 return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': '### Status\nOke, **siap**. Berhasil dari 3.1 Flash-Lite.'}]}}]})
 
             with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_direct):
                 q_fb = eng.jawab_ask(
                     chat_id='dm1@s.whatsapp.net', is_group=False,
                     sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
-                    is_owner=True, prompt_text='tes fallback langsung',
+                    is_owner=True, prompt_text='tes harian cepat',
                 )
                 self.assertEqual(q_fb['status'], 'ok')
                 self.assertIn('*Status*', q_fb['teks'])
                 self.assertIn('*siap*', q_fb['teks'])
                 self.assertNotIn('###', q_fb['teks'])
                 self.assertNotIn('**', q_fb['teks'])
-                self.assertEqual(len(urutan_fb), 2)
-                self.assertIn('gemini-4-hydrogen', urutan_fb[0])
-                self.assertIn('gemini-3.1-flash-lite', urutan_fb[1])
+                self.assertEqual(len(urutan_fb), 1)
+                self.assertIn('gemini-3.1-flash-lite', urutan_fb[0])
                 self.assertEqual(
                     payload_fb[0]['generationConfig']['thinkingConfig']['thinkingLevel'],
                     'medium',
@@ -1284,16 +1275,16 @@ class TestBotWA(unittest.TestCase):
                 konteks_dm = eng.db.ambil_konteks_chat('dm1@s.whatsapp.net')
                 self.assertTrue(any(m['sender_name'] == 'Asisten' for m in konteks_dm['recent']))
 
-            # Mode deep owner ("! ...") mencoba gemini-4-neon (thinkingLevel=high) -> fallback ke hydrogen (high)
+            # Mode deep owner ("! ...") mencoba 4-hydrogen -> 4-neon -> 3.1-flash-lite + cooldown bypass otomatis!
             urutan_deep = []
             payload_deep = []
 
             def fake_post_deep(url, **kwargs):
                 urutan_deep.append(url)
                 payload_deep.append(kwargs.get('json'))
-                if 'gemini-4-neon' in url:
+                if 'gemini-4-hydrogen' in url or 'gemini-4-neon' in url:
                     return FakeResp(503, {'error': {'message': 'high demand'}})
-                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Analisis mendalam selesai, Master.'}]}}]})
+                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Analisis mendalam selesai.'}]}}]})
 
             with patch.object(gemini_ask.requests, 'post', side_effect=fake_post_deep):
                 q_deep = eng.jawab_ask(
@@ -1302,12 +1293,23 @@ class TestBotWA(unittest.TestCase):
                     is_owner=True, prompt_text='! bandingkan SQLite vs Postgres',
                 )
                 self.assertEqual(q_deep['status'], 'ok')
-                self.assertIn('gemini-4-neon', urutan_deep[0])
-                self.assertIn('gemini-4-hydrogen', urutan_deep[1])
+                self.assertIn('gemini-4-hydrogen', urutan_deep[0])
+                self.assertIn('gemini-4-neon', urutan_deep[1])
+                self.assertIn('gemini-3.1-flash-lite', urutan_deep[2])
                 self.assertEqual(
                     payload_deep[0]['generationConfig']['thinkingConfig']['thinkingLevel'],
                     'high',
                 )
+                # Panggilan deep kedua langsung bypass 4-hydrogen & 4-neon karena keduanya masuk cooldown!
+                urutan_deep.clear()
+                q_deep2 = eng.jawab_ask(
+                    chat_id='dm_deep@s.whatsapp.net', is_group=False,
+                    sender_jid='dm_deep@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='! analisis kedua cepat',
+                )
+                self.assertEqual(q_deep2['status'], 'ok')
+                self.assertEqual(len(urutan_deep), 1)
+                self.assertIn('gemini-3.1-flash-lite', urutan_deep[0])
 
             # Mode ketat opsional (ASK_FALLBACK_AKTIF=false): retry backoff hanya di model utama
             urutan_ketat = []
@@ -1316,7 +1318,7 @@ class TestBotWA(unittest.TestCase):
                 urutan_ketat.append(url)
                 if len(urutan_ketat) <= 2:
                     return FakeResp(503, {'error': {'message': 'high demand'}}, headers={'Retry-After': '1'})
-                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Hydrogen pulih setelah retry!'}]}}]})
+                return FakeResp(200, {'candidates': [{'content': {'parts': [{'text': 'Pulih setelah retry!'}]}}]})
 
             with patch.dict(os.environ, {'ASK_FALLBACK_AKTIF': 'false'}), \
                  patch.object(gemini_ask.time, 'sleep', return_value=None), \
@@ -1324,11 +1326,11 @@ class TestBotWA(unittest.TestCase):
                 q_ketat = eng.jawab_ask(
                     chat_id='dm1@s.whatsapp.net', is_group=False,
                     sender_jid='dm1@s.whatsapp.net', sender_name='Owner',
-                    is_owner=True, prompt_text='tes strict hydrogen',
+                    is_owner=True, prompt_text='tes strict mode',
                 )
                 self.assertEqual(q_ketat['status'], 'ok')
                 self.assertEqual(len(urutan_ketat), 3)
-                self.assertTrue(all('gemini-4-hydrogen' in u for u in urutan_ketat))
+                self.assertTrue(all('gemini-3.1-flash-lite' in u for u in urutan_ketat))
 
             # Jika tetap 503 di semua model -> kembalikan status 'error' ramah (BUKAN HTTP 500 crash)
             with patch.object(gemini_ask.time, 'sleep', return_value=None), \
@@ -1344,8 +1346,11 @@ class TestBotWA(unittest.TestCase):
             # Verifikasi /health menampilkan diagnostik aman tanpa membocorkan API key
             info_health = ask_srv.health()
             self.assertTrue(info_health['ok'])
-            self.assertEqual(info_health['model'], 'gemini-4-hydrogen')
+            self.assertEqual(info_health['model'], 'gemini-3.1-flash-lite')
+            self.assertEqual(info_health['deep_models'], ['gemini-4-hydrogen', 'gemini-4-neon'])
             self.assertEqual(info_health['thinking_level'], 'auto')
+            self.assertIn(info_health['rag_engine'], ('fts5', 'keyword_fallback'))
+            self.assertIn('gemini:gemini-4-hydrogen', info_health['cooldown_models'])
             self.assertTrue(info_health['fallback_aktif'])
             self.assertNotIn('ask-key-test', str(info_health))
 
@@ -2030,7 +2035,216 @@ class TestBotWA(unittest.TestCase):
                 self.assertIn('Saldo', ok_vps['balasan'])
 
             ask_srv.set_slash_executor(None)
+            ask_srv.set_context_provider(None)
             ask_srv.set_engine(None)
+
+    def test_optimasi_cooldown_provider_fallback_rag_dan_konteks_lokal(self):
+        import tempfile
+        from fastapi import HTTPException
+        from ask_worker import gemini_ask, keamanan, memori_db, providers, server as ask_srv
+
+        # 1. CooldownModel per-model/per-provider (gagal 1x -> bypass 45 menit, pulih saat kedaluwarsa)
+        cd = keamanan.CooldownModel(jeda_bawaan_detik=2700.0)
+        self.assertEqual(cd.dalam_cooldown('gemini:gemini-4-hydrogen', sekarang_mono=100.0), (False, 0))
+        cd.tandai_gagal('gemini:gemini-4-hydrogen', 'http_503', sekarang_mono=100.0)
+        aktif, sisa = cd.dalam_cooldown('gemini:gemini-4-hydrogen', sekarang_mono=200.0)
+        self.assertTrue(aktif)
+        self.assertEqual(sisa, 2600)
+        self.assertEqual(cd.dalam_cooldown('gemini:gemini-4-hydrogen', sekarang_mono=2801.0), (False, 0))
+
+        # 2. Sensor rahasia memblokir kunci Groq (gsk_...) & OpenRouter (sk-or-v1-...)
+        k_groq = 'gsk_ABC1234567890abcdefghijkLMNOP'
+        k_or = 'sk-or-v1-abcdef1234567890abcdef1234567890'
+        bersih = keamanan.sanitasi_output_rahasia(f'Kunci: {k_groq} dan {k_or}')
+        self.assertNotIn(k_groq, bersih)
+        self.assertNotIn(k_or, bersih)
+        self.assertIn('[DISENSOR]', bersih)
+
+        # 3. Daftar provider cadangan otomatis melewati provider ber-key kosong tanpa crash
+        self.assertEqual(providers.daftar_provider_cadangan(env={}), [])
+        prov_aktif = providers.daftar_provider_cadangan(env={
+            'GROQ_API_KEY': k_groq,
+            'OPENROUTER_API_KEY': '',
+            'ASK_GROQ_MODELS': 'llama-3.3-70b-versatile',
+        })
+        self.assertEqual([p['name'] for p in prov_aktif], ['groq'])
+
+        class FakeResp:
+            def __init__(self, code, data, text=''):
+                self.status_code = code
+                self._data = data
+                self.text = text or str(data)
+                self.headers = {}
+
+            def json(self):
+                return self._data
+
+        with tempfile.TemporaryDirectory() as data_tmp:
+            eng = gemini_ask.AskEngine(data_dir=data_tmp, api_key='AIzaTestKey12345678901234567890')
+            eng.set_slash_executor(lambda cmd, pengirim, is_owner: {'teks': '💰 Saldo BNI Rp3.000.000'})
+
+            # 4. Fallback Gemini (429) -> Groq (REST OpenAI-compatible) termasuk tool calling terstruktur!
+            jejak_url = []
+            langkah_groq = {'n': 0}
+
+            def fake_http_groq(url, headers=None, json=None, timeout=None):
+                if 'generativelanguage.googleapis.com' in url:
+                    jejak_url.append(('gemini', url))
+                    return FakeResp(429, {'error': {'message': 'quota exceeded'}})
+                jejak_url.append(('provider', url, json.get('model')))
+                if 'groq.com' in url:
+                    langkah_groq['n'] += 1
+                    if langkah_groq['n'] == 1:
+                        # Pastikan tools sudah terkonversi ke format OpenAI
+                        self.assertTrue(len(json.get('tools') or []) >= 5)
+                        return FakeResp(200, {
+                            'choices': [{
+                                'message': {
+                                    'role': 'assistant',
+                                    'content': None,
+                                    'tool_calls': [{
+                                        'id': 'call_groq_1',
+                                        'type': 'function',
+                                        'function': {
+                                            'name': 'keuangan_laporan',
+                                            'arguments': '{"jenis": "saldo"}',
+                                        },
+                                    }],
+                                }
+                            }]
+                        })
+                    # Putaran ke-2 harus membawa role='tool' hasil eksekusi saldo
+                    roles = [m['role'] for m in json['messages']]
+                    self.assertIn('tool', roles)
+                    return FakeResp(200, {
+                        'choices': [{
+                            'message': {
+                                'role': 'assistant',
+                                'content': f'Saldo BNI kamu Rp3.000.000 ya. (uji bocor: {k_groq})',
+                            }
+                        }]
+                    })
+                return FakeResp(503, {'error': {'message': 'unexpected'}})
+
+            env_fb = {
+                'GROQ_API_KEY': k_groq,
+                'ASK_GROQ_MODELS': 'llama-3.3-70b-versatile',
+                'OPENROUTER_API_KEY': k_or,
+                'ASK_OPENROUTER_MODELS': 'openrouter/free',
+                'ASK_FALLBACK_PROVIDERS': 'groq,openrouter',
+            }
+            with patch.dict(os.environ, env_fb), \
+                 patch.object(gemini_ask.requests, 'post', side_effect=fake_http_groq):
+                res_groq = eng.jawab_ask(
+                    chat_id='dm_groq@s.whatsapp.net', is_group=False,
+                    sender_jid='dm_groq@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='cek saldo bni dong',
+                )
+                self.assertEqual(res_groq['status'], 'ok')
+                self.assertIn('3.000.000', res_groq['teks'])
+                # Key Groq tidak boleh bocor ke balasan akhir
+                self.assertNotIn(k_groq, res_groq['teks'])
+                # Gemini 3.1 Flash-Lite sekarang masuk cooldown -> putaran ke-2 langsung ke Groq tanpa coba Gemini lagi!
+                self.assertEqual(sum(1 for x in jejak_url if x[0] == 'gemini'), 1)
+                self.assertEqual(sum(1 for x in jejak_url if x[0] == 'provider'), 2)
+
+            # 5. Groq 503 -> OpenRouter (:free) dengan retry otomatis tanpa tools saat model gratis menolak tools
+            jejak_or = []
+
+            def fake_or_post(url, headers=None, json=None, timeout=None):
+                if 'generativelanguage.googleapis.com' in url:
+                    return FakeResp(429, {'error': {'message': 'quota exceeded'}})
+                jejak_or.append((url, 'tools' in json))
+                if 'groq.com' in url:
+                    return FakeResp(503, {'error': {'message': 'overloaded'}})
+                if 'openrouter.ai' in url and 'tools' in json:
+                    return FakeResp(400, {'error': {'message': 'tool use is not supported by this free model'}}, text='tool use not supported')
+                return FakeResp(200, {
+                    'choices': [{'message': {'role': 'assistant', 'content': 'Dijawab dari OpenRouter free!'}}]
+                })
+
+            with patch.dict(os.environ, env_fb), \
+                 patch.object(gemini_ask.requests, 'post', side_effect=fake_or_post):
+                res_or = eng.jawab_ask(
+                    chat_id='dm_or@s.whatsapp.net', is_group=False,
+                    sender_jid='dm_or@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='jelaskan bedanya TCP dan UDP',
+                )
+                self.assertEqual(res_or['status'], 'ok')
+                self.assertIn('OpenRouter free', res_or['teks'])
+                self.assertTrue(any('openrouter.ai' in u and not ada_t for u, ada_t in jejak_or))
+
+            # 6. Tetap jalan meski GEMINI_API_KEY kosong selama GROQ_API_KEY terisi
+            eng_no_gem = gemini_ask.AskEngine(data_dir=os.path.join(data_tmp, 'nogem'), api_key='')
+            with patch.dict(os.environ, {'GROQ_API_KEY': k_groq, 'ASK_GROQ_MODELS': 'llama-3.1-8b-instant', 'OPENROUTER_API_KEY': ''}), \
+                 patch.object(providers.requests, 'post', return_value=FakeResp(200, {'choices': [{'message': {'role': 'assistant', 'content': 'Halo dari Groq saja!'}}]})):
+                res_nogem = eng_no_gem.jawab_ask(
+                    chat_id='dm_ng@s.whatsapp.net', is_group=False,
+                    sender_jid='dm_ng@s.whatsapp.net', sender_name='Owner',
+                    is_owner=True, prompt_text='halo',
+                )
+                self.assertEqual(res_nogem['status'], 'ok')
+                self.assertIn('Groq saja', res_nogem['teks'])
+
+            # 7. RAG Ringan Ramah Termux (SQLite FTS5 BM25 + fallback non-FTS5)
+            chat_rag = 'dm_rag@s.whatsapp.net'
+            eng.db.rekam_pesan(chat_rag, 'm_old_1', 'u1', 'Owner', 'Konsep komik World of Time memakai mekanik jam pasir kuno dan paradoks kronologi.')
+            for i in range(16):
+                eng.db.rekam_pesan(chat_rag, f'm_new_{i}', 'u1', 'Owner', f'Obrolan harian biasa ke-{i} tentang cuaca dan kopi.')
+
+            # Recent window default = 12 (pesan m_old_1 sudah lewat dari jendela recent!)
+            ctx_rag = eng.db.ambil_konteks_chat(chat_rag, batas_terakhir=12)
+            recent_ids = [r['id'] for r in ctx_rag['recent']]
+            self.assertEqual(len(recent_ids), 12)
+            self.assertFalse(any('World of Time' in r['text'] for r in ctx_rag['recent']))
+
+            # FTS5 menarik kembali memori relevan "World of Time" ke system prompt
+            self.assertTrue(eng.db.fts5_aktif)
+            hits_fts = eng.db.cari_memori_relevan(chat_rag, 'gimana lanjutin mekanik jam pasir World of Time?', exclude_ids=recent_ids, limit=5)
+            self.assertEqual(len(hits_fts), 1)
+            self.assertIn('World of Time', hits_fts[0]['text'])
+
+            # Filler pendek tanpa kata kunci bermakna -> 0 hasil RAG (hemat overhead)
+            self.assertEqual(memori_db.ekstrak_kata_kunci_rag('oke makasih ya dong'), [])
+            self.assertEqual(eng.db.cari_memori_relevan(chat_rag, 'oke makasih ya', exclude_ids=recent_ids), [])
+
+            # Simulasi perangkat tanpa FTS5 -> fallback keyword Python tetap menemukan memori relevan
+            eng.db.fts5_aktif = False
+            hits_fb = eng.db.cari_memori_relevan(chat_rag, 'jam pasir paradoks kronologi', exclude_ids=recent_ids, limit=5)
+            self.assertEqual(len(hits_fb), 1)
+            self.assertIn('World of Time', hits_fb[0]['text'])
+            eng.db.fts5_aktif = True
+
+            # 8. Konteks Lokal Owner (0 network call) -> masuk DM Owner, TIDAK PERNAH bocor ke Grup / Non-Owner!
+            with patch.object(config, 'DEADLINE_KE_KALENDER', False):
+                otak.proses_pesan('/deadline Presentasi AI besok 19:00')
+            otak.proses_pesan('/ingatkan 45m jemput paket')
+            otak.proses_pesan('/out 15rb kopi')
+            konteks_lok = otak.ringkasan_konteks_lokal_owner()
+            self.assertIn('Presentasi AI', konteks_lok)
+            self.assertIn('jemput paket', konteks_lok)
+            self.assertIn('kopi', konteks_lok.lower())
+
+            eng.set_context_provider(otak.ringkasan_konteks_lokal_owner)
+            sys_dm_owner = eng._bangun_system_prompt(chat_rag, is_group=False, is_owner=True, prompt_text='bahas World of Time dan deadlineku')
+            sys_grup_owner = eng._bangun_system_prompt('grup1@g.us', is_group=True, is_owner=True, prompt_text='bahas deadlineku')
+            sys_tamu = eng._bangun_system_prompt('tamu@s.whatsapp.net', is_group=False, is_owner=False, prompt_text='bahas deadlineku')
+            self.assertIn('KONTEKS_LOKAL_OWNER', sys_dm_owner)
+            self.assertIn('Presentasi AI', sys_dm_owner)
+            self.assertIn('MEMORI_RELEVAN', sys_dm_owner)
+            self.assertIn('World of Time', sys_dm_owner)
+            self.assertNotIn('KONTEKS_LOKAL_OWNER', sys_grup_owner)
+            self.assertNotIn('Presentasi AI', sys_grup_owner)
+            self.assertNotIn('KONTEKS_LOKAL_OWNER', sys_tamu)
+            self.assertNotIn('Presentasi AI', sys_tamu)
+
+            # Endpoint /internal/context untuk VPS wajib memeriksa X-Ask-Token
+            with patch.object(config, 'ASK_INTERNAL_TOKEN', 'tok-konteks-99'):
+                with self.assertRaises(HTTPException) as cm_ctx:
+                    api_lokal.internal_context(x_ask_token='salah')
+                self.assertEqual(cm_ctx.exception.status_code, 401)
+                res_ctx = api_lokal.internal_context(x_ask_token='tok-konteks-99')
+                self.assertIn('Presentasi AI', res_ctx['konteks'])
 
 
 if __name__ == '__main__':

@@ -3177,16 +3177,13 @@ def proses_pesan_lengkap(teks, pengirim='default', izinkan_fallback_ai_chat=Fals
         return _bungkus_hasil({'teks': '', 'teruskan_ke_ask': True})
 
     baris_pesan = [b.strip() for b in teks_bersih.splitlines() if b.strip()]
-    # Beberapa baris dianggap daftar catatan kalau barisnya memang transaksi (/out, /qris, atau bebas).
-    # Di mode DM AI (izinkan_fallback_ai_chat=True), paragraf/kode multi-baris diteruskan utuh ke Fairy AI.
+    # Di mode Legacy (izinkan_fallback_ai_chat=False), beberapa baris dianggap daftar catatan
+    # kalau baris pertamanya memang transaksi (/out, /qris, atau format bebas).
     if len(baris_pesan) > 1:
-        if izinkan_fallback_ai_chat:
-            banyak = all(_baris_mirip_pengeluaran(b) for b in baris_pesan)
-        else:
-            banyak = (
-                not baris_pesan[0].startswith('/') or
-                baris_pesan[0].split()[0].lower() in ('/out', '/qris')
-            )
+        banyak = (
+            not baris_pesan[0].startswith('/') or
+            baris_pesan[0].split()[0].lower() in ('/out', '/qris')
+        )
     else:
         banyak = False
 
@@ -3214,12 +3211,89 @@ def proses_pesan(teks, pengirim='default', is_owner=True):
     return proses_pesan_lengkap(teks, pengirim=pengirim, is_owner=is_owner)['teks']
 
 
+def ringkasan_konteks_lokal_owner(maks_karakter=900):
+    """Susun snapshot ringkas status lokal Owner untuk konteks AI DM (murni baca JSON lokal, 0 network call).
+
+    Mengambil deadline terdekat, pengingat aktif, tugas Morgana aktif, tagihan rutin bulan ini yang belum dibayar,
+    3 riwayat transaksi terakhir, batas anggaran aktif, dan lokasi cuaca bawaan agar AI langsung memahami konteks
+    Owner tanpa memanggil banyak tool secara berulang.
+    """
+    kini = sekarang()
+    bulan_ini = kini.strftime('%Y-%m')
+    baris = []
+
+    try:
+        dl = [d for d in baca_deadline() if _belum_lewat(d, kini)]
+        dl.sort(key=lambda d: d.get('waktu', ''))
+        if dl:
+            ring_dl = []
+            for d in dl[:3]:
+                w = datetime.fromisoformat(d['waktu'])
+                ring_dl.append(f'{d["judul"]} ({w.strftime("%d/%m %H:%M")}, {teks_sisa(w, kini)})')
+            baris.append('• Deadline terdekat: ' + '; '.join(ring_dl))
+    except Exception:
+        pass
+
+    try:
+        ingat = pengingat_cepat_aktif()
+        if ingat:
+            ring_ig = [f'{item["pesan"]} ({w.strftime("%d/%m %H:%M")})' for w, item in ingat[:3]]
+            baris.append('• Pengingat aktif: ' + '; '.join(ring_ig))
+    except Exception:
+        pass
+
+    try:
+        morg, _ = _morgana_tasks_aktif()
+        if morg:
+            ring_m = [f'{t["title"]} ({w.strftime("%d/%m %H:%M")})' for w, t in morg[:3]]
+            baris.append('• Tugas Morgana aktif: ' + '; '.join(ring_m))
+    except Exception:
+        pass
+
+    try:
+        tag = [t for t in baca_tagihan() if t.get('terakhir_dibayar') != bulan_ini]
+        if tag:
+            tag.sort(key=lambda t: int(t.get('tanggal', 1)))
+            ring_t = [f'{t["nama"]} {rupiah(int(t["nominal"]))} (tgl {t["tanggal"]})' for t in tag[:4]]
+            baris.append('• Tagihan bulan ini belum dibayar: ' + '; '.join(ring_t))
+    except Exception:
+        pass
+
+    try:
+        riw = ambil_riwayat(3)
+        if riw:
+            ring_r = [f'{e["ringkasan"]}' for e in riw if e.get('ringkasan')]
+            if ring_r:
+                baris.append('• 3 catatan keuangan terakhir: ' + '; '.join(ring_r))
+    except Exception:
+        pass
+
+    try:
+        batas = baca_batas()
+        if batas:
+            ring_b = [f'{k}={rupiah(v)}' for k, v in list(batas.items())[:4]]
+            baris.append('• Batas anggaran bulanan: ' + ', '.join(ring_b))
+    except Exception:
+        pass
+
+    try:
+        lok = baca_pengaturan('cuaca_lokasi')
+        if lok:
+            baris.append(f'• Lokasi cuaca bawaan: {lok}')
+    except Exception:
+        pass
+
+    if not baris:
+        return ''
+    return '\n'.join(baris)[:max(200, int(maks_karakter))]
+
+
 def pengingat_catat_pengeluaran():
     """Untuk penjadwal: panggil berkala (misalnya tiap menit) dan kirim hasilnya
     kalau bukan None.
 
     Mengembalikan teks pengingat kalau sudah lewat JAM_PENGINGAT dan hari ini belum
-    ada pengeluaran yang dicatat. Setiap hari hanya ditangani sekali (dicatat di
+    ada pengeluaran yang dicatat. Setiap hari hanya ditandai sekali (dicatat di
     status.json): kalau sudah ada catatan, hari itu ditandai selesai tanpa pesan.
     Kalau pembacaan sheet gagal, hari itu tidak ditandai, jadi dicoba lagi nanti.
     """

@@ -1,11 +1,54 @@
 """Penyimpanan memori grup, peserta mention, jejak pesan AI, dan antrean approval di SQLite."""
 import json
 import os
+import re
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
 WIB = timezone(timedelta(hours=7))
+
+_STOPWORDS_RAG = frozenset({
+    # Indonesia umum
+    'yang', 'dan', 'atau', 'dari', 'untuk', 'buat', 'dengan', 'sama', 'pada', 'dalam',
+    'ini', 'itu', 'situ', 'sini', 'ada', 'tidak', 'nggak', 'enggak', 'gak', 'bukan',
+    'udah', 'sudah', 'belum', 'bisa', 'mau', 'ingin', 'akan', 'lagi', 'masih', 'jadi',
+    'kalau', 'kalo', 'bila', 'jika', 'tapi', 'tetapi', 'namun', 'karena', 'karna', 'sebab',
+    'biar', 'agar', 'supaya', 'dong', 'sih', 'nih', 'deh', 'kok', 'kan', 'aja', 'saja',
+    'lah', 'yah', 'nah', 'pun', 'juga', 'pula', 'sangat', 'banget', 'sekali', 'lebih',
+    'paling', 'cuma', 'hanya', 'harus', 'perlu', 'boleh', 'mungkin', 'kayak', 'seperti',
+    'aku', 'saya', 'gue', 'gua', 'kamu', 'anda', 'kau', 'kita', 'kami', 'dia', 'mereka',
+    'nya', 'ku', 'mu', 'apa', 'siapa', 'kapan', 'dimana', 'mana', 'gimana', 'bagaimana',
+    'kenapa', 'mengapa', 'berapa', 'tolong', 'bantu', 'coba', 'kasih', 'beri', 'tanya',
+    'halo', 'hai', 'hey', 'pagi', 'siang', 'sore', 'malam', 'oke', 'okay', 'siap', 'baik',
+    'makasih', 'terima', 'kasih', 'thanks', 'thank', 'tes', 'test', 'cek', 'dong', 'tadi',
+    'barusan', 'kemarin', 'besok', 'lusa', 'hari', 'sekarang', 'nanti', 'dulu', 'terus',
+    'menurutmu', 'menurut', 'kira', 'bang', 'kak', 'bro', 'min', 'bot', 'yah', 'hmm',
+    # Inggris umum
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'these', 'those', 'are', 'was',
+    'were', 'have', 'has', 'had', 'not', 'but', 'you', 'your', 'our', 'their', 'his', 'her',
+    'what', 'when', 'where', 'which', 'who', 'why', 'how', 'can', 'could', 'would', 'should',
+    'will', 'just', 'very', 'please', 'thanks', 'hello', 'hey', 'about', 'into', 'out',
+})
+_TOKEN_RAG_RE = re.compile(r'[0-9a-zA-Z_]{3,}')
+
+
+def ekstrak_kata_kunci_rag(teks, maks_token=8):
+    """Ekstrak kata kunci bermakna yang ringan (tanpa ML/embedding) untuk pencarian FTS5."""
+    s = str(teks or '').lower()
+    if not s.strip():
+        return []
+    kandidat = []
+    sudah = set()
+    for tok in _TOKEN_RAG_RE.findall(s):
+        if tok in _STOPWORDS_RAG or tok.isdigit():
+            continue
+        if tok not in sudah:
+            sudah.add(tok)
+            kandidat.append(tok)
+    # Prioritaskan kata lebih spesifik (panjang >= 4) sambil mempertahankan urutan kemunculan
+    kandidat.sort(key=lambda t: (-len(t),))
+    return kandidat[:maks_token]
 
 
 def sekarang_wib():
@@ -13,7 +56,7 @@ def sekarang_wib():
 
 
 class MemoriDB:
-    """Wrapper SQLite thread-safe untuk seluruh state backend /ask."""
+    """Wrapper SQLite thread-safe untuk seluruh state backend /ask (+ RAG FTS5 ringan)."""
 
     def __init__(self, db_path):
         self.db_path = db_path
@@ -21,6 +64,7 @@ class MemoriDB:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
+        self.fts5_aktif = False
         self._init_schema()
 
     def _connect(self):
@@ -99,6 +143,33 @@ class MemoriDB:
                 );
                 '''
             )
+            # Inisialisasi index FTS5 ringan (tanpa ML/embedding); fallback otomatis jika SQLite tanpa FTS5
+            try:
+                conn.execute(
+                    '''
+                    CREATE VIRTUAL TABLE IF NOT EXISTS group_messages_fts USING fts5(
+                        text,
+                        sender_name,
+                        chat_id UNINDEXED,
+                        tokenize='unicode61'
+                    )
+                    '''
+                )
+                self.fts5_aktif = True
+                # Backfill otomatis sekali jalan jika memori.db sudah punya pesan lama
+                jml_gm = conn.execute('SELECT COUNT(*) FROM group_messages').fetchone()[0]
+                jml_fts = conn.execute('SELECT COUNT(*) FROM group_messages_fts').fetchone()[0]
+                if jml_gm > 0 and jml_fts < jml_gm:
+                    conn.execute(
+                        '''
+                        INSERT OR IGNORE INTO group_messages_fts (rowid, text, sender_name, chat_id)
+                        SELECT id, text, sender_name, chat_id
+                        FROM group_messages
+                        WHERE id NOT IN (SELECT rowid FROM group_messages_fts)
+                        '''
+                    )
+            except sqlite3.OperationalError:
+                self.fts5_aktif = False
 
     # ------------------------------------------------------------------
     # Memori pesan grup & peserta
@@ -130,7 +201,7 @@ class MemoriDB:
                     (chat_id, sender_jid, ph, disp, push, kini),
                 )
             if isi and msg_id:
-                conn.execute(
+                cur = conn.execute(
                     '''
                     INSERT OR IGNORE INTO group_messages
                         (chat_id, msg_id, sender_jid, sender_name, text, ts, summarized)
@@ -138,6 +209,14 @@ class MemoriDB:
                     ''',
                     (chat_id, msg_id, sender_jid or '', nama or 'Anggota', isi[:4000], kini),
                 )
+                if self.fts5_aktif and cur.rowcount and cur.rowcount > 0:
+                    try:
+                        conn.execute(
+                            'INSERT OR REPLACE INTO group_messages_fts (rowid, text, sender_name, chat_id) VALUES (?, ?, ?, ?)',
+                            (int(cur.lastrowid), isi[:4000], nama or 'Anggota', chat_id),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
             belum = conn.execute(
                 'SELECT COUNT(*) FROM group_messages WHERE chat_id=? AND summarized=0',
                 (chat_id,),
@@ -176,7 +255,7 @@ class MemoriDB:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def ambil_konteks_chat(self, chat_id, batas_terakhir=25):
+    def ambil_konteks_chat(self, chat_id, batas_terakhir=12):
         with self._lock, self._connect() as conn:
             row_sum = conn.execute(
                 'SELECT summary_text, last_msg_rowid, updated_at FROM group_summaries WHERE chat_id=?',
@@ -200,6 +279,63 @@ class MemoriDB:
             'recent': list(reversed([dict(r) for r in rows_recent])),
             'unsummarized_count': int(belum_count),
         }
+
+    def cari_memori_relevan(self, chat_id, query, exclude_ids=(), limit=5):
+        """Cari pesan historis relevan untuk RAG ringan (SQLite FTS5 BM25, fallback keyword Python)."""
+        maks = max(0, min(15, int(limit or 0)))
+        if maks <= 0:
+            return []
+        tokens = ekstrak_kata_kunci_rag(query)
+        if not tokens:
+            return []
+        kecuali = {int(x) for x in (exclude_ids or ()) if x is not None}
+
+        if self.fts5_aktif:
+            ekspresi = ' OR '.join(f'"{t}"*' for t in tokens)
+            ambil_n = maks + len(kecuali) + 5
+            try:
+                with self._lock, self._connect() as conn:
+                    rows = conn.execute(
+                        '''
+                        SELECT gm.id, gm.sender_jid, gm.sender_name, gm.text, gm.ts
+                        FROM group_messages_fts f
+                        JOIN group_messages gm ON gm.id = f.rowid
+                        WHERE group_messages_fts MATCH ? AND gm.chat_id = ?
+                        ORDER BY bm25(group_messages_fts) ASC, gm.id DESC
+                        LIMIT ?
+                        ''',
+                        (ekspresi, chat_id, ambil_n),
+                    ).fetchall()
+                terpilih = [dict(r) for r in rows if int(r['id']) not in kecuali][:maks]
+                terpilih.sort(key=lambda r: int(r['id']))
+                return terpilih
+            except sqlite3.OperationalError:
+                pass
+
+        # Fallback super ringan jika build SQLite tanpa FTS5
+        with self._lock, self._connect() as conn:
+            kandidat = conn.execute(
+                '''
+                SELECT id, sender_jid, sender_name, text, ts
+                FROM group_messages
+                WHERE chat_id=?
+                ORDER BY id DESC LIMIT 300
+                ''',
+                (chat_id,),
+            ).fetchall()
+        bernilai = []
+        for r in kandidat:
+            rid = int(r['id'])
+            if rid in kecuali:
+                continue
+            low = (r['text'] or '').lower()
+            skor = sum(1 for t in tokens if t in low)
+            if skor > 0:
+                bernilai.append((skor, rid, dict(r)))
+        bernilai.sort(key=lambda item: (-item[0], -item[1]))
+        terpilih = [item[2] for item in bernilai[:maks]]
+        terpilih.sort(key=lambda r: int(r['id']))
+        return terpilih
 
     def ambil_pesan_belum_diringkas(self, chat_id, sisakan_terakhir=15, batas=80):
         """Ambil pesan lama yang belum diringkas (selalu sisakan N pesan terbaru tetap utuh)."""
@@ -236,17 +372,26 @@ class MemoriDB:
                 'UPDATE group_messages SET summarized=1 WHERE chat_id=? AND id<=? AND summarized=0',
                 (chat_id, int(sampai_id)),
             )
-            # Jaga ukuran DB tetap ringkas di VPS 24 jam: buang pesan tersummarize yang sangat lama (>1000/grup)
-            conn.execute(
+            # Jaga ukuran DB tetap ringkas di VPS/Termux 24 jam: buang pesan tersummarize yang sangat lama (>1000/chat)
+            lama_rows = conn.execute(
                 '''
-                DELETE FROM group_messages
+                SELECT id FROM group_messages
                 WHERE chat_id=? AND summarized=1
                   AND id NOT IN (
                       SELECT id FROM group_messages WHERE chat_id=? ORDER BY id DESC LIMIT 1000
                   )
                 ''',
                 (chat_id, chat_id),
-            )
+            ).fetchall()
+            if lama_rows:
+                ids_hapus = [int(r['id']) for r in lama_rows]
+                q = ','.join('?' for _ in ids_hapus)
+                conn.execute(f'DELETE FROM group_messages WHERE id IN ({q})', ids_hapus)
+                if self.fts5_aktif:
+                    try:
+                        conn.execute(f'DELETE FROM group_messages_fts WHERE rowid IN ({q})', ids_hapus)
+                    except sqlite3.OperationalError:
+                        pass
 
     # ------------------------------------------------------------------
     # Pengaturan /ask on|off per-chat & global

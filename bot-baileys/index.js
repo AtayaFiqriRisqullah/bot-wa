@@ -90,6 +90,7 @@ function muatWhitelist() {
 
 const WHITELIST = muatWhitelist();
 let jidTujuanPengingat = WHITELIST.nomorUtama ? `${WHITELIST.nomorUtama}@s.whatsapp.net` : '';
+let jidChatOwnerTerakhir = jidTujuanPengingat;
 let timerPengingat = null;
 let timerAwalPengingat = null;
 let timerReconnect = null;
@@ -544,6 +545,17 @@ function mulaiPenjadwalPengingat(sock) {
                 console.log(`[Pengingat Proaktif -> ${jidTujuanPengingat}] Mengirim pengingat...`);
                 const sentNotif = await sock.sendMessage(jidTujuanPengingat, { text: data.pesan });
                 catatPesanBotTerkirim(sentNotif);
+                if (ASK_AKTIF) {
+                    const chatTargetMem = jidChatOwnerTerakhir || jidTujuanPengingat;
+                    postApiJson('/ask/record', {
+                        chat_id: chatTargetMem,
+                        msg_id: sentNotif?.key?.id || `proaktif_${Date.now()}`,
+                        sender_jid: 'assistant:proaktif',
+                        sender_name: 'Notifikasi Bot',
+                        phone: '',
+                        text: data.pesan
+                    }, 10000).catch(() => {});
+                }
             }
         } catch (error) {
             console.error('[Pengingat] Gagal memeriksa pengingat:', error.message);
@@ -741,9 +753,12 @@ async function connectToWhatsApp() {
 
             const isGroup = from.endsWith('@g.us');
             const isOwner = apakahOwner(msg);
-            // Simpan JID pribadi owner yang valid sebagai tujuan pengingat proaktif & DM approval
-            if (isOwner && !isGroup && (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net'))) {
-                jidTujuanPengingat = from;
+            // Simpan JID pribadi owner yang valid sebagai tujuan pengingat proaktif, DM approval & memori AI
+            if (isOwner && !isGroup) {
+                jidChatOwnerTerakhir = from;
+                if (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net')) {
+                    jidTujuanPengingat = from;
+                }
             }
             const senderJid = isGroup
                 ? (msg.key.participant || msg.key.participantAlt || from)
@@ -966,6 +981,16 @@ async function connectToWhatsApp() {
                             }, 30000);
                             const dataCtx = await respCtx.json();
                             await kirimBalasan(sock, from, dataCtx);
+                            if (dataCtx?.balasan) {
+                                postApiJson('/ask/record', {
+                                    chat_id: from,
+                                    msg_id: `ctx_${msg.key?.id || Date.now()}`,
+                                    sender_jid: 'assistant:aksi',
+                                    sender_name: 'Notifikasi Bot',
+                                    phone: '',
+                                    text: dataCtx.balasan
+                                }, 10000).catch(() => {});
+                            }
                         } catch (errCtx) {
                             await sock.sendMessage(from, { text: `⚠️ Gagal memproses aksi cepat: ${errCtx.message}` }, { quoted: msg });
                         }

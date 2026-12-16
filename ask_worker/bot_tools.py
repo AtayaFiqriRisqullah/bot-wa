@@ -438,17 +438,19 @@ def deklarasi_tools_domain(is_owner=False, is_group=False, ada_konfirmasi_tertun
         {
             'name': 'jadwal_tugas',
             'description': (
-                'Kelola jadwal, pengingat cepat, deadline (+ Google Calendar), todo, dan daftar tugas Morgana (via Sheets). '
-                'Catatan: bagian "morgana" hanya mendukung lihat/sinkron/selesai dari Morgana PC; '
-                'untuk mencatat tugas/deadline/pengingat baru dari WA gunakan bagian "deadline", "ingatkan", atau "todo".'
+                'Kelola jadwal & tugas Owner secara terpisah tanpa tumpang tindih: '
+                '1) "deadline" = tugas/target ber-tenggat (otomatis sinkron ke Google Calendar + pengingat bertahap); '
+                '2) "ingatkan" = pengingat cepat satu kali ("30m", "2j", "21:00", "besok 09:00"); '
+                '3) "morgana" = daftar tugas yang disinkron dari aplikasi Morgana PC (khusus lihat/sinkron/selesai, tidak bisa tambah); '
+                '4) "todo" = hanya bila Owner secara eksplisit meminta masuk ke Google Tasks.'
             ),
             'parameters': {
                 'type': 'object',
                 'properties': {
                     'bagian': {
                         'type': 'string',
-                        'enum': ['morgana', 'deadline', 'ingatkan', 'todo'],
-                        'description': 'Jenis jadwal/tugas.',
+                        'enum': ['deadline', 'ingatkan', 'morgana', 'todo'],
+                        'description': 'Pilih satu jenis sesuai kebutuhan (default untuk tugas baru dari WA: "deadline", untuk alarm cepat: "ingatkan").',
                     },
                     'aksi': {
                         'type': 'string',

@@ -8,7 +8,12 @@ from pydantic import BaseModel
 
 import config
 from media_hub import hub_media
-from otak import pengingat_berkala, proses_media, proses_pesan_lengkap
+from otak import (
+    pengingat_berkala,
+    proses_media,
+    proses_pesan_lengkap,
+    ringkasan_konteks_lokal_owner,
+)
 
 app = FastAPI(title='Bot WA Keuangan & Produktivitas')
 
@@ -114,6 +119,7 @@ def _panggil_ask_worker(path, body, timeout=60):
     if target.lower() == 'local':
         from ask_worker import server as ask_srv
         ask_srv.set_slash_executor(_eksekusi_slash_lokal)
+        ask_srv.set_context_provider(ringkasan_konteks_lokal_owner)
 
         if path == '/record':
             return ask_srv.record_message(ask_srv.RecordMessageBody(**body))
@@ -179,6 +185,15 @@ def _panggil_ask_worker(path, body, timeout=60):
 @app.get('/health')
 def health():
     return {'ok': True}
+
+
+@app.get('/internal/context')
+def internal_context(x_ask_token: str = Header(default='')):
+    """Bridge read-only terotentikasi untuk mengambil snapshot konteks lokal Owner (DM pribadi saja)."""
+    expected = (getattr(config, 'ASK_INTERNAL_TOKEN', '') or '').strip()
+    if expected and not hmac.compare_digest((x_ask_token or '').encode('utf-8'), expected.encode('utf-8')):
+        raise HTTPException(status_code=401, detail='Token worker /ask tidak valid')
+    return {'konteks': ringkasan_konteks_lokal_owner()}
 
 
 @app.post('/internal/slash')

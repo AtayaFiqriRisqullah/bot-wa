@@ -91,6 +91,8 @@ _POLA_INJECTION_TINGGI = (
 
 _POLA_RAHASIA_OUTPUT = (
     re.compile(r'AIza[0-9A-Za-z_\-]{20,}'),
+    re.compile(r'\bgsk_[0-9A-Za-z_\-]{20,}'),
+    re.compile(r'\bsk-or-v1-[0-9A-Za-z_\-]{20,}'),
     re.compile(r'\bsk-[A-Za-z0-9_\-]{20,}'),
     re.compile(r'\bya29\.[0-9A-Za-z_\-]{20,}'),
     re.compile(r'\b(?:ghp|gho|ghu|ghs)_[0-9A-Za-z]{20,}'),
@@ -99,7 +101,8 @@ _POLA_RAHASIA_OUTPUT = (
     re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----'),
     re.compile(r'(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{20,}'),
     re.compile(
-        r'(?i)(GEMINI_API_KEY|ASK_GEMINI_API_KEY|OPENAI_API_KEY|ASK_INTERNAL_TOKEN|'
+        r'(?i)(GEMINI_API_KEY|ASK_GEMINI_API_KEY|GROQ_API_KEY|ASK_GROQ_API_KEY|'
+        r'OPENROUTER_API_KEY|ASK_OPENROUTER_API_KEY|OPENAI_API_KEY|ASK_INTERNAL_TOKEN|'
         r'MEDIA_BRIDGE_TOKEN|WA_TOKEN|APP_SECRET|TUGAS_KUNCI|GOOGLE_KEY_JSON)\s*=\s*\S+'
     ),
     re.compile(r'(?:/home/(?:botwa|botask)|/opt/botask-app)/[^\s"\'`<>]+'),
@@ -112,6 +115,10 @@ _MARKDOWN_IMG_EXFIL_RE = re.compile(r'!\[[^\]]{0,80}\]\((https?://[^)\s]{40,}\?[
 _ENV_RAHASIA_KUNCI = (
     'GEMINI_API_KEY',
     'ASK_GEMINI_API_KEY',
+    'GROQ_API_KEY',
+    'ASK_GROQ_API_KEY',
+    'OPENROUTER_API_KEY',
+    'ASK_OPENROUTER_API_KEY',
     'OPENAI_API_KEY',
     'ASK_INTERNAL_TOKEN',
     'MEDIA_BRIDGE_TOKEN',
@@ -390,3 +397,81 @@ class PemutusSirkuit:
                 'retry_after_sec': sisa,
                 'consecutive_failures': self._gagal_beruntun,
             }
+
+
+class CooldownModel:
+    """Circuit breaker per-model/per-provider agar model bermasalah (429/503/timeout/404) langsung di-bypass."""
+
+    def __init__(self, jeda_bawaan_detik=2700.0):
+        self._lock = threading.Lock()
+        self.jeda_bawaan_detik = max(60.0, float(jeda_bawaan_detik))
+        self._cooldowns = {}  # kunci -> {'until': float, 'reason': str}
+
+    def dalam_cooldown(self, kunci, sekarang_mono=None):
+        """Kembalikan (aktif: bool, sisa_detik: int)."""
+        k = str(kunci or '').strip().lower()
+        if not k:
+            return False, 0
+        kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
+        with self._lock:
+            entri = self._cooldowns.get(k)
+            if not entri:
+                return False, 0
+            if entri['until'] <= kini:
+                self._cooldowns.pop(k, None)
+                return False, 0
+            return True, max(1, int(round(entri['until'] - kini)))
+
+    def tandai_gagal(self, kunci, alasan='', durasi_detik=None, sekarang_mono=None):
+        k = str(kunci or '').strip().lower()
+        if not k:
+            return 0
+        kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
+        dur = self.jeda_bawaan_detik if durasi_detik is None else max(30.0, float(durasi_detik))
+        with self._lock:
+            self._cooldowns[k] = {
+                'until': kini + dur,
+                'reason': str(alasan or 'error')[:80],
+            }
+        return int(round(dur))
+
+    def catat_sukses(self, kunci):
+        k = str(kunci or '').strip().lower()
+        if not k:
+            return
+        with self._lock:
+            self._cooldowns.pop(k, None)
+
+    def tercepat_selesai(self, daftar_kunci, sekarang_mono=None):
+        """Ambil kunci dengan sisa cooldown paling pendek (untuk probe darurat jika semua model sedang cooldown)."""
+        kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
+        terbaik = None
+        min_until = None
+        with self._lock:
+            for item in daftar_kunci:
+                k = str(item or '').strip().lower()
+                entri = self._cooldowns.get(k)
+                until = entri['until'] if entri else kini
+                if min_until is None or until < min_until:
+                    min_until = until
+                    terbaik = item
+        return terbaik
+
+    def status(self, sekarang_mono=None):
+        kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
+        aktif = {}
+        with self._lock:
+            kedaluwarsa = []
+            for k, entri in self._cooldowns.items():
+                sisa = entri['until'] - kini
+                if sisa <= 0:
+                    kedaluwarsa.append(k)
+                else:
+                    aktif[k] = {
+                        'retry_after_sec': max(1, int(round(sisa))),
+                        'reason': entri.get('reason', ''),
+                    }
+            for k in kedaluwarsa:
+                self._cooldowns.pop(k, None)
+        return aktif
+

@@ -201,15 +201,14 @@ def ringkasan_fitur_bot(is_owner=False, is_group=False):
 
     return (
         '=== FUNGSI TERSTRUKTUR BOT-WA UNTUK OWNER (DM PRIBADI) ===\n'
-        'Kamu adalah pusat kendali tunggal bot-wa untuk Owner. Jalankan tool yang sesuai HANYA ketika Owner menyuruh atau menanyakan hal yang membutuhkan data/aksi tersebut (jangan memanggil tool saat obrolan santai biasa):\n'
+        'Kamu adalah pusat kendali tunggal bot-wa untuk Owner. Snapshot lokal (deadline, pengingat, tugas Morgana, tagihan belum dibayar, 3 catatan terakhir, batas anggaran, dan lokasi cuaca) otomatis tersedia di blok `KONTEKS_LOKAL_OWNER` agar kamu bisa menjawab konteks harian tanpa memanggil banyak tool berulang. Panggil tool HANYA saat Owner meminta aksi atau butuh data live terbaru:\n'
         '1. Keuangan (`keuangan_catat`, `keuangan_laporan`, `keuangan_pengaturan`, `gmail_bank`):\n'
-        '   - Catat pengeluaran tunai/QRIS BNI/QRIS Mandiri, pemasukan, topup, transfer, tarik tunai, undo.\n'
-        '   - Laporan: saldo, rekap, hari ini, riwayat, grafik PNG, cari transaksi, ringkasan pagi/malam.\n'
-        '   - Pengaturan: tagihan rutin, batas anggaran, pintasan. Email bank: status/cek Gmail & koreksi kategori `#gN`.\n'
+        '   - `keuangan_catat`: catat pengeluaran tunai/QRIS BNI/QRIS Mandiri, pemasukan, topup, transfer, tarik tunai, undo.\n'
+        '   - `keuangan_laporan`: data live dari Google Sheets (saldo, rekap, hari ini, riwayat, grafik PNG, cari transaksi, rangkuman pagi/malam).\n'
+        '   - `keuangan_pengaturan`: tagihan rutin, batas anggaran, pintasan. `gmail_bank`: status/cek Gmail & koreksi kategori `#gN`.\n'
         '   - PENTING: Aksi berisiko (`undo`, `transfer`, `tarik`, `hapus`) otomatis masuk tahap konfirmasi singkat (tidak langsung dieksekusi). Sampaikan ringkasan ke Owner dan tunggu balasan setuju/batal sebelum memanggil `konfirmasi_aksi_tertunda`.\n'
         '2. Jadwal, Tugas & Catatan (`jadwal_tugas`, `catatan`):\n'
-        '   - `morgana`: lihat, sinkron, atau tandai selesai tugas dari aplikasi Morgana PC (tidak bisa menambah tugas baru ke Morgana PC; arahkan/gunakan `deadline`, `ingatkan`, atau `todo` untuk tugas baru dari WA).\n'
-        '   - `deadline` (+ Google Calendar), `ingatkan` (pengingat cepat), `todo`, serta `catatan` (Google Docs).\n'
+        '   - `deadline` (+ Google Calendar & pengingat bertahap) untuk tugas baru dari WA; `ingatkan` untuk pengingat cepat satu waktu; `morgana` hanya lihat/sinkron/selesai tugas dari Morgana PC; `todo` hanya bila eksplisit diminta masuk Google Tasks; `catatan` untuk Google Docs.\n'
         '3. Cuaca & Musik PC (`cuaca`, `musik_pc`):\n'
         '   - `cuaca`: untuk cuaca hari ini/besok/lusa di lokasi bawaan, KOSONGKAN `lokasi` (jangan isi `"besok"`). Hanya isi `lokasi` jika Owner menyebut kota/wilayah tertentu.\n'
         '   - `musik_pc`: putar lagu (`play`), `pause`, `stop`, `next`, `prev`, `status`.\n'
@@ -217,5 +216,5 @@ def ringkasan_fitur_bot(is_owner=False, is_group=False):
         '5. Media Masuk (Foto & Voice Note di DM Owner):\n'
         '   - Jika Owner mengirim foto struk belanja/bukti transaksi (tanpa caption tanya non-keuangan), baca item, nominal total, dan metode bayarnya lalu catat lewat `keuangan_catat` (jika nominal/metode tidak jelas, tanyakan singkat). Jika bukan struk (screenshot/meme/soal), bahas sesuai isi gambar.\n'
         '   - Jika Owner mengirim voice note (audio), dengarkan langsung isinya dan jalankan tool yang diminta (atau jawab obrolannya secara natural).\n'
-        '6. Kontrol Admin Sistem (ditangani langsung di chat, bukan lewat tool): `/bantuan`, `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju`, `/tolak`, dan `! <pertanyaan>` untuk mode mendalam.'
+        '6. Kontrol Admin Sistem (ditangani langsung di chat, bukan lewat tool): `/bantuan`, `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju`, `/tolak`, dan `! <pertanyaan>` untuk mode mendalam (Gemini 4 Hydrogen/Neon).'
     )

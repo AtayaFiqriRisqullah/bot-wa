@@ -24,6 +24,7 @@ except ImportError:
     requests = None
 
 from ask_worker.keamanan import (
+    CooldownModel,
     PembatasLaju,
     PemutusSirkuit,
     aturan_keamanan_sistem,
@@ -50,16 +51,21 @@ from ask_worker.project_tools import (
     ringkasan_fitur_bot,
     tentukan_project_root,
 )
+from ask_worker.providers import (
+    ProviderFallbackGagal,
+    daftar_provider_cadangan,
+    kumpulkan_kunci_cadangan,
+    panggil_openai_compatible,
+)
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
 GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-# Default harian: Gemini 4 Hydrogen -> fallback ke Gemini 3.1 Flash-Lite
-GEMINI_DEFAULT_ASK_MODEL = 'gemini-4-hydrogen'
-GEMINI_FALLBACK_CADANGAN = (
-    'gemini-3.1-flash-lite',
-)
-# Mode penalaran mendalam (prefix "!" / "!deep" / "!pro"): coba Neon lalu jatuh mulus ke rantai harian
-GEMINI_DEEP_CADANGAN = ('gemini-4-neon',) + GEMINI_FALLBACK_CADANGAN
+# Default harian cepat & stabil: langsung Gemini 3.1 Flash-Lite (tanpa buang waktu antre di 4.0 Hydrogen)
+GEMINI_DEFAULT_ASK_MODEL = 'gemini-3.1-flash-lite'
+GEMINI_FALLBACK_CADANGAN = ()
+# Model berat khusus mode deep (prefix "!" / "!deep" / "!pro"), dilindungi cooldown per-model 45 menit
+GEMINI_DEEP_DEFAULT = ('gemini-4-hydrogen', 'gemini-4-neon')
+GEMINI_DEEP_CADANGAN = GEMINI_DEEP_DEFAULT + (GEMINI_DEFAULT_ASK_MODEL,)
 _STATUS_SEMENTARA = (429, 500, 502, 503, 504)
 _JEDA_BACKOFF_DASAR = (2.0, 5.0, 10.0, 15.0, 20.0)
 _LEVEL_THINKING_SAH = ('low', 'medium', 'high', 'xhigh', 'default', 'auto', 'off')
@@ -222,13 +228,14 @@ def _validasi_perintah_slash(cmd, rahasia_ekstra=()):
 
 
 class AskEngine:
-    """Layanan terisolasi Gemini /ask beserta memori SQLite, inbox, outbox, dan approval."""
+    """Layanan terisolasi Asisten AI (Gemini + fallback REST Groq/OpenRouter) beserta memori SQLite FTS5, inbox, outbox, dan approval."""
 
-    def __init__(self, data_dir=None, api_key=None, model=None, project_root=None, slash_executor=None):
+    def __init__(self, data_dir=None, api_key=None, model=None, project_root=None, slash_executor=None, context_provider=None):
         dasar = os.path.abspath(data_dir or os.environ.get('ASK_DATA_DIR') or os.path.dirname(__file__))
         self.data_dir = dasar
         self.project_root = tentukan_project_root(project_root)
         self.slash_executor = slash_executor
+        self.context_provider = context_provider
         self.inbox_dir = os.path.join(dasar, 'inbox')
         self.outbox_dir = os.path.join(dasar, 'outbox')
         self.persona_file = os.path.join(dasar, 'persona_ask.md')
@@ -247,6 +254,9 @@ class AskEngine:
         self.sirkuit = PemutusSirkuit(
             ambang_gagal=_baca_int_env('ASK_CIRCUIT_THRESHOLD', 5, 2, 20),
             jeda_buka_detik=float(_baca_int_env('ASK_CIRCUIT_COOLDOWN', 20, 5, 120)),
+        )
+        self.cooldown_model = CooldownModel(
+            jeda_bawaan_detik=float(_baca_int_env('ASK_MODEL_COOLDOWN_MENIT', 45, 5, 180) * 60),
         )
         self._lock_chat = threading.Lock()
         self._chat_aktif = {}
@@ -276,6 +286,31 @@ class AskEngine:
     def set_slash_executor(self, fn):
         """Pasang callback eksekutor command internal lokal (mode ASK_WORKER_URL=local / pengujian)."""
         self.slash_executor = fn
+
+    def set_context_provider(self, fn):
+        """Pasang callback penyedia snapshot konteks lokal read-only Owner untuk DM pribadi."""
+        self.context_provider = fn
+
+    def _ambil_konteks_lokal_owner(self):
+        """Ambil ringkasan status lokal Owner (deadline/pengingat/Morgana/tagihan/riwayat) secara cepat (<5ms)."""
+        if callable(self.context_provider):
+            try:
+                return str(self.context_provider() or '').strip()[:1000]
+            except Exception:
+                return ''
+        bot_api_url = (os.environ.get('ASK_BOT_API_URL') or '').strip().rstrip('/')
+        if bot_api_url and requests is not None:
+            headers = {}
+            token = (os.environ.get('ASK_INTERNAL_TOKEN') or '').strip()
+            if token:
+                headers['X-Ask-Token'] = token
+            try:
+                resp = requests.get(f'{bot_api_url}/internal/context', headers=headers, timeout=2.5)
+                if resp.status_code == 200:
+                    return str(resp.json().get('konteks') or '').strip()[:1000]
+            except Exception:
+                return ''
+        return ''
 
     def _simpan_aksi_tertunda(self, chat_id, command, ringkasan):
         with self._lock_chat:
@@ -357,6 +392,20 @@ class AskEngine:
             return str(self.api_key_override).strip()
         return (os.environ.get('ASK_GEMINI_API_KEY') or os.environ.get('GEMINI_API_KEY') or '').strip()
 
+    def _provider_cadangan(self):
+        return daftar_provider_cadangan()
+
+    def _ada_provider_ai(self):
+        return bool(self._api_key() or self._provider_cadangan())
+
+    def _rahasia_semua_api(self):
+        rahasia = []
+        k_gem = self._api_key()
+        if k_gem:
+            rahasia.append(k_gem)
+        rahasia.extend(kumpulkan_kunci_cadangan())
+        return rahasia
+
     def _model_utama(self):
         raw = self.model_override if self.model_override is not None else os.environ.get('ASK_GEMINI_MODEL') or ''
         bersih = str(raw).strip().lstrip('/').removeprefix('models/').strip('/')
@@ -392,6 +441,12 @@ class AskEngine:
     def _max_prompt_chars(self):
         return _baca_int_env('ASK_MAX_PROMPT_CHARS', 4000, 500, 20000)
 
+    def _recent_limit(self):
+        return _baca_int_env('ASK_RECENT_LIMIT', 12, 4, 40)
+
+    def _rag_limit(self):
+        return _baca_int_env('ASK_RAG_LIMIT', 5, 0, 12)
+
     def _daftar_fallback(self):
         raw = (os.environ.get('ASK_FALLBACK_MODELS') or '').strip()
         if not raw:
@@ -403,19 +458,30 @@ class AskEngine:
                 hasil.append(bersih)
         return tuple(hasil) if hasil else GEMINI_FALLBACK_CADANGAN
 
+    def _daftar_deep_models(self):
+        raw = (os.environ.get('ASK_DEEP_MODELS') or '').strip()
+        if not raw:
+            return GEMINI_DEEP_DEFAULT
+        hasil = []
+        for item in raw.split(','):
+            bersih = item.strip().lstrip('/').removeprefix('models/').strip('/')
+            if bersih and bersih not in hasil:
+                hasil.append(bersih)
+        return tuple(hasil) if hasil else GEMINI_DEEP_DEFAULT
+
     def _kandidat_model(self, mode_deep=False):
         cadangan = self._daftar_fallback()
         utama = self._model_utama()
         if mode_deep:
-            urutan = ['gemini-4-neon']
-            for cad in (utama,) + cadangan:
-                if cad not in urutan:
-                    urutan.append(cad)
+            urutan = []
+            for m in self._daftar_deep_models() + (utama,) + cadangan:
+                if m and m not in urutan:
+                    urutan.append(m)
             return urutan[0], urutan
         awal = self._model_cache.get(utama, utama)
         urutan = [awal]
         for cad in (utama,) + cadangan:
-            if cad not in urutan:
+            if cad and cad not in urutan:
                 urutan.append(cad)
         return utama, urutan
 
@@ -459,7 +525,7 @@ class AskEngine:
                     isi_lama = f.read().strip()
             except OSError:
                 isi_lama = ''
-            # Migrasi otomatis persona bawaan lama (belum di-custom) ke persona Fairy terbaru
+            # Migrasi otomatis persona bawaan lama (belum di-custom) ke persona terbaru
             adalah_lama = isi_lama.startswith(_PERSONA_LAMA_PREFIX) and len(isi_lama) < 900
             adalah_fairy_lama = (
                 isi_lama.startswith(_PERSONA_FAIRY_LAMA_PREFIX)
@@ -492,21 +558,29 @@ class AskEngine:
         return self.tulis_persona(self._baca_template_default())
 
     # ------------------------------------------------------------------
-    # Panggilan Gemini HTTP (REST v1beta) dengan Backoff + Circuit Breaker
+    # Panggilan LLM Multi-Provider (Gemini + Groq/OpenRouter :free) dengan Cooldown Per-Model
     # ------------------------------------------------------------------
-    def _panggil_gemini_raw(self, payload, timeout=None, *, tenggat=None, thinking_level=None, mode_deep=False):
+    def _panggil_gemini_raw(
+        self,
+        payload,
+        timeout=None,
+        *,
+        tenggat=None,
+        thinking_level=None,
+        mode_deep=False,
+        izinkan_provider_eksternal=True,
+    ):
         if requests is None:
             raise AskAIGagal('Library requests belum terpasang.')
-        kunci = self._api_key()
-        if not kunci:
-            raise AskAIGagal('GEMINI_API_KEY untuk /ask belum dikonfigurasi.')
 
-        boleh_cb, sisa_cb = self.sirkuit.cek_boleh_panggil()
-        if not boleh_cb:
-            raise AskAIGagal(
-                f'⏳ Server Gemini sedang dalam jeda pemulihan setelah gangguan berturut-turut. '
-                f'Coba lagi dalam {sisa_cb} detik.'
-            )
+        kunci = self._api_key()
+        providers_eks = (
+            self._provider_cadangan()
+            if (izinkan_provider_eksternal and self._fallback_aktif())
+            else []
+        )
+        if not kunci and not providers_eks:
+            raise AskAIGagal('Belum ada API key AI (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY) yang dikonfigurasi.')
 
         kini = time.monotonic()
         if tenggat is not None:
@@ -519,8 +593,17 @@ class AskEngine:
         if (batas_waktu - kini) <= 2.0:
             raise AskTimeout('⏱️ Permintaan melewati batas waktu tunggu.')
 
-        # Mode KETAT (opsional bila ASK_FALLBACK_AKTIF=false): tetap di 1 model + exponential backoff & jitter
+        boleh_cb, sisa_cb = self.sirkuit.cek_boleh_panggil()
+        if not boleh_cb and not providers_eks:
+            raise AskAIGagal(
+                f'⏳ Server Gemini sedang dalam jeda pemulihan setelah gangguan berturut-turut. '
+                f'Coba lagi dalam {sisa_cb} detik.'
+            )
+
+        # Mode KETAT (opsional bila ASK_FALLBACK_AKTIF=false): tetap di 1 model Gemini + backoff & jitter
         if not self._fallback_aktif() and not mode_deep:
+            if not kunci:
+                raise AskAIGagal('GEMINI_API_KEY untuk /ask belum dikonfigurasi.')
             model = self._model_utama()
             maks_coba = 1 + self._max_retries()
             payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
@@ -622,43 +705,58 @@ class AskEngine:
                 msg = resp.text[:160]
             raise AskAIGagal(f'Gemini API error {resp.status_code} ({model}): {msg}')
 
-        # Mode FALLBACK (default): gemini-4-hydrogen -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite
-        # Jika semua kandidat sementara sibuk (503/429) & sisa waktu cukup, ulang 1 ronde setelah backoff + jitter
-        utama, kandidat = self._kandidat_model(mode_deep=mode_deep)
-        resp = None
-        galat_net = None
-        utama_404 = False
+        # Mode FALLBACK TEROPTIMASI:
+        # 1. Susun rantai kandidat: Gemini (sehat & tidak cooldown) -> Groq -> OpenRouter :free
+        # 2. Model yang gagal 429/503/timeout/404 langsung masuk CooldownModel (default 45 menit)
+        #    sehingga pesan berikutnya langsung melewatinya dalam 0 ms!
+        semua_kandidat = []
+        utama_gemini = self._model_utama()
+        if kunci and boleh_cb:
+            utama_gemini, daftar_gem = self._kandidat_model(mode_deep=mode_deep)
+            for m in daftar_gem:
+                semua_kandidat.append(('gemini', m, None))
+        for prov_cfg in providers_eks:
+            for m in prov_cfg['models']:
+                semua_kandidat.append((prov_cfg['name'], m, prov_cfg))
+
+        if not semua_kandidat:
+            raise AskAIGagal(
+                f'⏳ Server Gemini sedang dalam jeda pemulihan ({sisa_cb} detik) dan belum ada provider cadangan.'
+            )
+
+        kandidat_sehat = []
+        for prov, m, cfg in semua_kandidat:
+            kunci_cd = f'{prov}:{m}'
+            aktif_cd, sisa_cd = self.cooldown_model.dalam_cooldown(kunci_cd)
+            if aktif_cd:
+                print(f'[ask] Bypass {kunci_cd} (cooldown sisa {sisa_cd}d)')
+                continue
+            kandidat_sehat.append((prov, m, cfg))
+
+        # Safeguard anti-deadlock: jika seluruh model di semua provider sedang cooldown, probe 1 yang paling cepat habis
+        if not kandidat_sehat:
+            kunci_map = {f'{p}:{m}': (p, m, c) for p, m, c in semua_kandidat}
+            terpilih = self.cooldown_model.tercepat_selesai(list(kunci_map.keys()))
+            kandidat_sehat = [kunci_map[terpilih]] if terpilih in kunci_map else [semua_kandidat[0]]
+
+        ada_alternatif = len(semua_kandidat) > 1
         kena_timeout = False
-        kena_upstream = False
+        kena_upstream_gemini = False
+        utama_404 = False
+        status_terakhir = None
+        pesan_error_terakhir = ''
 
-        daftar_percobaan = list(kandidat)
-        for ronde in range(2):
-            if ronde == 0:
-                urutan = daftar_percobaan
-            else:
-                # Ronde 2 fokus ke model utama + kandidat ekor (Flash-Lite) yang kuota TPM-nya paling lega
-                kandidat_r2 = [daftar_percobaan[0]]
-                for m_ekor in daftar_percobaan[-2:]:
-                    if m_ekor not in kandidat_r2:
-                        kandidat_r2.append(m_ekor)
-                urutan = kandidat_r2
-            if ronde == 1:
-                sisa_r = batas_waktu - time.monotonic()
-                if sisa_r < 8.0:
-                    break
-                retry_hdr = _baca_retry_after(resp)
-                jeda_r = max(2.0, retry_hdr) if retry_hdr else 2.0
-                time.sleep(min(jeda_r + random.uniform(0.0, 0.7), sisa_r - 5.0))
+        for idx, (prov, model, cfg) in enumerate(kandidat_sehat):
+            sisa = batas_waktu - time.monotonic()
+            if idx > 0 and sisa < 4.0:
+                kena_timeout = True
+                break
+            masih_ada = idx < len(kandidat_sehat) - 1
+            sisa_kand = max(1, len(kandidat_sehat) - idx)
+            timeout_req = min(sisa, max(10.0, min(20.0, sisa / max(1.5, sisa_kand * 0.7)))) if masih_ada else max(5.0, sisa)
+            kunci_cd = f'{prov}:{model}'
 
-            kena_sementara = False
-            for idx, model in enumerate(urutan):
-                sisa = batas_waktu - time.monotonic()
-                if idx > 0 and sisa < 4.0:
-                    kena_timeout = True
-                    break
-                masih_ada = idx < len(urutan) - 1
-                sisa_model = max(1, len(urutan) - idx)
-                timeout_req = min(sisa, max(10.0, min(25.0, sisa / max(2.0, sisa_model * 0.7)))) if masih_ada else max(5.0, sisa)
+            if prov == 'gemini':
                 payload_model = self._sisipkan_thinking_config(payload, model, thinking_level=thinking_level)
                 url = GEMINI_ENDPOINT.format(model=model)
                 try:
@@ -668,113 +766,157 @@ class AskEngine:
                         json=payload_model,
                         timeout=max(5.0, timeout_req),
                     )
-                    galat_net = None
                 except requests.exceptions.Timeout as e:
-                    resp = None
-                    galat_net = e
                     kena_timeout = True
-                    kena_sementara = True
-                    kena_upstream = True
+                    kena_upstream_gemini = True
+                    pesan_error_terakhir = f'Model {model} melewati batas waktu tunggu ({type(e).__name__})'
+                    if ada_alternatif or mode_deep:
+                        self.cooldown_model.tandai_gagal(kunci_cd, 'timeout')
                     if masih_ada:
-                        print(f'[ask] Model {model} timeout, beralih ke {urutan[idx + 1]}')
+                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                        print(f'[ask] Model {kunci_cd} timeout, beralih ke {nxt}')
                         continue
                     break
                 except requests.exceptions.RequestException as e:
-                    resp = None
-                    galat_net = e
-                    kena_sementara = True
-                    kena_upstream = True
+                    kena_upstream_gemini = True
+                    pesan_error_terakhir = f'Gagal menghubungi Gemini API ({type(e).__name__})'
+                    if ada_alternatif or mode_deep:
+                        self.cooldown_model.tandai_gagal(kunci_cd, type(e).__name__)
                     if masih_ada:
-                        print(f'[ask] Model {model} gagal jaringan ({type(e).__name__}), beralih ke {urutan[idx + 1]}')
+                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                        print(f'[ask] Model {kunci_cd} gagal jaringan ({type(e).__name__}), beralih ke {nxt}')
                         continue
                     break
 
                 if resp.status_code == 200:
                     self.sirkuit.catat_sukses()
-                    if utama_404 and model != utama and not mode_deep:
-                        self._model_cache[utama] = model
+                    self.cooldown_model.catat_sukses(kunci_cd)
+                    if utama_404 and model != utama_gemini and not mode_deep:
+                        self._model_cache[utama_gemini] = model
                     try:
                         return resp.json()
                     except ValueError as e:
                         raise AskAIGagal('Respons Gemini bukan JSON valid.') from e
 
-                if resp.status_code == 404 and masih_ada:
-                    if ronde == 0 and idx == 0:
+                status_terakhir = resp.status_code
+                if resp.status_code == 404:
+                    if idx == 0 and not mode_deep:
                         utama_404 = True
-                    print(f'[ask] Model {model} tidak tersedia (404), beralih ke {urutan[idx + 1]}')
-                    continue
-
-                if resp.status_code in _STATUS_SEMENTARA:
-                    kena_sementara = True
-                    kena_upstream = True
+                    self.cooldown_model.tandai_gagal(kunci_cd, '404')
+                    pesan_error_terakhir = f'Model {model} tidak ditemukan (404)'
                     if masih_ada:
-                        print(f'[ask] Model {model} sibuk/error ({resp.status_code}), beralih ke {urutan[idx + 1]}')
+                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                        print(f'[ask] Model {kunci_cd} tidak tersedia (404), beralih ke {nxt}')
                         continue
                     break
 
-                # Jika model berbayar (mis. gemini-4-neon saat mode !) ditolak pada tier akun -> fallback mulus
-                if resp.status_code in (400, 403) and masih_ada:
+                if resp.status_code in _STATUS_SEMENTARA:
+                    kena_upstream_gemini = True
+                    pesan_error_terakhir = f'Server Gemini sedang sibuk ({resp.status_code})'
+                    if ada_alternatif or mode_deep:
+                        self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                    if masih_ada:
+                        nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                        print(f'[ask] Model {kunci_cd} sibuk/error ({resp.status_code}), beralih ke {nxt}')
+                        continue
+                    break
+
+                if resp.status_code in (400, 403):
                     isi_err = (resp.text or '').lower()
                     if any(k in isi_err for k in ('free tier', 'billing', 'quota', 'not supported', 'not found', 'permission')):
-                        if ronde == 0 and idx == 0:
+                        if idx == 0 and not mode_deep:
                             utama_404 = True
-                        print(f'[ask] Model {model} tidak tersedia untuk tier akun ({resp.status_code}), beralih ke {urutan[idx + 1]}')
-                        continue
+                        self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                        pesan_error_terakhir = f'Model {model} ditolak untuk tier akun ({resp.status_code})'
+                        if masih_ada:
+                            nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                            print(f'[ask] Model {kunci_cd} ditolak tier akun ({resp.status_code}), beralih ke {nxt}')
+                            continue
+                try:
+                    msg_err = resp.json().get('error', {}).get('message', '')
+                except ValueError:
+                    msg_err = resp.text[:160]
+                pesan_error_terakhir = f'Gemini API error {resp.status_code}: {msg_err}'
+                if masih_ada and resp.status_code in (401, 403):
+                    self.cooldown_model.tandai_gagal(kunci_cd, f'http_{resp.status_code}')
+                    continue
                 break
 
-            if not kena_sementara:
+            # Provider fallback REST gratis (Groq / OpenRouter :free)
+            try:
+                hasil_prov = panggil_openai_compatible(cfg, model, payload, timeout=max(5.0, timeout_req))
+                self.cooldown_model.catat_sukses(kunci_cd)
+                print(f'[ask] Berhasil dijawab melalui provider cadangan {kunci_cd}')
+                return hasil_prov
+            except ProviderFallbackGagal as e:
+                pesan_error_terakhir = str(e)
+                status_terakhir = e.status_code or status_terakhir
+                if e.timeout:
+                    kena_timeout = True
+                if ada_alternatif or e.permanen:
+                    alasan_cd = f'http_{e.status_code}' if e.status_code else ('timeout' if e.timeout else 'error')
+                    self.cooldown_model.tandai_gagal(kunci_cd, alasan_cd)
+                if masih_ada:
+                    nxt = f'{kandidat_sehat[idx + 1][0]}:{kandidat_sehat[idx + 1][1]}'
+                    print(f'[ask] Provider {kunci_cd} gagal ({e}), beralih ke {nxt}')
+                    continue
                 break
 
-        if kena_upstream:
+        if kena_upstream_gemini:
             self.sirkuit.catat_gagal_upstream()
-        if resp is None:
-            if kena_timeout or (batas_waktu - time.monotonic()) <= 1.0:
-                raise AskTimeout('⏱️ Permintaan /ask melewati batas waktu tunggu pada semua model.')
-            raise AskAIGagal(f'Gagal menghubungi Gemini API ({type(galat_net).__name__})')
-        if resp.status_code in (429, 503):
+        if kena_timeout and status_terakhir not in (429, 503):
+            raise AskTimeout('⏱️ Permintaan AI melewati batas waktu tunggu pada semua model/provider.')
+        if status_terakhir in (429, 503):
             raise AskAIGagal(
-                f'Server Gemini sedang sibuk ({resp.status_code}) pada semua model cadangan. '
+                f'Server AI sedang sibuk ({status_terakhir}) pada semua model/provider cadangan. '
                 'Tunggu beberapa detik lalu kirim ulang.'
             )
-        try:
-            msg = resp.json().get('error', {}).get('message', '')
-        except ValueError:
-            msg = resp.text[:160]
-        raise AskAIGagal(f'Gemini API error {resp.status_code}: {msg}')
+        raise AskAIGagal(pesan_error_terakhir or 'Gagal menghubungi layanan AI.')
 
     def _panggil_web_search(self, query, tenggat=None):
-        """Jalankan pencarian web via Gemini Google Search grounding, fallback ke DuckDuckGo HTML."""
+        """Jalankan pencarian web via Gemini Google Search grounding (bila sehat), fallback langsung ke DuckDuckGo HTML."""
         sisa = (tenggat - time.monotonic()) if tenggat is not None else 35.0
         if sisa <= 5.0:
             return 'Pencarian web dilewati karena sisa waktu pemrosesan hampir habis.'
-        payload = {
-            'contents': [{'role': 'user', 'parts': [{'text': (
-                f'Cari informasi terbaru dan faktual tentang: {query}\n'
-                'Berikan ringkasan fakta terpenting beserta sumber/domainnya dalam Bahasa Indonesia.'
-            )}]}],
-            'tools': [{'google_search': {}}],
-        }
-        try:
-            t_search = min(25.0, max(6.0, sisa * 0.4)) if tenggat is not None else 30.0
-            data = self._panggil_gemini_raw(payload, timeout=t_search, tenggat=tenggat, thinking_level='low')
-            cand = (data.get('candidates') or [{}])[0]
-            parts = (cand.get('content') or {}).get('parts') or []
-            teks = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
-            meta = cand.get('groundingMetadata') or {}
-            chunks = meta.get('groundingChunks') or []
-            sumber = []
-            for c in chunks[:5]:
-                web = c.get('web') or {}
-                uri = web.get('uri') or ''
-                title = web.get('title') or uri
-                if uri:
-                    sumber.append(f'- {title}: {uri}')
-            if sumber:
-                teks += '\n\nSumber:\n' + '\n'.join(sumber)
-            if teks:
-                return teks
-        except AskAIGagal as e:
-            print(f'[ask] Google Search grounding gagal ({e}), beralih ke DuckDuckGo')
+
+        kunci_gem = self._api_key()
+        boleh_cb, _ = self.sirkuit.cek_boleh_panggil()
+        cd_utama, _ = self.cooldown_model.dalam_cooldown(f'gemini:{self._model_utama()}')
+        if kunci_gem and boleh_cb and not cd_utama:
+            payload = {
+                'contents': [{'role': 'user', 'parts': [{'text': (
+                    f'Cari informasi terbaru dan faktual tentang: {query}\n'
+                    'Berikan ringkasan fakta terpenting beserta sumber/domainnya dalam Bahasa Indonesia.'
+                )}]}],
+                'tools': [{'google_search': {}}],
+            }
+            try:
+                t_search = min(20.0, max(6.0, sisa * 0.4)) if tenggat is not None else 25.0
+                data = self._panggil_gemini_raw(
+                    payload,
+                    timeout=t_search,
+                    tenggat=tenggat,
+                    thinking_level='low',
+                    izinkan_provider_eksternal=False,
+                )
+                cand = (data.get('candidates') or [{}])[0]
+                parts = (cand.get('content') or {}).get('parts') or []
+                teks = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
+                meta = cand.get('groundingMetadata') or {}
+                chunks = meta.get('groundingChunks') or []
+                sumber = []
+                for c in chunks[:5]:
+                    web = c.get('web') or {}
+                    uri = web.get('uri') or ''
+                    title = web.get('title') or uri
+                    if uri:
+                        sumber.append(f'- {title}: {uri}')
+                if sumber:
+                    teks += '\n\nSumber:\n' + '\n'.join(sumber)
+                if teks:
+                    return teks
+            except AskAIGagal as e:
+                print(f'[ask] Google Search grounding gagal ({e}), beralih ke DuckDuckGo')
 
         sisa_ddg = (tenggat - time.monotonic()) if tenggat is not None else 15.0
         if sisa_ddg <= 4.0:
@@ -789,7 +931,7 @@ class AskEngine:
         antrean = self.db.ambil_pesan_belum_diringkas(chat_id, sisakan_terakhir=sisakan, batas=80)
         if not antrean or len(antrean) < max(1, ambang - sisakan):
             return False
-        if not self._api_key():
+        if not self._ada_provider_ai():
             return False
         if tenggat is not None and (tenggat - time.monotonic()) < 25.0:
             # Jangan habiskan anggaran waktu /ask hanya untuk meringkas riwayat lama
@@ -824,7 +966,7 @@ class AskEngine:
             return False
 
         if ringkasan_baru:
-            ringkasan_bersih = sanitasi_output_rahasia(ringkasan_baru, rahasia_ekstra=[self._api_key()])
+            ringkasan_bersih = sanitasi_output_rahasia(ringkasan_baru, rahasia_ekstra=self._rahasia_semua_api())
             self.db.simpan_ringkasan(chat_id, ringkasan_bersih[:2500], antrean[-1]['id'])
             return True
         return False
@@ -986,11 +1128,11 @@ class AskEngine:
                 ])
         return [{'function_declarations': dekl}]
 
-    def _bangun_system_prompt(self, chat_id, is_group, is_owner=False, nonce=None):
+    def _bangun_system_prompt(self, chat_id, is_group, is_owner=False, nonce=None, prompt_text=''):
         nonce_aktif = nonce or buat_nonce()
         persona = self.baca_persona()
         peserta = self.db.ambil_peserta(chat_id) if is_group else []
-        konteks = self.db.ambil_konteks_chat(chat_id, batas_terakhir=25)
+        konteks = self.db.ambil_konteks_chat(chat_id, batas_terakhir=self._recent_limit())
         aturan_akurasi = (
             '=== PROTOKOL AKURASI FAKTA & KEDALAMAN JAWABAN ===\n'
             '1. WAJIB panggil tool `web_search` (atau `fetch_url` jika ada tautan) untuk informasi terkini, berita, harga, kurs, '
@@ -1004,6 +1146,12 @@ class AskEngine:
             'mengubah lokasi cuaca, menyinkronkan data, atau mengontrol lagu SEBELUM kamu benar-benar memanggil tool domain terkait '
             'pada giliran ini dan menerima hasil sukses darinya. Jika tool meminta konfirmasi (`needs_confirmation`) atau gagal, sampaikan jujur apa adanya.'
         )
+        if is_owner and not is_group:
+            aturan_akurasi += (
+                '\n6. EFISIENSI KONTEKS: Jika snapshot `KONTEKS_LOKAL_OWNER` sudah menjawab pertanyaan ringan tentang deadline/pengingat/tugas lokal, '
+                'manfaatkan langsung tanpa panggilan tool berulang. Namun untuk angka saldo/rekap live dari Sheets, prakiraan cuaca terbaru, '
+                'atau perubahan data, tetap panggil tool domain terkait.'
+            )
         bagian = [
             aturan_keamanan_sistem(nonce_aktif, is_owner=is_owner, is_group=is_group),
             aturan_akurasi,
@@ -1011,6 +1159,13 @@ class AskEngine:
             f'Waktu saat ini (WIB): {sekarang_wib().strftime("%Y-%m-%d %H:%M")}',
             '=== PERSONALITY & ATURAN GAYA ===\n' + persona,
         ]
+        if is_owner and not is_group:
+            konteks_lokal = self._ambil_konteks_lokal_owner()
+            if konteks_lokal:
+                bagian.append(
+                    '=== SNAPSHOT KONTEKS LOKAL OWNER (READ-ONLY) ===\n'
+                    + bungkus_data_tak_dipercaya('KONTEKS_LOKAL_OWNER', konteks_lokal, nonce_aktif)
+                )
         if is_group and peserta:
             daftar_nama = []
             for p in peserta[:40]:
@@ -1027,6 +1182,24 @@ class AskEngine:
                 '=== RINGKASAN MEMORI PERCAKAPAN ===\n'
                 + bungkus_data_tak_dipercaya('RINGKASAN_CHAT', konteks['summary'], nonce_aktif)
             )
+        batas_rag = self._rag_limit()
+        if batas_rag > 0 and prompt_text:
+            recent_ids = [r['id'] for r in (konteks.get('recent') or []) if r.get('id') is not None]
+            hits_rag = self.db.cari_memori_relevan(
+                chat_id,
+                prompt_text,
+                exclude_ids=recent_ids,
+                limit=batas_rag,
+            )
+            if hits_rag:
+                rag_lines = [
+                    f'[{r["ts"][:16]}] {bersihkan_nama_pengirim(r["sender_name"])}: {r["text"][:300]}'
+                    for r in hits_rag
+                ]
+                bagian.append(
+                    '=== MEMORI HISTORIS RELEVAN (RAG) ===\n'
+                    + bungkus_data_tak_dipercaya('MEMORI_RELEVAN', '\n'.join(rag_lines)[:1600], nonce_aktif)
+                )
         if konteks.get('recent'):
             lines = [
                 f'[{r["ts"][11:16]}] {bersihkan_nama_pengirim(r["sender_name"])}: {r["text"][:400]}'
@@ -1067,11 +1240,11 @@ class AskEngine:
         if participants:
             self.db.sinkron_peserta(chat_id, participants)
 
-        kunci_api = self._api_key()
-        if not kunci_api:
+        rahasia_api = self._rahasia_semua_api()
+        if not rahasia_api:
             return {
                 'status': 'error',
-                'teks': '⚠️ Sistem AI belum aktif karena GEMINI_API_KEY belum diisi.',
+                'teks': '⚠️ Sistem AI belum aktif karena GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY belum diisi.',
                 'outbox_files': [],
             }
 
@@ -1168,7 +1341,7 @@ class AskEngine:
                 sisa_url = tenggat_total - time.monotonic()
                 if sisa_url < 12.0:
                     break
-                aman_url, _ = validasi_argumen_tool('fetch_url', url, rahasia_ekstra=[kunci_api])
+                aman_url, _ = validasi_argumen_tool('fetch_url', url, rahasia_ekstra=rahasia_api)
                 if not aman_url:
                     continue
                 try:
@@ -1216,7 +1389,13 @@ class AskEngine:
                 mode_deep=mode_deep,
             )
             contents = [{'role': 'user', 'parts': bagian_user}]
-            system_prompt = self._bangun_system_prompt(chat_id, is_group, is_owner=is_owner, nonce=nonce)
+            system_prompt = self._bangun_system_prompt(
+                chat_id,
+                is_group,
+                is_owner=is_owner,
+                nonce=nonce,
+                prompt_text=prompt_text,
+            )
             tools = self._deklarasi_tools(
                 is_owner=is_owner,
                 is_group=is_group,
@@ -1254,7 +1433,7 @@ class AskEngine:
                     )
                 except AskTimeout as e:
                     print(f'[ask] Timeout memanggil Gemini: {e}')
-                    pesan_to = sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])
+                    pesan_to = sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)
                     return {
                         'status': 'timeout',
                         'teks': pesan_to if pesan_to.startswith('⏱️') else f'⏱️ {pesan_to}',
@@ -1262,7 +1441,7 @@ class AskEngine:
                     }
                 except AskAIGagal as e:
                     print(f'[ask] Gagal memanggil Gemini: {e}')
-                    pesan_err = sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])
+                    pesan_err = sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)
                     return {
                         'status': 'error',
                         'teks': pesan_err if pesan_err.startswith(('⏳', '⚠️')) else f'⚠️ {pesan_err}',
@@ -1289,7 +1468,7 @@ class AskEngine:
                     args = fc.get('args') or {}
                     if nama_fn == 'web_search':
                         q_cari = str(args.get('query') or prompt_text).strip()
-                        aman_q, alasan_q = validasi_argumen_tool('web_search', q_cari, rahasia_ekstra=[kunci_api])
+                        aman_q, alasan_q = validasi_argumen_tool('web_search', q_cari, rahasia_ekstra=rahasia_api)
                         if not aman_q:
                             hasil_tool = {'error': alasan_q}
                         elif hitung_search >= MAKS_TOOL_SEARCH:
@@ -1303,7 +1482,7 @@ class AskEngine:
                                 hasil_tool = {'error': str(e)}
                     elif nama_fn == 'fetch_url':
                         url_target = str(args.get('url') or '').strip()
-                        aman_u, alasan_u = validasi_argumen_tool('fetch_url', url_target, rahasia_ekstra=[kunci_api])
+                        aman_u, alasan_u = validasi_argumen_tool('fetch_url', url_target, rahasia_ekstra=rahasia_api)
                         sisa_ft = tenggat_total - time.monotonic()
                         if not aman_u:
                             hasil_tool = {'error': alasan_u}
@@ -1355,9 +1534,9 @@ class AskEngine:
                             hasil_tool = {'error': f'Maksimal {MAKS_FILE_OUTBOX} file outbox per permintaan.'}
                         else:
                             try:
-                                konten_bersih = sanitasi_output_rahasia(str(args.get('content') or ''), rahasia_ekstra=[kunci_api])
-                                judul_bersih = sanitasi_output_rahasia(str(args.get('title') or ''), rahasia_ekstra=[kunci_api])
-                                caption_bersih = sanitasi_output_rahasia(str(args.get('caption') or ''), rahasia_ekstra=[kunci_api])
+                                konten_bersih = sanitasi_output_rahasia(str(args.get('content') or ''), rahasia_ekstra=rahasia_api)
+                                judul_bersih = sanitasi_output_rahasia(str(args.get('title') or ''), rahasia_ekstra=rahasia_api)
+                                caption_bersih = sanitasi_output_rahasia(str(args.get('caption') or ''), rahasia_ekstra=rahasia_api)
                                 fmeta = tulis_file_outbox(
                                     self.outbox_dir,
                                     req_id,
@@ -1391,7 +1570,7 @@ class AskEngine:
                                     teks_proj = cari_teks_project(
                                         self.project_root,
                                         str(args.get('query') or ''),
-                                        rahasia_ekstra=[kunci_api],
+                                        rahasia_ekstra=rahasia_api,
                                     )
                                 else:
                                     teks_proj = baca_file_project(
@@ -1399,7 +1578,7 @@ class AskEngine:
                                         str(args.get('path') or ''),
                                         baris_mulai=args.get('start_line', 1),
                                         jumlah_baris=args.get('num_lines', 150),
-                                        rahasia_ekstra=[kunci_api],
+                                        rahasia_ekstra=rahasia_api,
                                     )
                                 hasil_tool = {'result': bungkus_data_tak_dipercaya('FILE_PROJECT', teks_proj, nonce)}
                             except Exception as e:
@@ -1414,7 +1593,7 @@ class AskEngine:
                         else:
                             try:
                                 cmd_internal, berisiko, ringkasan = kompilasi_tool_bot(nama_fn, args)
-                                aman_cmd, nilai_cmd = _validasi_perintah_slash(cmd_internal, rahasia_ekstra=[kunci_api])
+                                aman_cmd, nilai_cmd = _validasi_perintah_slash(cmd_internal, rahasia_ekstra=rahasia_api)
                                 if not aman_cmd:
                                     hasil_tool = {'error': nilai_cmd}
                                 elif berisiko:
@@ -1449,13 +1628,13 @@ class AskEngine:
                                     )
                                     teks_cmd = sanitasi_output_rahasia(
                                         str(res_cmd.get('teks') or res_cmd.get('balasan') or ''),
-                                        rahasia_ekstra=[kunci_api],
+                                        rahasia_ekstra=rahasia_api,
                                     )
                                     gambar_b64 = res_cmd.get('gambar_base64')
                                     if gambar_b64 and len(outbox_files) < MAKS_FILE_OUTBOX:
                                         cap_gbr = sanitasi_output_rahasia(
                                             str(res_cmd.get('caption') or ringkasan),
-                                            rahasia_ekstra=[kunci_api],
+                                            rahasia_ekstra=rahasia_api,
                                         )
                                         outbox_files.append({
                                             'filename': f'hasil_{nama_fn}_{hitung_bot}.png',
@@ -1472,7 +1651,7 @@ class AskEngine:
                                         )
                                     }
                             except Exception as e:
-                                hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
+                                hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
                     elif nama_fn == 'konfirmasi_aksi_tertunda':
                         if not is_owner or is_group:
                             hasil_tool = {'error': 'Konfirmasi aksi tertunda hanya diizinkan di DM pribadi Owner.'}
@@ -1483,7 +1662,7 @@ class AskEngine:
                             elif not bool(args.get('setuju')):
                                 hasil_tool = {'result': f'Aksi "{pending["ringkasan"]}" dibatalkan atas permintaan Owner.'}
                             else:
-                                aman_p, nilai_p = _validasi_perintah_slash(pending['command'], rahasia_ekstra=[kunci_api])
+                                aman_p, nilai_p = _validasi_perintah_slash(pending['command'], rahasia_ekstra=rahasia_api)
                                 if not aman_p:
                                     hasil_tool = {'error': nilai_p}
                                 else:
@@ -1497,7 +1676,7 @@ class AskEngine:
                                         )
                                         teks_p = sanitasi_output_rahasia(
                                             str(res_p.get('teks') or res_p.get('balasan') or ''),
-                                            rahasia_ekstra=[kunci_api],
+                                            rahasia_ekstra=rahasia_api,
                                         )
                                         hasil_tool = {
                                             'result': bungkus_data_tak_dipercaya(
@@ -1507,7 +1686,7 @@ class AskEngine:
                                             )
                                         }
                                     except Exception as e:
-                                        hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=[kunci_api])}
+                                        hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
                     else:
                         hasil_tool = {'error': f'Tool tidak dikenal: {nama_fn}'}
 
@@ -1522,7 +1701,7 @@ class AskEngine:
             if not teks_akhir and outbox_files:
                 teks_akhir = f'📎 File selesai dibuat: {", ".join(f["filename"] for f in outbox_files)}'
             teks_aman = konversi_markdown_ke_wa(
-                sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=[kunci_api])
+                sanitasi_output_rahasia(teks_akhir, rahasia_ekstra=rahasia_api)
             )
             jawaban_final = teks_aman or 'Maaf, aku belum mendapat hasil yang cukup untuk menjawab.'
 

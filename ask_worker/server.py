@@ -19,14 +19,18 @@ app = FastAPI(title='Bot-WA Ask Worker Terisolasi')
 
 _ENGINE = None
 _SLASH_EXECUTOR = None
+_CONTEXT_PROVIDER = None
 
 
 def get_engine():
     global _ENGINE
     if _ENGINE is None:
-        _ENGINE = AskEngine(slash_executor=_SLASH_EXECUTOR)
-    elif _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
-        _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
+        _ENGINE = AskEngine(slash_executor=_SLASH_EXECUTOR, context_provider=_CONTEXT_PROVIDER)
+    else:
+        if _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
+            _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
+        if _CONTEXT_PROVIDER is not None and _ENGINE.context_provider is None:
+            _ENGINE.set_context_provider(_CONTEXT_PROVIDER)
     return _ENGINE
 
 
@@ -34,8 +38,11 @@ def set_engine(engine):
     """Override instance AskEngine (khusus untuk pengujian otomatis)."""
     global _ENGINE
     _ENGINE = engine
-    if _ENGINE is not None and _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
-        _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
+    if _ENGINE is not None:
+        if _SLASH_EXECUTOR is not None and _ENGINE.slash_executor is None:
+            _ENGINE.set_slash_executor(_SLASH_EXECUTOR)
+        if _CONTEXT_PROVIDER is not None and _ENGINE.context_provider is None:
+            _ENGINE.set_context_provider(_CONTEXT_PROVIDER)
 
 
 def set_slash_executor(fn):
@@ -44,6 +51,14 @@ def set_slash_executor(fn):
     _SLASH_EXECUTOR = fn
     if _ENGINE is not None:
         _ENGINE.set_slash_executor(fn)
+
+
+def set_context_provider(fn):
+    """Pasang penyedia konteks lokal read-only Owner untuk DM pribadi (mode lokal / pengujian)."""
+    global _CONTEXT_PROVIDER
+    _CONTEXT_PROVIDER = fn
+    if _ENGINE is not None:
+        _ENGINE.set_context_provider(fn)
 
 
 def _verifikasi_token(x_ask_token: str = Header(default='')):
@@ -121,9 +136,13 @@ def health():
     return {
         'ok': True,
         'model': eng._model_utama(),
+        'deep_models': list(eng._daftar_deep_models()),
         'fallback_aktif': eng._fallback_aktif(),
+        'fallback_providers': [p['name'] for p in eng._provider_cadangan()],
         'thinking_level': eng._thinking_level(),
         'timeout_detik': int(eng._timeout_total()),
+        'rag_engine': 'fts5' if getattr(eng.db, 'fts5_aktif', False) else 'keyword_fallback',
+        'cooldown_models': eng.cooldown_model.status(),
         'circuit': eng.sirkuit.status(),
     }
 
