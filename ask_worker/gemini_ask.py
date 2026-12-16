@@ -866,6 +866,11 @@ class AskEngine:
             self.sirkuit.catat_gagal_upstream()
         if kena_timeout and status_terakhir not in (429, 503):
             raise AskTimeout('⏱️ Permintaan AI melewati batas waktu tunggu pada semua model/provider.')
+        if status_terakhir in (429, 503):
+            raise AskAIGagal(
+                f'Server AI sedang sibuk ({status_terakhir}) pada semua model/provider cadangan. '
+                'Tunggu beberapa detik lalu kirim ulang.'
+            )
         raise AskAIGagal(pesan_error_terakhir or 'Gagal menghubungi layanan AI.')
 
     def _panggil_web_search(self, query, tenggat=None):
