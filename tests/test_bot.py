@@ -2254,6 +2254,301 @@ class TestBotWA(unittest.TestCase):
                 res_ctx = api_lokal.internal_context(x_ask_token='tok-konteks-99')
                 self.assertIn('Presentasi AI', res_ctx['konteks'])
 
+    def test_arsip_puluhan_ribu_dan_analisis_game_roulette_blackjack(self):
+        import base64
+        import tempfile
+        import api_lokal
+        from ask_worker import gemini_ask, memori_db, server as ask_srv, statistik_chat
+
+        # 1. Uji akurasi primitif statistik pure Python (Chi-Square & Binomial Z-test)
+        self.assertAlmostEqual(statistik_chat.chi2_p_value(3.841, 1), 0.05, places=2)
+        self.assertAlmostEqual(statistik_chat.chi2_p_value(5.991, 2), 0.05, places=2)
+        self.assertAlmostEqual(statistik_chat.chi2_p_value(50.998, 36), 0.05, places=2)
+        z_fair, p_fair = statistik_chat.binomial_z_p_value(50, 100, 0.5)
+        self.assertAlmostEqual(z_fair, 0.0, places=5)
+        self.assertAlmostEqual(p_fair, 1.0, places=5)
+        with self.assertRaises(ValueError):
+            statistik_chat.kompilasi_regex_aman('(a+)+$')
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 2. Retensi > 1.000 pesan & chunked pruning (> 800 ID terhapus aman terhadap batas 999 bind SQLite)
+            db_besar = memori_db.MemoriDB(os.path.join(tmp_dir, 'besar.db'))
+            self.assertEqual(db_besar.batas_arsip_per_chat(), 50000)
+            batch_2500 = [
+                {
+                    'msg_id': f'b_{i}',
+                    'sender_jid': 'bot_teman@s.whatsapp.net',
+                    'sender_name': 'BotCasino',
+                    'text': f'Pesan arsip massal ke-{i}',
+                    'ts': f'2026-12-01T10:{(i // 60) % 60:02d}:{i % 60:02d}+07:00',
+                }
+                for i in range(2500)
+            ]
+            res_2500 = db_besar.rekam_pesan_batch('grup_besar@g.us', batch_2500, chat_name='Grup Besar')
+            self.assertEqual(res_2500['inserted'], 2500)
+            self.assertEqual(res_2500['total_chat'], 2500)
+            self.assertEqual(db_besar.total_pesan_tersimpan(), 2500)
+
+            db_prune = memori_db.MemoriDB(os.path.join(tmp_dir, 'prune.db'), max_history_per_chat=600)
+            batch_1800 = [
+                {
+                    'msg_id': f'p_{i}',
+                    'sender_jid': 'u1',
+                    'sender_name': 'BotCasino',
+                    'text': f'Putaran ke-{i}',
+                    'ts': f'2026-12-01T11:{(i // 60) % 60:02d}:{i % 60:02d}+07:00',
+                }
+                for i in range(1800)
+            ]
+            res_p = db_prune.rekam_pesan_batch('grup_prune@g.us', batch_1800, chat_name='Grup Prune')
+            self.assertEqual(res_p['total_chat'], 600)
+            sisa = db_prune.ambil_pesan_arsip('grup_prune@g.us', batas=1000, urut='asc')
+            self.assertEqual(len(sisa), 600)
+            self.assertEqual(sisa[0]['msg_id'], 'p_1200')
+            self.assertEqual(sisa[-1]['msg_id'], 'p_1799')
+
+            # 3. Streaming impor file Export Chat WA (.txt) + idempoten + analisis Roulette & Blackjack
+            baris_export = []
+            # 120 spin Roulette bias kuat (85 Merah, 30 Hitam, 5 Hijau) + pesan command user (harus diabaikan!)
+            angka_merah = [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]
+            angka_hitam = [2, 4, 6, 8, 10, 11, 13, 15, 17, 20, 22, 24, 26, 28, 29, 31, 33, 35]
+            menit = 0
+            for i in range(85):
+                num = angka_merah[i % len(angka_merah)]
+                baris_export.append(f'12/12/26 14:{menit % 60:02d} - PlayerA: /roulette merah 500')
+                baris_export.append(
+                    f'12/12/26 14:{menit % 60:02d} - BotTeman: *🎡 ROULETTE*\n'
+                    f'Hasil: *🔴 {num}* (Merah)\n'
+                    f'Kamu menang +500 koin!'
+                )
+                menit += 1
+            for i in range(30):
+                num = angka_hitam[i % len(angka_hitam)]
+                baris_export.append(
+                    f'12/12/26 15:{i % 60:02d} - BotTeman: 🎡 Roulette Spin\n'
+                    f'Bola berhenti di ⚫ {num} Hitam\n'
+                    f'Kamu kalah!'
+                )
+            for i in range(5):
+                baris_export.append(
+                    f'12/12/26 16:0{i} - BotTeman: 🎡 Roulette\n'
+                    f'Landed on 🟢 0 Green\n'
+                    f'Kamu kalah!'
+                )
+
+            # 50 ronde selesai Blackjack + 5 pesan tengah ronde (Hit/Stand) yang WAJIB diabaikan!
+            for i in range(5):
+                baris_export.append(
+                    f'13/12/26 10:0{i} - BotTeman: 🃏 *BLACKJACK*\n'
+                    f'Kartu kamu: 7♠ 5♥ (12)\n'
+                    f'Kartu dealer: 9♦ ?\n'
+                    f'Ketik hit atau stand!'
+                )
+            # 3 Natural BJ + 17 Menang biasa (5 dealer bust) + 25 Kalah (6 player bust) + 5 Seri = 50 ronde
+            for i in range(3):
+                baris_export.append(
+                    f'13/12/26 11:0{i} - BotTeman: 🃏 *BLACKJACK*\n'
+                    f'Player: @Budi\n'
+                    f'Kartu Kamu: A♠ K♥ (21)\n'
+                    f'Kartu Dealer: 10♦ 8♣ (18)\n'
+                    f'Hasil: *BLACKJACK!* Kamu menang!'
+                )
+            for i in range(17):
+                dbust = i < 5
+                baris_export.append(
+                    f'13/12/26 11:{10 + i:02d} - BotTeman: 🃏 *BLACKJACK*\n'
+                    f'Player: @Budi\n'
+                    f'Kartu Kamu: 10♠ 9♥ (19)\n'
+                    f'Kartu Dealer: {"10♦ 6♣ 8♠ (24)" if dbust else "10♦ 7♣ (17)"}\n'
+                    f'{"Dealer bust! Kamu menang!" if dbust else "Hasil: *Menang*"}'
+                )
+            for i in range(25):
+                pbust = i < 6
+                baris_export.append(
+                    f'13/12/26 12:{i:02d} - BotTeman: 🃏 *BLACKJACK*\n'
+                    f'Player: @Andi\n'
+                    f'Kartu Kamu: {"10♠ 8♥ 6♦ (24)" if pbust else "10♠ 8♥ (18)"}\n'
+                    f'Kartu Dealer: 10♦ 10♣ (20)\n'
+                    f'{"Kamu bust! Kamu kalah!" if pbust else "Hasil: *Kalah*"}'
+                )
+            for i in range(5):
+                baris_export.append(
+                    f'13/12/26 13:0{i} - BotTeman: 🃏 *BLACKJACK*\n'
+                    f'Player: @Andi\n'
+                    f'Kartu Kamu: 10♠ 9♥ (19)\n'
+                    f'Kartu Dealer: K♦ 9♣ (19)\n'
+                    f'Hasil: *Seri* (Push)'
+                )
+
+            txt_konten = '\n'.join(baris_export) + '\n'
+            txt_b64 = base64.b64encode(txt_konten.encode('utf-8')).decode('ascii')
+
+            eng = gemini_ask.AskEngine(data_dir=tmp_dir, api_key='KEY_UJI_STAT')
+            # Simulasikan Owner mengirim file Export Chat WA .txt ke DM dan memanggil impor_inbox
+            parts_in, meta_in = eng._simpan_inbox_files(
+                '628owner@s.whatsapp.net',
+                'req_exp1',
+                [{'filename': 'Chat_Casino_Teman.txt', 'mime_type': 'text/plain', 'data_base64': txt_b64}],
+                nonce='n123',
+                izinkan_hint_impor=True,
+            )
+            self.assertTrue(any('impor_inbox' in p.get('text', '') for p in parts_in))
+
+            res_imp1 = eng._eksekusi_tool_analitik(
+                'arsip_chat',
+                {'aksi': 'impor_inbox', 'filename': 'Chat_Casino_Teman.txt', 'nama_arsip': 'Grup Casino Teman'},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+                meta_inbox=meta_in,
+            )
+            self.assertIn('Pesan baru disimpan: 260', res_imp1)
+
+            # Re-impor file yang sama -> 100% idempoten (0 pesan baru, 260 duplikat dilewati)
+            res_imp2 = eng._eksekusi_tool_analitik(
+                'arsip_chat',
+                {'aksi': 'impor_inbox', 'filename': 'Chat_Casino_Teman.txt', 'nama_arsip': 'Grup Casino Teman'},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+                meta_inbox=meta_in,
+            )
+            self.assertIn('Pesan baru disimpan: 0', res_imp2)
+            self.assertIn('duplikat dilewati: 260', res_imp2)
+
+            # Daftar chat dari DM Owner menampilkan arsip yang diimpor
+            res_daftar = eng._eksekusi_tool_analitik(
+                'arsip_chat',
+                {'aksi': 'daftar_chat'},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+            )
+            self.assertIn('Grup Casino Teman', res_daftar)
+            self.assertIn('260 pesan', res_daftar)
+
+            # 4. Analisis Roulette: tepat 120 ronde (85 command user diabaikan!), bias Merah terdeteksi signifikan!
+            res_roul = eng._eksekusi_tool_analitik(
+                'analisis_game',
+                {'game': 'roulette', 'chat_target': 'Grup Casino Teman', 'pengirim': 'BotTeman'},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+            )
+            self.assertIn('Ronde valid: 120', res_roul)
+            self.assertIn('Merah: 85', res_roul)
+            self.assertIn('Hitam: 30', res_roul)
+            self.assertIn('Hijau (0/00): 5', res_roul)
+            self.assertIn('SIGNIFIKAN menyimpang', res_roul)
+            self.assertIn('Angka Hot', res_roul)
+            self.assertIn('Setelah Merah', res_roul)
+
+            # 5. Analisis Blackjack: tepat 50 ronde (5 prompt Hit/Stand diabaikan!), skor 18/19/24 diekstrak akurat!
+            res_bj = eng._eksekusi_tool_analitik(
+                'analisis_game',
+                {'game': 'blackjack', 'chat_target': 'Grup Casino Teman', 'pengirim': 'BotTeman'},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+            )
+            self.assertIn('Ronde selesai terdeteksi: 50', res_bj)
+            self.assertIn('Menang total: 20', res_bj)
+            self.assertIn('Natural Blackjack: 3', res_bj)
+            self.assertIn('Kalah total: 25', res_bj)
+            self.assertIn('Seri / Push: 5', res_bj)
+            self.assertIn('Player Bust 6', res_bj)
+            self.assertIn('Dealer Bust 5', res_bj)
+            self.assertIn('Budi: 20 ronde', res_bj)
+            self.assertIn('Andi: 30 ronde', res_bj)
+            # Rata-rata skor player harus sekitar (3*21 + 17*19 + 6*24 + 19*18 + 5*19)/50 = 19.34 (bukan 10 dari angka kartu!)
+            self.assertIn('Rata-rata skor Player (n=50): 19.34', res_bj)
+
+            # 6. Pencarian sampel & hitung_pola kustom (regex + Markov + Chi-Square)
+            res_cari = eng._eksekusi_tool_analitik(
+                'arsip_chat',
+                {'aksi': 'cari', 'chat_target': 'Grup Casino Teman', 'kata_kunci': '🔴', 'batas_sampel': 5},
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+            )
+            self.assertIn('Total cocok: 85 pesan', res_cari)
+
+            res_pola = eng._eksekusi_tool_analitik(
+                'arsip_chat',
+                {
+                    'aksi': 'hitung_pola',
+                    'chat_target': 'Grup Casino Teman',
+                    'pengirim': 'BotTeman',
+                    'extract_regex': r'(🔴|⚫|🟢)',
+                },
+                chat_id='628owner@s.whatsapp.net',
+                is_owner=True,
+                is_group=False,
+            )
+            self.assertIn('Total kecocokan: 120', res_pola)
+            self.assertIn('🔴: 85', res_pola)
+            self.assertIn('Chi-Square', res_pola)
+
+            # 7. Isolasi Privasi ketat: Grup Owner terkunci ke grup sendiri; Non-Owner diblokir total!
+            tools_dm = [d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=False)[0]['function_declarations']]
+            tools_grup = [d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=True)[0]['function_declarations']]
+            tools_tamu = [d['name'] for d in eng._deklarasi_tools(is_owner=False, is_group=False)[0]['function_declarations']]
+            self.assertIn('arsip_chat', tools_dm)
+            self.assertIn('analisis_game', tools_dm)
+            self.assertIn('arsip_chat', tools_grup)
+            self.assertIn('analisis_game', tools_grup)
+            self.assertNotIn('arsip_chat', tools_tamu)
+            self.assertNotIn('analisis_game', tools_tamu)
+
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_analitik('arsip_chat', {'aksi': 'daftar_chat'}, chat_id='grup_lain@g.us', is_owner=True, is_group=True)
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_analitik('arsip_chat', {'aksi': 'impor_inbox'}, chat_id='grup_lain@g.us', is_owner=True, is_group=True)
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_analitik(
+                    'analisis_game',
+                    {'game': 'roulette', 'chat_target': 'Grup Casino Teman'},
+                    chat_id='grup_lain@g.us',
+                    is_owner=True,
+                    is_group=True,
+                )
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_analitik('analisis_game', {'game': 'roulette'}, chat_id='grup_lain@g.us', is_owner=False, is_group=True)
+
+            # 8. Endpoint API /ask/record_batch & /health
+            eng_lama = ask_srv._ENGINE
+            ask_srv.set_engine(eng)
+            try:
+                with patch.object(config, 'ASK_WORKER_URL', 'local'):
+                    res_b = api_lokal.ask_record_batch(
+                        api_lokal.AskRecordBatchBody(
+                            chat_id='grup_sync@g.us',
+                            chat_name='Grup Sync Game',
+                            is_group=True,
+                            messages=[
+                                {'msg_id': 'hs1', 'sender_name': 'BotTeman', 'text': '🎡 Roulette Hasil: 🔴 7 Merah', 'ts': '2026-12-15T20:00:00+07:00'},
+                                {'msg_id': 'hs2', 'sender_name': 'BotTeman', 'text': '🎡 Roulette Hasil: ⚫ 8 Hitam', 'ts': '2026-12-15T20:01:00+07:00'},
+                            ],
+                        )
+                    )
+                self.assertTrue(res_b['ok'])
+                self.assertEqual(res_b['inserted'], 2)
+                hlt = ask_srv.health()
+                self.assertEqual(hlt['max_history_per_chat'], 50000)
+                self.assertGreaterEqual(hlt['total_archived_messages'], 262)
+
+                # Owner di dalam grup_sync@g.us bisa menganalisis grupnya sendiri
+                res_grup_ok = eng._eksekusi_tool_analitik(
+                    'analisis_game',
+                    {'game': 'roulette'},
+                    chat_id='grup_sync@g.us',
+                    is_owner=True,
+                    is_group=True,
+                )
+                self.assertIn('Ronde valid: 2', res_grup_ok)
+            finally:
+                ask_srv.set_engine(eng_lama)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

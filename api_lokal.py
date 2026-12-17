@@ -41,6 +41,15 @@ class AskRecordBody(BaseModel):
     sender_name: str = ''
     phone: str = ''
     text: str = ''
+    chat_name: str = ''
+    ts: str = ''
+
+
+class AskRecordBatchBody(BaseModel):
+    chat_id: str
+    chat_name: str = ''
+    is_group: bool = True
+    messages: list[dict[str, Any]] = []
 
 
 class AskSyncParticipantsBody(BaseModel):
@@ -123,6 +132,8 @@ def _panggil_ask_worker(path, body, timeout=60):
 
         if path == '/record':
             return ask_srv.record_message(ask_srv.RecordMessageBody(**body))
+        if path == '/record_batch':
+            return ask_srv.record_message_batch(ask_srv.RecordBatchBody(**body))
         if path == '/sync_participants':
             return ask_srv.sync_participants(ask_srv.SyncParticipantsBody(**body))
         if path == '/query':
@@ -273,6 +284,11 @@ def pengingat():
 @app.post('/ask/record')
 def ask_record(body: AskRecordBody):
     return _panggil_ask_worker('/record', body.model_dump(), timeout=15)
+
+
+@app.post('/ask/record_batch')
+def ask_record_batch(body: AskRecordBatchBody):
+    return _panggil_ask_worker('/record_batch', body.model_dump(), timeout=30)
 
 
 @app.post('/ask/sync_participants')

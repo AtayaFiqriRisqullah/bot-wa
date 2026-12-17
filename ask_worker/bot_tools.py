@@ -33,6 +33,11 @@ NAMA_TOOL_AMAN_OWNER = frozenset({
     'musik_pc',
 })
 
+NAMA_TOOL_ANALITIK_CHAT = frozenset({
+    'arsip_chat',
+    'analisis_game',
+})
+
 NAMA_TOOL_TERSTRUKTUR_BOT = frozenset({
     'keuangan_catat',
     'keuangan_laporan',
@@ -276,8 +281,119 @@ def deklarasi_tools_domain(is_owner=False, is_group=False, ada_konfirmasi_tertun
         },
     ]
 
+    props_arsip = {
+        'aksi': {
+            'type': 'string',
+            'enum': ['statistik', 'cari', 'hitung_pola'] if is_group else ['daftar_chat', 'statistik', 'cari', 'hitung_pola', 'impor_inbox'],
+            'description': (
+                'statistik=ringkas aktivitas & top pengirim; cari=tampilkan sampel pesan mentah (bagus untuk inspeksi format bot teman); '
+                'hitung_pola=hitung frekuensi eksak/streak/transisi Markov/Chi-Square untuk kata kunci atau extract_regex.'
+                + ('' if is_group else ' daftar_chat=lihat seluruh grup/arsip tersimpan; impor_inbox=impor massal file Export Chat WhatsApp (.txt) dari inbox.')
+            ),
+        },
+        'pengirim': {
+            'type': 'string',
+            'description': 'Filter opsional nama atau JID pengirim (mis. nama bot game teman).',
+        },
+        'kata_kunci': {
+            'type': 'string',
+            'description': 'Filter kata kunci/emoji opsional (mis. "roulette", "blackjack", "🔴").',
+        },
+        'extract_regex': {
+            'type': 'string',
+            'description': 'Opsional regex dengan capture group 1 untuk mengekstrak hasil unik di aksi hitung_pola/cari (mis. "Hasil:\\s*(Merah|Hitam|Hijau)").',
+        },
+        'dari_tanggal': {
+            'type': 'string',
+            'description': 'Filter awal tanggal ISO opsional (YYYY-MM-DD).',
+        },
+        'sampai_tanggal': {
+            'type': 'string',
+            'description': 'Filter akhir tanggal ISO opsional (YYYY-MM-DD).',
+        },
+        'batas_sampel': {
+            'type': 'integer',
+            'description': 'Jumlah sampel pesan yang ditampilkan pada aksi cari (default 15, maks 30).',
+        },
+    }
+    if not is_group:
+        props_arsip['chat_target'] = {
+            'type': 'string',
+            'description': 'Nama grup/arsip atau chat_id tujuan (lihat lewat aksi daftar_chat). Kosongkan untuk chat saat ini.',
+        }
+        props_arsip['filename'] = {
+            'type': 'string',
+            'description': 'Khusus aksi impor_inbox: nama file .txt Export Chat WhatsApp yang baru dikirim di inbox.',
+        }
+        props_arsip['nama_arsip'] = {
+            'type': 'string',
+            'description': 'Khusus aksi impor_inbox: nama label ramah untuk arsip grup yang diimpor (mis. "Grup Casino Teman").',
+        }
+
+    props_game = {
+        'game': {
+            'type': 'string',
+            'enum': ['roulette', 'blackjack', 'umum'],
+            'description': 'Jenis permainan yang dianalisis: roulette, blackjack, atau umum (dadu/coinflip/gacha/slot/kustom).',
+        },
+        'pengirim': {
+            'type': 'string',
+            'description': 'Filter opsional nama bot game teman agar pesan obrolan biasa tidak ikut terhitung.',
+        },
+        'dari_tanggal': {
+            'type': 'string',
+            'description': 'Filter awal tanggal ISO opsional (YYYY-MM-DD).',
+        },
+        'sampai_tanggal': {
+            'type': 'string',
+            'description': 'Filter akhir tanggal ISO opsional (YYYY-MM-DD).',
+        },
+        'batas_ronde': {
+            'type': 'integer',
+            'description': 'Maksimal pesan terbaru yang dipindai (default 50000).',
+        },
+        'custom_regex': {
+            'type': 'string',
+            'description': 'Opsional regex kustom (capture group 1) jika format bot teman unik dan parser bawaan tidak mendeteksinya.',
+        },
+    }
+    if not is_group:
+        props_game['chat_target'] = {
+            'type': 'string',
+            'description': 'Nama grup/arsip atau chat_id yang dianalisis (bisa dicek via arsip_chat aksi="daftar_chat").',
+        }
+
+    dekl_analitik = [
+        {
+            'name': 'arsip_chat',
+            'description': (
+                'Akses & olah arsip puluhan ribu pesan WhatsApp di SQLite secara deterministik & eksak (tanpa menebak): '
+                'lihat statistik chat, cari sampel pesan mentah bot teman, hitung pola/frekuensi/streak/Markov/Chi-Square.'
+                + (' (Terkunci khusus pada grup ini saja.)' if is_group else ' Di DM pribadi Owner juga bisa melihat daftar semua arsip grup & mengimpor file Export Chat WhatsApp (.txt) hingga 25 MB.')
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': props_arsip,
+                'required': ['aksi'],
+            },
+        },
+        {
+            'name': 'analisis_game',
+            'description': (
+                'Hitung statistik eksak & uji keadilan RNG (Chi-Square, Binomial Z-test, streak, hot/cold, transisi Markov, winrate per pemain) '
+                'dari ribuan hingga puluhan ribu pesan permainan bot WhatsApp (Roulette, Blackjack, Dadu, Coinflip, Slot, Gacha). '
+                'WAJIB panggil tool ini untuk pertanyaan statistik/peluang/fairness game agar angka 100% akurat.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': props_game,
+                'required': ['game'],
+            },
+        },
+    ]
+
     if is_group:
-        return dekl_aman
+        return dekl_aman + dekl_analitik
 
     dekl_privat = [
         {
@@ -525,7 +641,7 @@ def deklarasi_tools_domain(is_owner=False, is_group=False, ada_konfirmasi_tertun
             },
         })
 
-    return dekl_aman + dekl_privat
+    return dekl_aman + dekl_analitik + dekl_privat
 
 
 def kompilasi_tool_bot(nama_tool, args):

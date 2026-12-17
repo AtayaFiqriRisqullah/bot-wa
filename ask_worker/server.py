@@ -76,6 +76,15 @@ class RecordMessageBody(BaseModel):
     sender_name: str = ''
     phone: str = ''
     text: str = ''
+    chat_name: str = ''
+    ts: str = ''
+
+
+class RecordBatchBody(BaseModel):
+    chat_id: str
+    chat_name: str = ''
+    is_group: bool = True
+    messages: list[dict[str, Any]] = []
 
 
 class SyncParticipantsBody(BaseModel):
@@ -142,6 +151,8 @@ def health():
         'thinking_level': eng._thinking_level(),
         'timeout_detik': int(eng._timeout_total()),
         'rag_engine': 'fts5' if getattr(eng.db, 'fts5_aktif', False) else 'keyword_fallback',
+        'max_history_per_chat': eng.db.batas_arsip_per_chat(),
+        'total_archived_messages': eng.db.total_pesan_tersimpan(),
         'cooldown_models': eng.cooldown_model.status(),
         'circuit': eng.sirkuit.status(),
     }
@@ -157,8 +168,22 @@ def record_message(body: RecordMessageBody):
         body.sender_name,
         body.text,
         phone=body.phone,
+        chat_name=body.chat_name,
+        ts=body.ts,
     )
     return {'ok': True, 'unsummarized': belum}
+
+
+@app.post('/record_batch', dependencies=[Depends(_verifikasi_token)])
+def record_message_batch(body: RecordBatchBody):
+    eng = get_engine()
+    res = eng.rekam_pesan_batch(
+        body.chat_id,
+        body.messages,
+        chat_name=body.chat_name,
+        is_group=body.is_group,
+    )
+    return {'ok': True, **res}
 
 
 @app.post('/sync_participants', dependencies=[Depends(_verifikasi_token)])

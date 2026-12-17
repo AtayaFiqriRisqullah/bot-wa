@@ -36,13 +36,14 @@ from ask_worker.keamanan import (
     validasi_argumen_tool,
 )
 from ask_worker.bot_tools import (
+    NAMA_TOOL_ANALITIK_CHAT,
     NAMA_TOOL_PRIVAT_OWNER,
     NAMA_TOOL_TERSTRUKTUR_BOT,
     PERINTAH_AMAN_GRUP,
     deklarasi_tools_domain,
     kompilasi_tool_bot,
 )
-from ask_worker.memori_db import MemoriDB, sekarang_wib
+from ask_worker.memori_db import MemoriDB, _POLA_BARIS_EXPORT_WA, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
 from ask_worker.project_tools import (
     baca_file_project,
@@ -56,6 +57,13 @@ from ask_worker.providers import (
     daftar_provider_cadangan,
     kumpulkan_kunci_cadangan,
     panggil_openai_compatible,
+)
+from ask_worker.statistik_chat import (
+    analisis_game_arsip,
+    cari_sampel_arsip,
+    format_daftar_chat,
+    hitung_pola_arsip,
+    ringkas_statistik_arsip,
 )
 from ask_worker.web_tools import cari_web_ddg, fetch_url
 
@@ -72,14 +80,15 @@ _LEVEL_THINKING_SAH = ('low', 'medium', 'high', 'xhigh', 'default', 'auto', 'off
 _PERSONA_LAMA_PREFIX = 'Kamu adalah asisten AI cerdas yang ramah, tanggap, jujur, dan sedikit jenaka'
 _PERSONA_FAIRY_LAMA_PREFIX = 'Kamu adalah **Fairy** — AI serba guna Tipe III'
 
-MAKS_INBOX_BYTE = 15 * 1024 * 1024  # 15 MB
+MAKS_INBOX_BYTE = 25 * 1024 * 1024  # 25 MB (cukup untuk Export Chat WhatsApp .txt hingga ~100rb+ pesan)
 MAKS_FILE_INBOX = 3
 MAKS_URL_AUTO = 2
 MAKS_TOOL_SEARCH = 2
 MAKS_TOOL_FETCH = 2
 MAKS_TOOL_PROJECT = 3
 MAKS_TOOL_BOT = 4
-MAKS_LOOP_TOOL = 5
+MAKS_TOOL_ANALITIK = 4
+MAKS_LOOP_TOOL = 6
 MAKS_CHAT_SERENTAK = 2
 RETENSI_FILE_JAM = 24
 TTL_KONFIRMASI_AKSI = 300.0  # 5 menit
@@ -262,6 +271,8 @@ class AskEngine:
         self._chat_aktif = {}
         self._aksi_tertunda = {}
         self._pesan_diproses = {}
+        self._ringkas_terakhir = {}
+        self._inbox_terbaru = {}
         self._pastikan_persona_ada()
 
     def _klaim_msg_id(self, msg_id):
@@ -960,6 +971,9 @@ class AskEngine:
     # ------------------------------------------------------------------
     # Memori Grup & Ringkasan Otomatis
     # ------------------------------------------------------------------
+    def _summary_cooldown_detik(self):
+        return float(_baca_int_env('ASK_SUMMARY_COOLDOWN_DETIK', 300, 0, 7200))
+
     def ringkas_jika_perlu(self, chat_id, ambang=50, sisakan=15, tenggat=None):
         """Ringkas pesan grup yang menumpuk menjadi memori jangka panjang di SQLite."""
         antrean = self.db.ambil_pesan_belum_diringkas(chat_id, sisakan_terakhir=sisakan, batas=80)
@@ -1002,20 +1016,49 @@ class AskEngine:
         if ringkasan_baru:
             ringkasan_bersih = sanitasi_output_rahasia(ringkasan_baru, rahasia_ekstra=self._rahasia_semua_api())
             self.db.simpan_ringkasan(chat_id, ringkasan_bersih[:2500], antrean[-1]['id'])
+            with self._lock_chat:
+                self._ringkas_terakhir[chat_id] = time.monotonic()
             return True
         return False
 
-    def rekam_pesan_grup(self, chat_id, msg_id, sender_jid, sender_name, text, phone=''):
-        belum = self.db.rekam_pesan(chat_id, msg_id, sender_jid, sender_name, text, phone=phone)
+    def rekam_pesan_grup(self, chat_id, msg_id, sender_jid, sender_name, text, phone='', chat_name='', ts=''):
+        belum = self.db.rekam_pesan(
+            chat_id,
+            msg_id,
+            sender_jid,
+            sender_name,
+            text,
+            phone=phone,
+            chat_name=chat_name,
+            ts=ts,
+        )
         if belum >= 50:
-            # Ringkas batch besar secara otomatis saat pesan menumpuk
-            self.ringkas_jika_perlu(chat_id, ambang=50, sisakan=15)
+            # Cooldown per-chat setelah ringkasan pertama agar grup game ramai tidak menguras kuota LLM
+            cd = self._summary_cooldown_detik()
+            boleh_ringkas = True
+            if cd > 0:
+                with self._lock_chat:
+                    terakhir = self._ringkas_terakhir.get(chat_id)
+                if terakhir is not None and (time.monotonic() - terakhir) < cd:
+                    boleh_ringkas = False
+            if boleh_ringkas:
+                self.ringkas_jika_perlu(chat_id, ambang=50, sisakan=15)
         return belum
 
+    def rekam_pesan_batch(self, chat_id, daftar_pesan, chat_name='', is_group=None):
+        """Rekam batch riwayat pesan (mis. sinkronisasi Baileys history) tanpa memicu panggilan LLM."""
+        return self.db.rekam_pesan_batch(
+            chat_id,
+            daftar_pesan,
+            chat_name=chat_name,
+            is_group=is_group,
+            tandai_tersummarize=True,
+        )
+
     # ------------------------------------------------------------------
-    # Inbox files
+    # Inbox files & Analitik Arsip Chat / Game
     # ------------------------------------------------------------------
-    def _simpan_inbox_files(self, chat_id, req_id, inbox_files, nonce=None):
+    def _simpan_inbox_files(self, chat_id, req_id, inbox_files, nonce=None, izinkan_hint_impor=False):
         if not inbox_files:
             return [], []
         _prune_old_files(self.inbox_dir)
@@ -1043,18 +1086,34 @@ class AskEngine:
             with open(path_out, 'wb') as out_f:
                 out_f.write(raw)
 
-            meta_disimpan.append({
+            entri_meta = {
                 'filename': nama_aman,
                 'mime_type': mime,
                 'size': len(raw),
                 'path': path_out,
-            })
+            }
+            meta_disimpan.append(entri_meta)
+            with self._lock_chat:
+                hist_in = self._inbox_terbaru.setdefault(chat_id, [])
+                hist_in.insert(0, entri_meta)
+                del hist_in[10:]
 
             ext = os.path.splitext(nama_aman)[1].lower()
             if mime.startswith(('text/', 'application/json', 'application/csv')) or ext in ('.txt', '.md', '.csv', '.json', '.py', '.js', '.log'):
-                teks_file = raw.decode('utf-8', errors='replace')[:12000]
+                teks_penuh_sample = raw[:16000].decode('utf-8', errors='replace')
+                teks_file = teks_penuh_sample[:12000]
                 isi_inbox = bungkus_data_tak_dipercaya(f'INBOX_{nama_aman}', teks_file, nonce) if nonce else teks_file
-                parts_gemini.append({'text': f'[File Inbox: {nama_aman} ({mime})]\n{isi_inbox}'})
+                catatan_impor = ''
+                if izinkan_hint_impor and ext == '.txt':
+                    baris_awal = teks_penuh_sample.splitlines()[:10]
+                    mirip_wa = any(_POLA_BARIS_EXPORT_WA.match(b.rstrip('\r\n')) for b in baris_awal)
+                    if mirip_wa or len(raw) > 12000:
+                        catatan_impor = (
+                            f'\n[Catatan sistem: File penuh ({len(raw):,} byte) tersimpan di inbox dengan filename="{nama_aman}". '
+                            'Jika ini file Export Chat WhatsApp untuk diarsipkan atau dianalisis statistiknya, panggil tool '
+                            f'`arsip_chat(aksi="impor_inbox", filename="{nama_aman}", nama_arsip="<nama_grup>")` agar seluruh isi file diimpor penuh ke SQLite.]'
+                        )
+                parts_gemini.append({'text': f'[File Inbox: {nama_aman} ({mime})]\n{isi_inbox}{catatan_impor}'})
             elif mime.startswith(('image/', 'audio/', 'video/')) or mime == 'application/pdf':
                 parts_gemini.append({'text': f'[Lampiran Inbox: {nama_aman} ({mime})]'})
                 parts_gemini.append({'inline_data': {'mime_type': mime, 'data': b64}})
@@ -1062,6 +1121,213 @@ class AskEngine:
                 parts_gemini.append({'text': f'[Lampiran Inbox biner: {nama_aman} ({mime}, {len(raw)} byte)]'})
 
         return parts_gemini, meta_disimpan
+
+    def _cari_file_inbox_aman(self, chat_id, filename='', meta_inbox=None):
+        """Cari path file inbox secara aman di dalam self.inbox_dir/<chat_id> (anti path-traversal)."""
+        target = str(filename or '').strip()
+        if target and ('..' in target or '/' in target or '\\' in target):
+            raise ValueError('Nama file inbox tidak valid.')
+        root_real = os.path.realpath(os.path.abspath(self.inbox_dir))
+
+        def _valid_path(fp):
+            if not fp or not os.path.isfile(fp):
+                return None
+            real = os.path.realpath(os.path.abspath(fp))
+            try:
+                if os.path.commonpath([root_real, real]) != root_real:
+                    return None
+            except ValueError:
+                return None
+            return real
+
+        kandidat = list(meta_inbox or [])
+        with self._lock_chat:
+            kandidat.extend(self._inbox_terbaru.get(chat_id) or [])
+
+        t_low = target.lower()
+        for item in kandidat:
+            fn = str(item.get('filename') or '')
+            fp = _valid_path(item.get('path'))
+            if not fp:
+                continue
+            if not t_low:
+                if fn.lower().endswith('.txt'):
+                    return fp, fn
+            elif fn.lower() == t_low or os.path.basename(fp).lower().endswith(t_low):
+                return fp, fn
+
+        # Fallback pindai folder inbox chat ini di disk (tetap terkurung di self.inbox_dir)
+        chat_aman = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(chat_id or 'chat'))[:40]
+        dir_chat = os.path.join(self.inbox_dir, chat_aman)
+        if os.path.isdir(dir_chat):
+            berkas = []
+            for fn in os.listdir(dir_chat):
+                fp = _valid_path(os.path.join(dir_chat, fn))
+                if fp:
+                    try:
+                        berkas.append((os.path.getmtime(fp), fn, fp))
+                    except OSError:
+                        pass
+            berkas.sort(key=lambda x: -x[0])
+            for _, fn, fp in berkas:
+                if not t_low:
+                    if fn.lower().endswith('.txt'):
+                        return fp, fn
+                elif fn.lower() == t_low or fn.lower().endswith(f'_{t_low}') or t_low in fn.lower():
+                    return fp, fn
+        return None, ''
+
+    def _eksekusi_tool_analitik(self, nama_fn, args, *, chat_id, is_owner, is_group, meta_inbox=None):
+        """Eksekusi tool deterministik `arsip_chat` dan `analisis_game` dengan isolasi privasi DM vs Grup."""
+        if not is_owner:
+            raise PermissionError('Tool analitik arsip & statistik game hanya diizinkan untuk Owner.')
+        a = args or {}
+
+        if nama_fn == 'arsip_chat':
+            aksi = str(a.get('aksi') or 'statistik').strip().lower()
+            if is_group and aksi in ('daftar_chat', 'impor_inbox'):
+                raise PermissionError('Aksi daftar semua chat dan impor file arsip hanya boleh dijalankan di DM pribadi Owner demi privasi.')
+            if is_group and str(a.get('chat_target') or '').strip():
+                req_target = str(a.get('chat_target') or '').strip()
+                if req_target != chat_id:
+                    raise PermissionError('Di dalam grup, akses arsip terkunci khusus untuk grup ini saja (tidak boleh membaca chat lain).')
+
+            if aksi == 'daftar_chat':
+                return format_daftar_chat(self.db)
+
+            if aksi == 'impor_inbox':
+                fname = str(a.get('filename') or '').strip()
+                fpath, fn_asli = self._cari_file_inbox_aman(chat_id, filename=fname, meta_inbox=meta_inbox)
+                if not fpath:
+                    raise FileNotFoundError(
+                        'File Export Chat WhatsApp (.txt) tidak ditemukan di inbox. '
+                        'Kirim file .txt hasil Export Chat WhatsApp ke DM terlebih dahulu.'
+                    )
+                nama_arsip = str(a.get('nama_arsip') or '').strip()[:100]
+                if not nama_arsip:
+                    stem = os.path.splitext(fn_asli or os.path.basename(fpath))[0]
+                    nama_arsip = re.sub(r'^req_\d+_\d+_', '', stem).replace('_', ' ').strip() or 'Arsip Export WA'
+                target_req = str(a.get('chat_target') or '').strip()
+                if target_req:
+                    cid_exist, nm_exist = self.db.resolusi_chat_id(target_req)
+                    if cid_exist:
+                        target_import_cid = cid_exist
+                        nama_arsip = nm_exist or nama_arsip
+                    else:
+                        slug = re.sub(r'[^a-z0-9]+', '_', target_req.lower()).strip('_')[:40] or 'export'
+                        target_import_cid = f'import:{slug}'
+                else:
+                    slug = re.sub(r'[^a-z0-9]+', '_', nama_arsip.lower()).strip('_')[:40] or 'export'
+                    target_import_cid = f'import:{slug}'
+
+                hasil_imp = self.db.impor_export_wa_txt(fpath, target_import_cid, chat_name=nama_arsip)
+                return (
+                    f'Impor Export Chat WhatsApp selesai!\n'
+                    f'- Arsip: {nama_arsip} (`{target_import_cid}`)\n'
+                    f'- Pesan terbaca dari file: {hasil_imp["parsed"]:,}\n'
+                    f'- Pesan baru disimpan: {hasil_imp["inserted"]:,} (duplikat dilewati: {hasil_imp["skipped"]:,})\n'
+                    f'- Total arsip chat ini di SQLite: {hasil_imp["total_chat"]:,} pesan\n'
+                    f'- Selanjutnya kamu bisa memanggil `analisis_game(game="roulette"|"blackjack", chat_target="{target_import_cid}")` '
+                    f'atau `arsip_chat(aksi="statistik", chat_target="{target_import_cid}")`.'
+                )
+
+            target_cid, target_name = self._resolusi_target_analitik(
+                chat_id=chat_id,
+                is_group=is_group,
+                chat_target=str(a.get('chat_target') or '').strip(),
+                auto_pilih_grup_tunggal=False,
+            )
+            pengirim = str(a.get('pengirim') or '').strip()
+            kata_kunci = str(a.get('kata_kunci') or '').strip()
+            extract_regex = str(a.get('extract_regex') or '').strip()
+            dari_tgl = str(a.get('dari_tanggal') or '').strip()
+            sampai_tgl = str(a.get('sampai_tanggal') or '').strip()
+
+            if aksi == 'statistik':
+                return ringkas_statistik_arsip(
+                    self.db,
+                    target_cid,
+                    chat_name=target_name,
+                    pengirim=pengirim,
+                    dari_ts=dari_tgl,
+                    sampai_ts=sampai_tgl,
+                )
+            if aksi == 'cari':
+                return cari_sampel_arsip(
+                    self.db,
+                    target_cid,
+                    chat_name=target_name,
+                    kata_kunci=kata_kunci,
+                    regex=extract_regex,
+                    pengirim=pengirim,
+                    dari_ts=dari_tgl,
+                    sampai_ts=sampai_tgl,
+                    batas_sampel=a.get('batas_sampel', 15),
+                )
+            if aksi == 'hitung_pola':
+                return hitung_pola_arsip(
+                    self.db,
+                    target_cid,
+                    chat_name=target_name,
+                    kata_kunci=kata_kunci,
+                    extract_regex=extract_regex,
+                    pengirim=pengirim,
+                    dari_ts=dari_tgl,
+                    sampai_ts=sampai_tgl,
+                )
+            raise ValueError(f'Aksi arsip_chat tidak dikenal: {aksi}')
+
+        if nama_fn == 'analisis_game':
+            if is_group and str(a.get('chat_target') or '').strip():
+                req_target = str(a.get('chat_target') or '').strip()
+                if req_target != chat_id:
+                    raise PermissionError('Di dalam grup, analisis game hanya boleh membaca arsip grup ini saja.')
+            target_cid, target_name = self._resolusi_target_analitik(
+                chat_id=chat_id,
+                is_group=is_group,
+                chat_target=str(a.get('chat_target') or '').strip(),
+                auto_pilih_grup_tunggal=not is_group,
+            )
+            return analisis_game_arsip(
+                self.db,
+                target_cid,
+                game=str(a.get('game') or 'roulette'),
+                chat_name=target_name,
+                pengirim=str(a.get('pengirim') or '').strip(),
+                dari_ts=str(a.get('dari_tanggal') or '').strip(),
+                sampai_ts=str(a.get('sampai_tanggal') or '').strip(),
+                batas_ronde=a.get('batas_ronde', 50000),
+                custom_regex=str(a.get('custom_regex') or '').strip(),
+            )
+
+        raise ValueError(f'Tool analitik tidak dikenal: {nama_fn}')
+
+    def _resolusi_target_analitik(self, *, chat_id, is_group, chat_target='', auto_pilih_grup_tunggal=False):
+        if is_group:
+            # Kunci keras ke grup saat ini saja
+            for item in self.db.daftar_chat_tersimpan(limit=50):
+                if item['chat_id'] == chat_id:
+                    return chat_id, item.get('chat_name') or ''
+            return chat_id, ''
+
+        if chat_target:
+            cid, nm = self.db.resolusi_chat_id(chat_target)
+            if not cid:
+                daftar = format_daftar_chat(self.db, limit=10)
+                raise ValueError(f'Arsip chat "{chat_target}" tidak ditemukan.\n{daftar}')
+            return cid, nm
+
+        if auto_pilih_grup_tunggal:
+            semua = self.db.daftar_chat_tersimpan(limit=30)
+            grup_arsip = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
+            if len(grup_arsip) == 1:
+                return grup_arsip[0]['chat_id'], grup_arsip[0].get('chat_name') or ''
+            if len(grup_arsip) > 1:
+                daftar = format_daftar_chat(self.db, limit=10)
+                raise ValueError(
+                    'Ada lebih dari satu arsip grup tersimpan. Tentukan `chat_target` yang ingin dianalisis:\n' + daftar
+                )
+        return chat_id, ''
 
     # ------------------------------------------------------------------
     # Eksekusi /ask + Tool Calling + Gerbang Persetujuan Owner
@@ -1330,7 +1596,13 @@ class AskEngine:
             # Ringkas memori jika pesan belum diringkas menumpuk cukup banyak (grup maupun DM panjang)
             self.ringkas_jika_perlu(chat_id, ambang=25 if is_group else 30, sisakan=15, tenggat=tenggat_total)
 
-            parts_inbox, meta_inbox = self._simpan_inbox_files(chat_id, req_id, inbox_files, nonce=nonce)
+            parts_inbox, meta_inbox = self._simpan_inbox_files(
+                chat_id,
+                req_id,
+                inbox_files,
+                nonce=nonce,
+                izinkan_hint_impor=bool(is_owner and not is_group),
+            )
             inbox_refs = [
                 {'filename': m['filename'], 'mime_type': m['mime_type'], 'path': m['path']}
                 for m in meta_inbox
@@ -1441,6 +1713,7 @@ class AskEngine:
             hitung_fetch = 0
             hitung_project = 0
             hitung_bot = 0
+            hitung_analitik = 0
 
             for _ in range(MAKS_LOOP_TOOL):
                 sisa_loop = tenggat_total - time.monotonic()
@@ -1721,6 +1994,28 @@ class AskEngine:
                                         }
                                     except Exception as e:
                                         hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
+                    elif nama_fn in NAMA_TOOL_ANALITIK_CHAT:
+                        if not is_owner:
+                            hasil_tool = {'error': 'Tool analitik arsip & statistik game hanya diizinkan untuk Owner.'}
+                        elif hitung_analitik >= MAKS_TOOL_ANALITIK:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_ANALITIK} pemanggilan tool analitik per permintaan tercapai.'}
+                        else:
+                            hitung_analitik += 1
+                            try:
+                                teks_an = self._eksekusi_tool_analitik(
+                                    nama_fn,
+                                    args,
+                                    chat_id=chat_id,
+                                    is_owner=True,
+                                    is_group=is_group,
+                                    meta_inbox=meta_inbox,
+                                )
+                                teks_an = sanitasi_output_rahasia(teks_an, rahasia_ekstra=rahasia_api)
+                                hasil_tool = {
+                                    'result': bungkus_data_tak_dipercaya('HASIL_ANALITIK', teks_an, nonce)
+                                }
+                            except Exception as e:
+                                hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
                     else:
                         hasil_tool = {'error': f'Tool tidak dikenal: {nama_fn}'}
 

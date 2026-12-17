@@ -44,10 +44,11 @@ const API_URL = (process.env.API_URL || 'http://127.0.0.1:8000').replace(/\/+$/,
 const INTERVAL_PENGINGAT_MS = Math.max(15, parseInt(process.env.INTERVAL_PENGINGAT_DETIK || '60', 10) || 60) * 1000;
 const MODE_TERBUKA = ['1', 'true', 'yes', 'on'].includes((process.env.MODE_TERBUKA || '').trim().toLowerCase());
 const ASK_AKTIF = !['0', 'false', 'no', 'off'].includes((process.env.ASK_AKTIF || 'true').trim().toLowerCase());
+const ASK_SYNC_HISTORY = !['0', 'false', 'no', 'off'].includes((process.env.ASK_SYNC_HISTORY || 'true').trim().toLowerCase());
 const ASK_TIMEOUT_DETIK = Math.max(15, Math.min(180, parseInt(process.env.ASK_TIMEOUT_DETIK || '75', 10) || 75));
 const ASK_TIMEOUT_MS = (ASK_TIMEOUT_DETIK + 20) * 1000;
 const MAKS_MEDIA_BYTE = 10 * 1024 * 1024; // 10 MB
-const MAKS_MEDIA_ASK_BYTE = 15 * 1024 * 1024; // 15 MB untuk lampiran inbox /ask
+const MAKS_MEDIA_ASK_BYTE = 25 * 1024 * 1024; // 25 MB untuk lampiran inbox /ask (termasuk Export Chat WA .txt)
 
 function normalisasiNomor(teks) {
     if (!teks) return '';
@@ -308,34 +309,94 @@ function klasifikasiPerintahSlash(teks) {
     return 'owner_slash';
 }
 
+function ambilTeksDariIsi(isiPesan) {
+    if (!isiPesan || typeof isiPesan !== 'object') return '';
+    const dasar =
+        isiPesan.conversation ||
+        isiPesan.extendedTextMessage?.text ||
+        isiPesan.imageMessage?.caption ||
+        isiPesan.documentMessage?.caption ||
+        isiPesan.videoMessage?.caption ||
+        '';
+    if (dasar && String(dasar).trim()) {
+        return String(dasar).trim();
+    }
+
+    // Format khusus yang sering dipakai bot game WhatsApp (buttons, template, list, interactive)
+    const bagian = [];
+    if (isiPesan.buttonsMessage) {
+        bagian.push(isiPesan.buttonsMessage.contentText, isiPesan.buttonsMessage.footerText);
+    } else if (isiPesan.templateMessage) {
+        const tpl =
+            isiPesan.templateMessage.hydratedTemplate ||
+            isiPesan.templateMessage.hydratedFourRowTemplate ||
+            {};
+        bagian.push(tpl.hydratedTitleText, tpl.hydratedContentText, tpl.hydratedFooterText);
+    } else if (isiPesan.listMessage) {
+        bagian.push(isiPesan.listMessage.title, isiPesan.listMessage.description, isiPesan.listMessage.footerText);
+    } else if (isiPesan.interactiveMessage) {
+        bagian.push(
+            isiPesan.interactiveMessage.header?.title,
+            isiPesan.interactiveMessage.body?.text,
+            isiPesan.interactiveMessage.footer?.text
+        );
+    } else if (isiPesan.buttonsResponseMessage) {
+        bagian.push(isiPesan.buttonsResponseMessage.selectedDisplayText);
+    } else if (isiPesan.listResponseMessage) {
+        bagian.push(isiPesan.listResponseMessage.title, isiPesan.listResponseMessage.description);
+    } else if (isiPesan.templateButtonReplyMessage) {
+        bagian.push(isiPesan.templateButtonReplyMessage.selectedDisplayText);
+    }
+    return bagian.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()).join('\n').trim();
+}
+
+function konversiTimestampKeWibIso(tsRaw) {
+    if (tsRaw === undefined || tsRaw === null) return '';
+    let sec = 0;
+    if (typeof tsRaw === 'number') {
+        sec = tsRaw;
+    } else if (typeof tsRaw === 'bigint') {
+        sec = Number(tsRaw);
+    } else if (typeof tsRaw === 'string') {
+        sec = parseInt(tsRaw, 10) || 0;
+    } else if (typeof tsRaw === 'object') {
+        if (typeof tsRaw.toNumber === 'function') {
+            sec = tsRaw.toNumber();
+        } else if (typeof tsRaw.low === 'number') {
+            sec = tsRaw.low;
+        }
+    }
+    if (!Number.isFinite(sec) || sec <= 0) return '';
+    if (sec > 1e12) sec = Math.floor(sec / 1000);
+    const d = new Date((sec + 7 * 3600) * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return (
+        `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}` +
+        `T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}+07:00`
+    );
+}
+
 function ambilTeksDariQuoted(quotedMessage) {
     const inner = bukaIsiPesan(quotedMessage);
     if (!inner) return '';
-    return (
-        inner.conversation ||
-        inner.extendedTextMessage?.text ||
-        inner.imageMessage?.caption ||
-        inner.documentMessage?.caption ||
-        inner.videoMessage?.caption ||
-        ''
-    ).trim();
+    return ambilTeksDariIsi(inner);
 }
 
 function ambilInfoPesan(isiPesan) {
-    const teks = (
-        isiPesan?.conversation ||
-        isiPesan?.extendedTextMessage?.text ||
-        isiPesan?.imageMessage?.caption ||
-        isiPesan?.documentMessage?.caption ||
-        isiPesan?.videoMessage?.caption ||
-        ''
-    ).trim();
+    const teks = ambilTeksDariIsi(isiPesan);
     const contextInfo =
         isiPesan?.extendedTextMessage?.contextInfo ||
         isiPesan?.imageMessage?.contextInfo ||
         isiPesan?.documentMessage?.contextInfo ||
         isiPesan?.audioMessage?.contextInfo ||
         isiPesan?.videoMessage?.contextInfo ||
+        isiPesan?.buttonsMessage?.contextInfo ||
+        isiPesan?.templateMessage?.contextInfo ||
+        isiPesan?.listMessage?.contextInfo ||
+        isiPesan?.interactiveMessage?.contextInfo ||
+        isiPesan?.buttonsResponseMessage?.contextInfo ||
+        isiPesan?.listResponseMessage?.contextInfo ||
         null;
     const quotedText = ambilTeksDariQuoted(contextInfo?.quotedMessage);
     return { teks, contextInfo, quotedText };
@@ -412,16 +473,30 @@ async function ambilPesertaGrup(sock, groupJid) {
             display_name: p.notify || p.name || '',
             push_name: ''
         }));
+        const subject = String(meta?.subject || '').trim();
         if (!cacheMetadataGrup.has(groupJid) && cacheMetadataGrup.size >= CACHE_METADATA_GRUP_MAX) {
             const kunciTerlama = cacheMetadataGrup.keys().next().value;
             if (kunciTerlama !== undefined) cacheMetadataGrup.delete(kunciTerlama);
         }
-        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), peserta });
+        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), peserta, subject });
         return peserta;
     } catch (err) {
         console.warn('[Ask] Gagal memuat metadata grup:', err.message);
         return cached ? cached.peserta : [];
     }
+}
+
+function ambilNamaGrupCache(sock, groupJid) {
+    if (!groupJid || !groupJid.endsWith('@g.us')) return '';
+    const cached = cacheMetadataGrup.get(groupJid);
+    if (cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
+        return cached.subject || '';
+    }
+    // Muat metadata grup secara malas di latar belakang tanpa memblokir socket
+    if (sock && typeof sock.groupMetadata === 'function') {
+        ambilPesertaGrup(sock, groupJid).catch(() => {});
+    }
+    return cached?.subject || '';
 }
 
 async function fetchDenganTimeout(url, opsi = {}, timeoutMs = 30000) {
@@ -631,6 +706,7 @@ function tutupSocketLama(sockLama) {
         sockLama.ev.removeAllListeners('connection.update');
         sockLama.ev.removeAllListeners('creds.update');
         sockLama.ev.removeAllListeners('messages.upsert');
+        sockLama.ev.removeAllListeners('messaging-history.set');
     } catch (_) {}
     try {
         if (typeof sockLama.end === 'function') {
@@ -737,6 +813,62 @@ async function connectToWhatsApp() {
             saveCreds();
         });
 
+        sock.ev.on('messaging-history.set', ({ chats = [], messages: histMessages = [] }) => {
+            if (sock !== sockAktif || !ASK_AKTIF || !ASK_SYNC_HISTORY) return;
+            const petaNamaGrup = new Map();
+            for (const c of chats || []) {
+                const cid = c?.id || '';
+                const nama = String(c?.name || c?.subject || '').trim();
+                if (cid.endsWith('@g.us') && nama) {
+                    petaNamaGrup.set(cid, nama);
+                }
+            }
+            const perGrup = new Map();
+            for (const hmsg of histMessages || []) {
+                const cid = hmsg?.key?.remoteJid || '';
+                if (!cid || !cid.endsWith('@g.us')) continue;
+                const inner = bukaIsiPesan(hmsg.message);
+                if (!inner) continue;
+                const teksHist = ambilTeksDariIsi(inner);
+                if (!teksHist) continue;
+                const sJid = hmsg.key?.participant || hmsg.key?.participantAlt || '';
+                const sName = hmsg.pushName || normalisasiNomor(hmsg.key?.participantAlt || sJid) || 'Anggota';
+                if (!perGrup.has(cid)) perGrup.set(cid, []);
+                perGrup.get(cid).push({
+                    msg_id: hmsg.key?.id || '',
+                    sender_jid: sJid,
+                    sender_name: sName,
+                    text: teksHist,
+                    ts: konversiTimestampKeWibIso(hmsg.messageTimestamp)
+                });
+            }
+            if (!perGrup.size) return;
+            (async () => {
+                let totalMasuk = 0;
+                for (const [cid, listPesan] of perGrup.entries()) {
+                    const namaG = petaNamaGrup.get(cid) || ambilNamaGrupCache(sock, cid);
+                    for (let i = 0; i < listPesan.length; i += 300) {
+                        const chunk = listPesan.slice(i, i + 300);
+                        try {
+                            const resB = await postApiJson('/ask/record_batch', {
+                                chat_id: cid,
+                                chat_name: namaG,
+                                is_group: true,
+                                messages: chunk
+                            }, 30000);
+                            totalMasuk += Number(resB?.inserted || 0);
+                        } catch (errB) {
+                            console.warn(`[Ask History] Gagal sinkron batch ${cid}:`, errB.message);
+                            break;
+                        }
+                    }
+                }
+                if (totalMasuk > 0) {
+                    console.log(`📚 [Ask History] Tersinkron ${totalMasuk} pesan baru dari ${perGrup.size} grup ke arsip SQLite.`);
+                }
+            })().catch(() => {});
+        });
+
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (sock !== sockAktif) return;
             if (type !== 'notify') return;
@@ -772,15 +904,18 @@ async function connectToWhatsApp() {
             const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
 
             if (ASK_AKTIF) {
-                // Rekam seluruh chat grup ke memori SQLite tanpa memblokir socket
+                // Rekam seluruh chat grup ke memori SQLite tanpa memblokir socket (termasuk output bot game)
                 if (isGroup && teks) {
+                    const chatName = ambilNamaGrupCache(sock, from);
                     postApiJson('/ask/record', {
                         chat_id: from,
                         msg_id: msg.key.id || '',
                         sender_jid: senderJid,
                         sender_name: senderName,
                         phone: senderPhone,
-                        text: teks
+                        text: teks,
+                        chat_name: chatName,
+                        ts: konversiTimestampKeWibIso(msg.messageTimestamp)
                     }, 10000).catch((err) => {
                         console.warn('[Ask Record]', err.message);
                     });
@@ -889,7 +1024,7 @@ async function connectToWhatsApp() {
                                 { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
                             );
                             if (buffer.length > MAKS_MEDIA_ASK_BYTE) {
-                                await sock.sendMessage(from, { text: '⚠️ Ukuran file inbox terlalu besar (maksimal 15 MB).' }, { quoted: msg });
+                                await sock.sendMessage(from, { text: '⚠️ Ukuran file inbox terlalu besar (maksimal 25 MB).' }, { quoted: msg });
                                 return;
                             }
                             const defaultName = isiPesan.imageMessage
@@ -1240,6 +1375,8 @@ module.exports = {
     klasifikasiPerintahSlash,
     sudahDiprosesPesan,
     siapkanMentionTeks,
+    ambilTeksDariIsi,
+    konversiTimestampKeWibIso,
     ambilInfoPesan,
     bukaIsiPesan
 };

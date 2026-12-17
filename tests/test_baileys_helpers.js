@@ -34,6 +34,8 @@ const {
     klasifikasiPerintahSlash,
     sudahDiprosesPesan,
     siapkanMentionTeks,
+    ambilTeksDariIsi,
+    konversiTimestampKeWibIso,
     ambilInfoPesan,
     bukaIsiPesan
 } = require('../bot-baileys/index');
@@ -185,5 +187,43 @@ assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), false);
 assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), true);
 assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_2', jejakDup), false);
 assert.strictEqual(sudahDiprosesPesan('', jejakDup), false);
+
+// 10. Ekstraksi teks format bot game WA (buttons, template, list, interactive) & konversi timestamp WIB
+assert.strictEqual(
+    ambilInfoPesan({
+        buttonsMessage: { contentText: '🎡 Roulette Hasil: 🔴 17', footerText: 'BotCasino' }
+    }).teks,
+    '🎡 Roulette Hasil: 🔴 17\nBotCasino'
+);
+assert.strictEqual(
+    ambilTeksDariIsi({
+        templateMessage: {
+            hydratedTemplate: {
+                hydratedTitleText: '🃏 BLACKJACK',
+                hydratedContentText: 'Hasil: Menang!',
+                hydratedFooterText: 'Saldo +500'
+            }
+        }
+    }),
+    '🃏 BLACKJACK\nHasil: Menang!\nSaldo +500'
+);
+assert.strictEqual(
+    ambilTeksDariIsi({
+        listMessage: { title: 'Menu Casino', description: 'Pilih permainan', footerText: 'Bot' }
+    }),
+    'Menu Casino\nPilih permainan\nBot'
+);
+assert.strictEqual(
+    ambilTeksDariIsi({
+        interactiveMessage: {
+            header: { title: 'Roulette' },
+            body: { text: 'Landed on ⚫ 8 Black' },
+            footer: { text: 'Spin lagi' }
+        }
+    }),
+    'Roulette\nLanded on ⚫ 8 Black\nSpin lagi'
+);
+assert.strictEqual(konversiTimestampKeWibIso(1765774800), '2025-12-15T12:00:00+07:00');
+assert.strictEqual(konversiTimestampKeWibIso({ low: 1765774800, high: 0 }), '2025-12-15T12:00:00+07:00');
 
 console.log('ALL BAILEYS HELPER TESTS PASSED');

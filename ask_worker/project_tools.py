@@ -191,12 +191,13 @@ def ringkasan_fitur_bot(is_owner=False, is_group=False):
     if is_group:
         return (
             '=== FUNGSI YANG TERSEDIA UNTUK OWNER DI GRUP CHAT ===\n'
-            '- Kamu sedang berada di *GRUP CHAT* bersama orang lain. Demi privasi, fungsi privat Owner (keuangan, saldo, Gmail bank, catatan, jadwal/tugas pribadi, dan file kode project) DINONAKTIFKAN di grup.\n'
+            '- Kamu sedang berada di *GRUP CHAT* bersama orang lain. Demi privasi, fungsi privat Owner (keuangan, saldo, Gmail bank, catatan, jadwal/tugas pribadi, arsip chat lain, dan file kode project) DINONAKTIFKAN di grup.\n'
             '- Tool yang boleh kamu jalankan di grup untuk Owner:\n'
             '  - `cuaca`: cek prakiraan cuaca (kosongkan `lokasi` untuk lokasi bawaan) atau ubah lokasi bawaan.\n'
             '  - `musik_pc`: kontrol lagu di PC Owner (`play`, `pause`, `stop`, `next`, `prev`, `status`).\n'
+            '  - `arsip_chat` & `analisis_game`: analisis statistik arsip puluhan ribu pesan *khusus grup ini saja* (aktivitas, sampel format bot teman, pola regex/Markov, serta analisis eksak Roulette, Blackjack, dadu, coinflip, slot, gacha + uji keadilan RNG).\n'
             '  - `web_search`, `fetch_url`, `create_outbox_file`.\n'
-            '- Jika Owner meminta cek saldo, catat transaksi, Gmail bank, catatan, tugas pribadi, atau baca kode project di dalam grup, ingatkan dengan santai agar memintanya di DM pribadi supaya data pribadinya tidak bocor ke grup.'
+            '- Jika Owner meminta cek saldo, catat transaksi, Gmail bank, catatan, tugas pribadi, arsip grup lain, atau baca kode project di dalam grup, ingatkan dengan santai agar memintanya di DM pribadi supaya data pribadinya tidak bocor ke grup.'
         )
 
     return (
@@ -212,9 +213,14 @@ def ringkasan_fitur_bot(is_owner=False, is_group=False):
         '3. Cuaca & Musik PC (`cuaca`, `musik_pc`):\n'
         '   - `cuaca`: untuk cuaca hari ini/besok/lusa di lokasi bawaan, KOSONGKAN `lokasi` (jangan isi `"besok"`). Hanya isi `lokasi` jika Owner menyebut kota/wilayah tertentu.\n'
         '   - `musik_pc`: putar lagu (`play`), `pause`, `stop`, `next`, `prev`, `status`.\n'
-        '4. Web, File & Kode Project (`web_search`, `fetch_url`, `create_outbox_file`, `list_project_files`, `search_project_files`, `read_project_file`).\n'
-        '5. Media Masuk (Foto & Voice Note di DM Owner):\n'
+        '4. Arsip Puluhan Ribu Chat & Statistik Game (`arsip_chat`, `analisis_game`):\n'
+        '   - `arsip_chat`: lihat daftar semua arsip grup (`daftar_chat`), impor massal file Export Chat WhatsApp `.txt` hingga 25 MB (`impor_inbox`), statistik aktivitas (`statistik`), intip sampel format teks bot teman (`cari`), atau hitung pola eksak + transisi Markov + Chi-Square dengan `extract_regex` (`hitung_pola`).\n'
+        '   - `analisis_game`: hitung statistik eksak Roulette (warna, ganjil/genap, rendah/tinggi, dozen, hot/cold, streak, Markov, Chi-Square), Blackjack (win/lose/push, natural BJ, bust, skor dealer/player, per-pemain, Binomial Z-test), dan game umum (dadu/coinflip/gacha/slot/kustom).\n'
+        '   - Jika parser bawaan menemukan 0 ronde karena format bot teman unik, panggil `arsip_chat(aksi="cari")` untuk melihat teks mentah bot tersebut lalu pakai `custom_regex` atau `arsip_chat(aksi="hitung_pola", extract_regex=...)`.\n'
+        '5. Web, File & Kode Project (`web_search`, `fetch_url`, `create_outbox_file`, `list_project_files`, `search_project_files`, `read_project_file`).\n'
+        '6. Media Masuk (Foto, Voice Note & File Export di DM Owner):\n'
         '   - Jika Owner mengirim foto struk belanja/bukti transaksi (tanpa caption tanya non-keuangan), baca item, nominal total, dan metode bayarnya lalu catat lewat `keuangan_catat` (jika nominal/metode tidak jelas, tanyakan singkat). Jika bukan struk (screenshot/meme/soal), bahas sesuai isi gambar.\n'
         '   - Jika Owner mengirim voice note (audio), dengarkan langsung isinya dan jalankan tool yang diminta (atau jawab obrolannya secara natural).\n'
-        '6. Kontrol Admin Sistem (ditangani langsung di chat, bukan lewat tool): `/bantuan`, `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju`, `/tolak`, dan `! <pertanyaan>` untuk mode mendalam (Gemini 4 Hydrogen/Neon).'
+        '   - Jika Owner mengirim file `.txt` Export Chat WhatsApp untuk analisis, langsung impor ke SQLite via `arsip_chat(aksi="impor_inbox")` lalu jalankan analisis yang diminta.\n'
+        '7. Kontrol Admin Sistem (ditangani langsung di chat, bukan lewat tool): `/bantuan`, `/ask on|off [all]`, `/clear [n]`, `/persona [set|reset]`, `/setuju`, `/tolak`, dan `! <pertanyaan>` untuk mode mendalam (Gemini 4 Hydrogen/Neon).'
     )
