@@ -17,6 +17,7 @@ gmail_credentials.json
 gmail_token.json
 gmail_sync.json
 data/
+bot-baileys/.owner_lids.json
 ask_worker/.env
 ask_worker/memori.db*
 ask_worker/inbox/

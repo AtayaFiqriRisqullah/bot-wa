@@ -47,14 +47,15 @@ const SYNC_HISTORY = !['0', 'false', 'no', 'off'].includes(
     (process.env.SYNC_HISTORY || process.env.ASK_SYNC_HISTORY || 'true').trim().toLowerCase()
 );
 const MAKS_DOKUMEN_TXT_BYTE = 25 * 1024 * 1024; // 25 MB untuk Export Chat WA (.txt)
+const OWNER_LIDS_FILE = path.resolve(__dirname, '.owner_lids.json');
 
-// Daftar perintah klasik bot yang aman dijalankan Owner di grup mana pun (anti-tabrakan dengan bot game lain)
+// Perintah klasik bot yang langsung jalan di grup mana pun (anti-bentrok /saldo & /menu bot teman)
 const PERINTAH_GRUP_AMAN = new Set([
     '/bantuan', '/cuaca', '/weather',
     '/play', '/pause', '/stop', '/next', '/skip', '/prev', '/lagu', '/musik', '/music'
 ]);
 
-// Daftar lengkap perintah klasik bot (juga diizinkan di grup yang masuk WHITELIST_GRUP)
+// Daftar lengkap perintah klasik bot (langsung di DM / WHITELIST_GRUP, atau lewat `/bot ...` di grup mana pun)
 const PERINTAH_KLASIK_BOT = new Set([
     '/out', '/qris', '/in', '/masuk', '/transfer', '/tf', '/tarik', '/topup',
     '/saldo', '/rekap', '/grafik', '/chart', '/cari_transaksi', '/caritransaksi', '/transaksi',
@@ -77,6 +78,29 @@ function normalisasiNomor(teks) {
     return digit;
 }
 
+function normalisasiLid(jid) {
+    if (!jid || !String(jid).endsWith('@lid')) return '';
+    const base = String(jid).split('@')[0].split(':')[0].trim();
+    return base ? `${base}@lid` : '';
+}
+
+function muatOwnerLidsTersimpan() {
+    try {
+        if (!fs.existsSync(OWNER_LIDS_FILE)) return [];
+        const data = JSON.parse(fs.readFileSync(OWNER_LIDS_FILE, 'utf8'));
+        return Array.isArray(data) ? data.map(normalisasiLid).filter(Boolean) : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function simpanOwnerLids(lidSet) {
+    try {
+        const arr = Array.from(lidSet).map(normalisasiLid).filter(Boolean);
+        fs.writeFileSync(OWNER_LIDS_FILE, JSON.stringify(arr, null, 2), 'utf8');
+    } catch (_) {}
+}
+
 function muatWhitelist() {
     const nomorSet = new Set();
     const jidLangsungSet = new Set();
@@ -88,7 +112,8 @@ function muatWhitelist() {
         if (entri.endsWith('@g.us')) {
             grupSet.add(entri);
         } else if (entri.endsWith('@lid')) {
-            jidLangsungSet.add(entri);
+            const lidNorm = normalisasiLid(entri);
+            if (lidNorm) jidLangsungSet.add(lidNorm);
         } else {
             const norm = normalisasiNomor(entri);
             if (norm) {
@@ -96,6 +121,10 @@ function muatWhitelist() {
                 if (!nomorUtama) nomorUtama = norm;
             }
         }
+    }
+
+    for (const lid of muatOwnerLidsTersimpan()) {
+        jidLangsungSet.add(lid);
     }
 
     const rawGrup = (process.env.WHITELIST_GRUP || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -131,11 +160,36 @@ function apakahOwner(msg, whitelist = WHITELIST) {
     if (!remoteJid || remoteJid === 'status@broadcast') return false;
     if (whitelist.nomorSet.size === 0 && whitelist.jidLangsungSet.size === 0) return false;
     const kandidat = remoteJid.endsWith('@g.us')
-        ? [msg.key.participant, msg.key.participantAlt].filter(Boolean)
+        ? [msg.key.participant, msg.key.participantAlt, msg.key.participantPn, msg.participant].filter(Boolean)
         : [remoteJid, msg.key.remoteJidAlt].filter(Boolean);
-    return kandidat.some((jid) =>
-        whitelist.jidLangsungSet.has(jid) || whitelist.nomorSet.has(normalisasiNomor(jid))
-    );
+    return kandidat.some((jid) => {
+        const lidNorm = normalisasiLid(jid);
+        return (
+            whitelist.jidLangsungSet.has(jid) ||
+            (lidNorm && whitelist.jidLangsungSet.has(lidNorm)) ||
+            whitelist.nomorSet.has(normalisasiNomor(jid))
+        );
+    });
+}
+
+function pelajariLidOwner(msg, whitelist = WHITELIST, simpanKeDisk = true) {
+    if (!apakahOwner(msg, whitelist)) return false;
+    const remoteJid = msg?.key?.remoteJid || '';
+    const kandidat = remoteJid.endsWith('@g.us')
+        ? [msg.key.participant, msg.key.participantAlt, msg.participant].filter(Boolean)
+        : [remoteJid, msg.key.remoteJidAlt].filter(Boolean);
+    let berubah = false;
+    for (const jid of kandidat) {
+        const lidNorm = normalisasiLid(jid);
+        if (lidNorm && !whitelist.jidLangsungSet.has(lidNorm)) {
+            whitelist.jidLangsungSet.add(lidNorm);
+            berubah = true;
+        }
+    }
+    if (berubah && simpanKeDisk) {
+        simpanOwnerLids(whitelist.jidLangsungSet);
+    }
+    return berubah;
 }
 
 function apakahDiizinkan(msg) {
@@ -152,16 +206,10 @@ function apakahDiizinkan(msg) {
     if (remoteJid.endsWith('@g.us')) {
         if (!WHITELIST.grupSet.has(remoteJid)) return false;
         if (WHITELIST.nomorSet.size === 0 && WHITELIST.jidLangsungSet.size === 0) return true;
-        const kandidatPengirim = [msg.key.participant, msg.key.participantAlt].filter(Boolean);
-        return kandidatPengirim.some((jid) =>
-            WHITELIST.jidLangsungSet.has(jid) || WHITELIST.nomorSet.has(normalisasiNomor(jid))
-        );
+        return apakahOwner(msg, WHITELIST);
     }
 
-    const kandidat = [remoteJid, msg.key.remoteJidAlt].filter(Boolean);
-    return kandidat.some((jid) =>
-        WHITELIST.jidLangsungSet.has(jid) || WHITELIST.nomorSet.has(normalisasiNomor(jid))
-    );
+    return apakahOwner(msg, WHITELIST);
 }
 
 function bukaIsiPesan(message) {
@@ -241,11 +289,25 @@ function deteksiBalasanKontekstual(teks, quotedText, isOwner) {
     return null;
 }
 
+function ekstrakPerintahBotPrefix(teks) {
+    const m = String(teks || '').trim().match(/^\/bot(?:@\S+)?\s+([\s\S]+)$/i);
+    if (!m) return '';
+    const isi = m[1].trim();
+    if (!isi) return '';
+    if (isi.startsWith('/')) return isi;
+    const kataPertama = isi.split(/\s+/, 1)[0].toLowerCase();
+    if (PERINTAH_KLASIK_BOT.has(`/${kataPertama}`)) {
+        return `/${isi}`;
+    }
+    return isi;
+}
+
 function klasifikasiPerintahSlash(teks) {
     const bersih = String(teks || '').trim();
     if (!bersih.startsWith('/')) return null;
     if (/^\/(?:bantuan|help|menu)(?:@\S+)?$/i.test(bersih)) return 'bantuan';
-    if (/^\/(?:game|stopgame)(?:@\S+)?(?:\s|$)/i.test(bersih)) return 'game_local';
+    if (/^\/(?:gm|game|auto|stopgame|stopauto)(?:@\S+)?(?:\s|$)/i.test(bersih)) return 'game_local';
+    if (/^\/bot(?:@\S+)?(?:\s|$)/i.test(bersih)) return 'bot_prefix';
     const token = bersih.split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase();
     if (PERINTAH_KLASIK_BOT.has(token)) return 'owner_slash';
     return 'unknown_slash';
@@ -351,23 +413,57 @@ function ambilInfoPesan(isiPesan) {
     return { teks, contextInfo, quotedText };
 }
 
-async function muatNamaGrup(sock, groupJid) {
-    if (!groupJid || !groupJid.endsWith('@g.us')) return '';
+async function muatInfoGrup(sock, groupJid, paksa = false) {
+    if (!groupJid || !groupJid.endsWith('@g.us')) return { subject: '', participants: [] };
     const cached = cacheMetadataGrup.get(groupJid);
-    if (cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
-        return cached.subject;
+    if (!paksa && cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
+        return cached;
     }
     try {
         const meta = await sock.groupMetadata(groupJid);
         const subject = String(meta?.subject || '').trim();
+        const participants = [];
+        let ownerLidBerubah = false;
+
+        for (const p of meta?.participants || []) {
+            const jid = String(p?.id || '');
+            const lidField = String(p?.lid || '');
+            const phone = normalisasiNomor(p?.phoneNumber || (jid.endsWith('@s.whatsapp.net') ? jid : ''));
+            if (phone && WHITELIST.nomorSet.has(phone)) {
+                for (const kandLid of [jid, lidField]) {
+                    const ln = normalisasiLid(kandLid);
+                    if (ln && !WHITELIST.jidLangsungSet.has(ln)) {
+                        WHITELIST.jidLangsungSet.add(ln);
+                        ownerLidBerubah = true;
+                    }
+                }
+            }
+            if (jid) {
+                participants.push({
+                    jid,
+                    phone,
+                    display_name: p?.notify || p?.name || '',
+                    push_name: ''
+                });
+            }
+        }
+        if (ownerLidBerubah) {
+            simpanOwnerLids(WHITELIST.jidLangsungSet);
+            console.log(`🔑 [Owner LID] Otomatis mempelajari LID Owner dari grup "${subject || groupJid}".`);
+        }
+        if (participants.length) {
+            postApiJson('/game/sync_participants', { chat_id: groupJid, participants }, 10000).catch(() => {});
+        }
+
         if (!cacheMetadataGrup.has(groupJid) && cacheMetadataGrup.size >= CACHE_METADATA_GRUP_MAX) {
             const kunciTerlama = cacheMetadataGrup.keys().next().value;
             if (kunciTerlama !== undefined) cacheMetadataGrup.delete(kunciTerlama);
         }
-        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), subject });
-        return subject;
+        const entry = { waktu: Date.now(), subject, participants };
+        cacheMetadataGrup.set(groupJid, entry);
+        return entry;
     } catch (_) {
-        return cached ? cached.subject : '';
+        return cached || { subject: '', participants: [] };
     }
 }
 
@@ -378,7 +474,7 @@ function ambilNamaGrupCache(sock, groupJid) {
         return cached.subject || '';
     }
     if (sock && typeof sock.groupMetadata === 'function') {
-        muatNamaGrup(sock, groupJid).catch(() => {});
+        muatInfoGrup(sock, groupJid).catch(() => {});
     }
     return cached?.subject || '';
 }
@@ -503,15 +599,20 @@ async function eksekusiPollGame(sock) {
     try {
         const res = await postApiJson('/game/poll', {}, 15000);
         const actions = Array.isArray(res?.actions) ? res.actions : [];
+        const botIds = identitasBot(sock);
         for (const act of actions) {
             if (!act?.chat_id || !act?.text) continue;
             try {
                 const opsi = act.reply_msg_key ? { quoted: { key: act.reply_msg_key } } : {};
                 const sent = await sock.sendMessage(act.chat_id, { text: act.text }, opsi);
                 catatPesanBotTerkirim(sent);
-                if (sent?.key?.id) {
-                    postApiJson('/game/sent', { chat_id: act.chat_id, wa_msg_id: sent.key.id }, 8000).catch(() => {});
-                }
+                postApiJson('/game/sent', {
+                    chat_id: act.chat_id,
+                    wa_msg_id: sent?.key?.id || `auto_${Date.now()}`,
+                    text: act.text,
+                    bot_jid: botIds.idRaw,
+                    bot_phone: botIds.phoneDigits
+                }, 8000).catch(() => {});
                 console.log(`🎮 [AutoGame -> ${act.chat_id}] ${act.text}`);
             } catch (errSend) {
                 console.warn('[AutoGame Send]', errSend.message);
@@ -621,7 +722,7 @@ async function connectToWhatsApp() {
             if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
                 console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
             } else {
-                console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor Owner, ${WHITELIST.grupSet.size} grup whitelist).`);
+                console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor Owner, ${WHITELIST.jidLangsungSet.size} LID Owner, ${WHITELIST.grupSet.size} grup whitelist).`);
             }
         }
 
@@ -695,7 +796,7 @@ async function connectToWhatsApp() {
                 jadwalkanReconnect();
             } else if (connection === 'open') {
                 percobaanReconnect = 0;
-                console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: Auto-Play Game & Perintah Lokal | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
+                console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: Auto-Play Game Hybrid & Perintah Lokal | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
                 mulaiPenjadwalPengingat(sock);
                 eksekusiPollGame(sock).catch(() => {});
             }
@@ -724,8 +825,13 @@ async function connectToWhatsApp() {
                 if (!inner) continue;
                 const teksHist = ambilTeksDariIsi(inner);
                 if (!teksHist) continue;
-                const sJid = hmsg.key?.participant || hmsg.key?.participantAlt || '';
-                const sName = hmsg.pushName || normalisasiNomor(hmsg.key?.participantAlt || sJid) || 'Anggota';
+                const botIdsHist = identitasBot(sock);
+                const sJid = hmsg.key?.fromMe
+                    ? (botIdsHist.idRaw || 'bot:kita')
+                    : (hmsg.key?.participant || hmsg.key?.participantAlt || '');
+                const sName = hmsg.key?.fromMe
+                    ? 'BotKita'
+                    : (hmsg.pushName || normalisasiNomor(hmsg.key?.participantAlt || sJid) || 'Anggota');
                 if (!perGrup.has(cid)) perGrup.set(cid, []);
                 perGrup.get(cid).push({
                     msg_id: hmsg.key?.id || '',
@@ -777,7 +883,27 @@ async function connectToWhatsApp() {
                 if (!isiPesan) continue;
 
                 const isGroup = from.endsWith('@g.us');
-                const isOwner = apakahOwner(msg);
+                const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
+                const botIds = identitasBot(sock);
+
+                // Bersihkan tag @bot di awal pesan bila Owner men-tag bot sebelum perintah
+                let teksBersih = (teks || '').trim();
+                if (botIds.phoneDigits) {
+                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+                if (botIds.lidBase) {
+                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+
+                // Deteksi Owner (mendukung Baileys v7 LID di grup via auto-learning + groupMetadata)
+                let isOwner = apakahOwner(msg);
+                if (isOwner) {
+                    pelajariLidOwner(msg);
+                } else if (isGroup && teksBersih.startsWith('/') && String(msg.key?.participant || '').endsWith('@lid')) {
+                    await muatInfoGrup(sock, from, !cacheMetadataGrup.has(from));
+                    isOwner = apakahOwner(msg);
+                }
+
                 const diizinkanDm = isOwner || (!isGroup && apakahDiizinkan(msg));
 
                 if (isOwner && !isGroup) {
@@ -792,12 +918,10 @@ async function connectToWhatsApp() {
                     : from;
                 const senderPhone = normalisasiNomor(
                     isGroup
-                        ? (msg.key.participantAlt || msg.key.participant || '')
+                        ? (msg.key.participantAlt || msg.key.participantPn || msg.key.participant || '')
                         : (msg.key.remoteJidAlt || from)
                 );
                 const senderName = msg.pushName || '';
-                const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
-                const botIds = identitasBot(sock);
 
                 // 1. Rekam seluruh chat grup secara senyap ke SQLite (termasuk output bot game teman)
                 if (isGroup && teks) {
@@ -815,7 +939,7 @@ async function connectToWhatsApp() {
                         console.warn('[Arsip Record]', err.message);
                     });
 
-                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event ke mesin keputusan lokal
+                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event ke mesin keputusan
                     if (sesiGameGrupAktif.has(from)) {
                         postApiJson('/game/event', {
                             chat_id: from,
@@ -878,14 +1002,6 @@ async function connectToWhatsApp() {
                     }
                 }
 
-                // Bersihkan tag @bot di awal pesan bila Owner men-tag bot sebelum perintah
-                let teksBersih = (teks || '').trim();
-                if (botIds.phoneDigits) {
-                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
-                }
-                if (botIds.lidBase) {
-                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
-                }
                 if (!teksBersih) continue;
 
                 // 3. Aksi reply cepat pada notifikasi Gmail Bank (#gN -> kategori / undo) khusus Owner
@@ -908,31 +1024,56 @@ async function connectToWhatsApp() {
                 const jenisSlash = klasifikasiPerintahSlash(teksBersih);
                 const tokenSlash = jenisSlash ? teksBersih.split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase() : '';
 
-                // 4. Penanganan pesan di GRUP: selalu senyap terhadap obrolan biasa & perintah bot lain
+                // 4. Penanganan pesan di GRUP: selalu senyap terhadap obrolan biasa & perintah bot teman
                 if (isGroup) {
                     if (!isOwner) continue;
 
+                    // 4a. Perintah /gm, /game, /auto, /stopgame, /stopauto langsung jalan di grup mana pun
                     if (jenisSlash === 'game_local') {
                         try {
                             const resGame = await postApiJson('/game/control', {
                                 chat_id: from,
                                 is_group: true,
                                 is_owner: true,
-                                teks: teksBersih
-                            }, 20000);
+                                teks: teksBersih,
+                                bot_phone: botIds.phoneDigits,
+                                bot_lid: botIds.lidBase,
+                                sender_name: senderName
+                            }, 30000);
                             sinkronGrupGameAktif(sock, resGame?.active_groups, Boolean(resGame?.game_session_active));
                             if (resGame?.teks) {
                                 const sGm = await sock.sendMessage(from, { text: resGame.teks }, { quoted: msg });
                                 catatPesanBotTerkirim(sGm);
                             }
                         } catch (errGame) {
-                            await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /game: ${errGame.message}` }, { quoted: msg });
+                            await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /gm: ${errGame.message}` }, { quoted: msg });
                         }
                         continue;
                     }
 
-                    // Di grup mana pun: izinkan /bantuan, /cuaca, & kontrol musik PC;
-                    // di grup WHITELIST_GRUP: izinkan juga semua perintah klasik bot yang dikenal.
+                    // 4b. Prefix `/bot <perintah>` -> jalankan perintah keuangan/pribadi apa pun di grup tanpa bentrok bot teman!
+                    if (jenisSlash === 'bot_prefix') {
+                        const cmdDalam = ekstrakPerintahBotPrefix(teksBersih);
+                        if (!cmdDalam) {
+                            await sock.sendMessage(from, { text: '💡 Contoh di grup: `/bot saldo`, `/bot out 15rb kopi`, `/bot rekap`, `/bot deadline`.' }, { quoted: msg });
+                            continue;
+                        }
+                        try {
+                            const dataBot = await postApiJson('/proses', {
+                                teks: cmdDalam,
+                                pengirim: from,
+                                is_owner: true,
+                                is_group: true
+                            }, 45000);
+                            await kirimBalasan(sock, from, dataBot, msg);
+                        } catch (errBot) {
+                            await sock.sendMessage(from, { text: `⚠️ Gagal menjalankan /bot: ${errBot.message}` }, { quoted: msg });
+                        }
+                        continue;
+                    }
+
+                    // 4c. Perintah aman langsung di grup mana pun (/bantuan, /cuaca, /play../lagu),
+                    //     plus seluruh perintah klasik di grup WHITELIST_GRUP
                     const bolehDiGrup =
                         PERINTAH_GRUP_AMAN.has(tokenSlash) ||
                         (WHITELIST.grupSet.has(from) && PERINTAH_KLASIK_BOT.has(tokenSlash));
@@ -993,23 +1134,30 @@ async function connectToWhatsApp() {
                             chat_id: from,
                             is_group: false,
                             is_owner: true,
-                            teks: teksBersih
-                        }, 20000);
+                            teks: teksBersih,
+                            bot_phone: botIds.phoneDigits,
+                            bot_lid: botIds.lidBase,
+                            sender_name: senderName
+                        }, 30000);
                         sinkronGrupGameAktif(sock, resGame?.active_groups, Boolean(resGame?.game_session_active));
                         if (resGame?.teks) {
                             const sGm = await sock.sendMessage(from, { text: resGame.teks }, { quoted: msg });
                             catatPesanBotTerkirim(sGm);
                         }
                     } catch (errGame) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /game: ${errGame.message}` }, { quoted: msg });
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /gm: ${errGame.message}` }, { quoted: msg });
                     }
                     continue;
                 }
 
-                console.log(`[DM Owner ${from}]: ${teksBersih}`);
+                const teksDmFinal = jenisSlash === 'bot_prefix'
+                    ? (ekstrakPerintahBotPrefix(teksBersih) || '/bantuan')
+                    : teksBersih;
+
+                console.log(`[DM Owner ${from}]: ${teksDmFinal}`);
                 try {
                     const dataDm = await postApiJson('/proses', {
-                        teks: teksBersih,
+                        teks: teksDmFinal,
                         pengirim: from,
                         is_owner: true,
                         is_group: false
@@ -1033,10 +1181,13 @@ module.exports = {
     PERINTAH_GRUP_AMAN,
     PERINTAH_KLASIK_BOT,
     normalisasiNomor,
+    normalisasiLid,
     apakahOwner,
+    pelajariLidOwner,
     apakahDiizinkan,
     identitasBot,
     deteksiBalasanKontekstual,
+    ekstrakPerintahBotPrefix,
     klasifikasiPerintahSlash,
     apakahDokumenExportTxt,
     sudahDiprosesPesan,

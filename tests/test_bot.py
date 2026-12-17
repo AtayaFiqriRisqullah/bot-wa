@@ -381,14 +381,15 @@ class TestBotWA(unittest.TestCase):
         self.assertNotIn('AKfycbyi', isi)
         self.assertNotIn('1DFHCt1NPUBjcsJukxQQO7inKHBgYujTYl2X70_wJv34', isi)
         self.assertNotIn("'12345'", isi)
-        self.assertNotIn('GEMINI_API_KEY', isi)
-        self.assertNotIn('OPENAI_API_KEY', isi)
+        self.assertNotIn('gsk_', isi)
+        self.assertNotIn('AIza', isi)
 
     def test_api_lokal_endpoints(self):
         hlt = api_lokal.health()
         self.assertTrue(hlt['ok'])
-        self.assertEqual(hlt['mode'], 'command_and_game_local')
+        self.assertEqual(hlt['mode'], 'command_and_game_hybrid')
         self.assertEqual(hlt['max_history_per_chat'], 50000)
+        self.assertIn('ai_parser', hlt)
 
         res = api_lokal.proses(api_lokal.PesanMasuk(teks='/saldo', pengirim='628111'))
         self.assertIn('BNI: Rp3.000.000', res['balasan'])
@@ -1469,6 +1470,303 @@ class TestBotWA(unittest.TestCase):
             )
             self.assertTrue(r_kill['ok'])
             self.assertFalse(r_kill['game_session_active'])
+
+    def test_ekstraksi_grup_command_ringkas_dan_hybrid_ai_parser(self):
+        import json as _json
+        from game_engine import ai_parser, arsip_db, ekstraktor_grup, game_agent
+
+        # 1. Uji parser angka & saldo fleksibel (Rp, $, emoji, k/rb/jt)
+        self.assertEqual(ekstraktor_grup.ekstrak_saldo_teks('💰 Saldo kamu: Rp 12.500,00'), 12500)
+        self.assertEqual(ekstraktor_grup.ekstrak_saldo_teks('Sisa koin: 18.2k'), 18200)
+        self.assertEqual(ekstraktor_grup.ekstrak_saldo_teks('🪙 9.400'), 9400)
+        self.assertEqual(ekstraktor_grup.ekstrak_saldo_teks('Saldo: 0'), 0)
+        self.assertEqual(ekstraktor_grup.ekstrak_delta_koin('Kamu menang +750 koin!\nSaldo: 15.000', outcome='menang'), 750)
+        self.assertEqual(ekstraktor_grup.ekstrak_delta_koin('Kalah -300 koin', outcome='kalah'), -300)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'olduj.db'))
+            mgr = game_agent.GameAutoManager(db)
+            api_lokal.set_game_engine(db, mgr)
+
+            cid = '120363414576574128@g.us'
+            # Sinkron peserta grup agar @628111222333 otomatis teresolusi jadi "Budi"
+            api_lokal.game_sync_participants(
+                api_lokal.GameSyncParticipantsBody(
+                    chat_id=cid,
+                    participants=[
+                        {'jid': '628111222333@s.whatsapp.net', 'phone': '628111222333', 'display_name': 'Budi'},
+                        {'jid': '628222333444@s.whatsapp.net', 'phone': '628222333444', 'display_name': 'Andi'},
+                    ],
+                )
+            )
+
+            # Simulasi chat grup nyata: ada yang pakai @mention nomor, ada yang hanya korelasi perintah sebelumnya!
+            chat_olduj = [
+                {'msg_id': 'u1', 'sender_jid': '628222333444@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/roulette 500 merah', 'ts': '2026-12-17T20:00:00+07:00'},
+                {'msg_id': 'b1', 'sender_jid': 'bot_teman@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '🎡 ROULETTE\nHasil: 🔴 17 (Merah)\nKamu menang +500!\nSaldo: 14.500', 'ts': '2026-12-17T20:00:02+07:00'},
+                {'msg_id': 'u2', 'sender_jid': '628111222333@s.whatsapp.net', 'sender_name': 'Budi', 'text': '/bj 1000', 'ts': '2026-12-17T20:01:00+07:00'},
+                {'msg_id': 'b2', 'sender_jid': 'bot_teman@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '🃏 BLACKJACK\nPlayer: @628111222333\nKartu Kamu: A♠ K♥ (21)\nKartu Dealer: 10♦ 8♣ (18)\nHasil: *BLACKJACK!* Menang +1.500\nSaldo: 22.000', 'ts': '2026-12-17T20:01:05+07:00'},
+                {'msg_id': 'u3', 'sender_jid': '628222333444@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/bal', 'ts': '2026-12-17T20:02:00+07:00'},
+                {'msg_id': 'b3', 'sender_jid': 'bot_teman@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '💰 Saldo kamu sekarang: 14.500 koin', 'ts': '2026-12-17T20:02:01+07:00'},
+            ]
+            api_lokal.game_record_batch(
+                api_lokal.GameRecordBatchBody(chat_id=cid, chat_name='olduj', is_group=True, messages=chat_olduj)
+            )
+            # Rekam perintah BotKita sendiri lewat /game/sent + balasan saldo dari BotTeman
+            api_lokal.game_sent(
+                api_lokal.GameSentBody(
+                    chat_id=cid,
+                    wa_msg_id='bk_1',
+                    text='/bal',
+                    bot_jid='628999@s.whatsapp.net',
+                    bot_phone='628999',
+                    ts='2026-12-17T20:03:00+07:00',
+                )
+            )
+            api_lokal.game_record(
+                api_lokal.GameRecordBody(
+                    chat_id=cid,
+                    msg_id='b4',
+                    sender_jid='bot_teman@s.whatsapp.net',
+                    sender_name='BotTeman',
+                    text='💰 Saldo kamu sekarang: 18.200 koin',
+                    chat_name='olduj',
+                    ts='2026-12-17T20:03:02+07:00',
+                )
+            )
+
+            # 2. Uji /gm info, /gm saldo, /gm menang langsung di grup (tanpa grup=, bot=, modal=!)
+            r_info = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm info', bot_phone='628999')
+            )
+            self.assertTrue(r_info['ok'])
+            self.assertIn('BotTeman', r_info['teks'])
+            self.assertIn('18,200', r_info['teks'])
+            self.assertIn('Budi', r_info['teks'])
+            self.assertIn('Andi', r_info['teks'])
+
+            r_sal = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm saldo budi', bot_phone='628999')
+            )
+            self.assertTrue(r_sal['ok'])
+            self.assertIn('Budi', r_sal['teks'])
+            self.assertIn('22,000', r_sal['teks'])
+            self.assertNotIn('Andi', r_sal['teks'])
+
+            r_win = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm menang', bot_phone='628999')
+            )
+            self.assertTrue(r_win['ok'])
+            self.assertIn('Budi', r_win['teks'])
+            self.assertIn('+1,500', r_win['teks'])
+            self.assertIn('Andi', r_win['teks'])
+            self.assertIn('+500', r_win['teks'])
+
+            # 3. Uji perintah super ringkas: `/gm rl` langsung LIVE dengan saldo auto 18,200 & bot auto BotTeman!
+            r_go = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm rl', bot_phone='628999')
+            )
+            self.assertTrue(r_go['ok'])
+            self.assertTrue(r_go['game_session_active'])
+            self.assertIn('Mode: auto', r_go['teks'])
+            self.assertIn('18,200', r_go['teks'])
+            self.assertIn('botteman', r_go['teks'])
+            self.assertTrue(r_go['next_command'].startswith('/roulette 180 '))
+            mgr.hentikan_sesi(cid)
+
+            # Shortcut `/gm bj A 6 vs 6` -> langsung saran /double (bukan mulai auto-play!)
+            r_adv = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm bj A 6 vs 6')
+            )
+            self.assertTrue(r_adv['ok'])
+            self.assertIn('/double', r_adv['teks'])
+            self.assertFalse(mgr.ada_sesi_aktif())
+
+            # Parser opsi ringkas tanpa '=': `/gm rl 100-500 30x -2rb +5rb bias dry`
+            r_opt = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm rl 100-500 30x -2rb +5rb dry')
+            )
+            self.assertTrue(r_opt['ok'])
+            self.assertIn('Mode: dry_run', r_opt['teks'])
+            self.assertIn('0/30', r_opt['teks'])
+            self.assertIn('Bet 100–500', r_opt['teks'])
+            self.assertIn('SL -2,000 | TP +5,000', r_opt['teks'])
+            mgr.hentikan_sesi(cid)
+
+            # 4. Uji auto CHECKING_BALANCE saat saldo BotKita belum diketahui + cmd_saldo terdeteksi (`/bal`)
+            cid_baru = 'grup_cek_saldo@g.us'
+            db.rekam_pesan_batch(
+                cid_baru,
+                [
+                    {'msg_id': 'c1', 'sender_name': 'Andi', 'text': '/bal', 'ts': '2026-12-17T20:10:00+07:00'},
+                    {'msg_id': 'c2', 'sender_name': 'BotTeman', 'text': '💰 Saldo kamu: 5.000 koin', 'ts': '2026-12-17T20:10:02+07:00'},
+                ],
+                chat_name='Grup Cek Saldo',
+            )
+            t0 = 2000.0
+            r_bal_start = mgr.mulai_sesi(cid_baru, game='bj', sekarang_mono=t0)
+            self.assertEqual(r_bal_start['next_command'], '/bal')
+            pol_bal = mgr.poll_aksi(sekarang_mono=t0 + 1.5)
+            self.assertEqual(pol_bal['actions'][0]['text'], '/bal')
+            mgr.catat_command_terkirim(cid_baru, 'MSG_BAL_1')
+            # Bot teman balas saldo asli 25.000 -> otomatis rescale min_bet=250 & jadwalkan `/bj 250`!
+            ev_bal = mgr.proses_event_grup(
+                chat_id=cid_baru,
+                msg_id='ev_bal_1',
+                sender_name='BotTeman',
+                text='💰 Saldo kamu sekarang: 25.000 koin',
+                quoted_stanza_id='MSG_BAL_1',
+                sekarang_mono=t0 + 2.5,
+            )
+            self.assertTrue(ev_bal['handled'])
+            pol_bj = mgr.poll_aksi(sekarang_mono=t0 + 5.0)
+            self.assertEqual(pol_bj['actions'][0]['text'], '/bj 250')
+            mgr.hentikan_sesi(cid_baru)
+
+            # 5. Uji Round-1 Auto-Rebase (mencegah Take-Profit palsu saat saldo asli 42.600 vs default 10.000!)
+            cid_rb = 'grup_rebase@g.us'
+            mgr.mulai_sesi(cid_rb, game='roulette', bot_sender='BotTeman', sekarang_mono=t0 + 10.0)
+            pol_r1 = mgr.poll_aksi(sekarang_mono=t0 + 12.0)
+            self.assertTrue(pol_r1['actions'][0]['text'].startswith('/roulette 100 '))
+            # Angka 17 (Merah/Ganjil) menang +100, saldo asli 42.600 -> modal_awal direbase ke 42.500 (P/L = +100, sesi tetap jalan!)
+            mgr._sesi[cid_rb]['current_choice'] = 'merah'
+            ev_r1 = mgr.proses_event_grup(
+                chat_id=cid_rb,
+                msg_id='ev_rb_1',
+                sender_name='BotTeman',
+                text='🎡 ROULETTE\nHasil: 🔴 17 Merah\nKamu menang +100!\nSaldo: 42.600',
+                sekarang_mono=t0 + 14.0,
+            )
+            self.assertTrue(ev_r1['handled'])
+            self.assertTrue(ev_r1['game_session_active'])
+            self.assertEqual(mgr._sesi[cid_rb]['modal_awal'], 42500)
+            self.assertEqual(mgr._sesi[cid_rb]['saldo'], 42600)
+            mgr.hentikan_sesi(cid_rb)
+
+            # 6. Uji Hybrid AI Parser Multi-Provider Failover (Groq 429 -> Gemini OK), `/gm scan`, & Fallback Live BJ!
+            class _RespMock:
+                def __init__(self, status_code, payload):
+                    self.status_code = status_code
+                    self._payload = payload
+
+                def json(self):
+                    return self._payload
+
+            ai_parser.reset_cooldown_ai()
+            dipanggil = []
+
+            def _fake_post_ai(url, **kwargs):
+                dipanggil.append(url)
+                if 'groq.com' in url:
+                    return _RespMock(429, {'error': {'message': 'rate limit exceeded'}})
+                body_str = _json.dumps(kwargs.get('json') or {})
+                if 'Sampel pesan grup' in body_str:
+                    return _RespMock(
+                        200,
+                        {
+                            'candidates': [{
+                                'content': {
+                                    'parts': [{
+                                        'text': _json.dumps({
+                                            'bot_sender': 'BotUnik',
+                                            'prefix': '.',
+                                            'cmd_roulette': 'rolet',
+                                            'cmd_bj': 'bj',
+                                            'cmd_hit': 'hit',
+                                            'cmd_stand': 'stand',
+                                            'cmd_double': 'double',
+                                            'cmd_saldo': 'koin',
+                                            'reply_to_bot': True,
+                                            'regex_roulette': r'Bola=>(\d+)',
+                                            'regex_bj': '',
+                                            'regex_saldo': '',
+                                            'catatan': 'Bot memakai prefix titik dan format Bola=>angka',
+                                        }),
+                                    }],
+                                },
+                            }],
+                        },
+                    )
+                # Fallback live event BJ untuk teks non-standar
+                return _RespMock(
+                    200,
+                    {
+                        'candidates': [{
+                            'content': {
+                                'parts': [{
+                                    'text': _json.dumps({
+                                        'event_type': 'bj_hand',
+                                        'player': 'BotKita',
+                                        'player_total': 16,
+                                        'is_soft': True,
+                                        'num_cards': 2,
+                                        'dealer_upcard': 6,
+                                    }),
+                                }],
+                            },
+                        }],
+                    },
+                )
+
+            cid_unik = 'grup_unik@g.us'
+            db.rekam_pesan_batch(
+                cid_unik,
+                [
+                    {'msg_id': 'uk1', 'sender_name': 'Player1', 'text': '.rolet 100 merah', 'ts': '2026-12-17T21:00:00+07:00'},
+                    {'msg_id': 'uk2', 'sender_name': 'BotUnik', 'text': 'Putaran selesai: Bola=>17 | Hadiah +100', 'ts': '2026-12-17T21:00:02+07:00'},
+                ],
+                chat_name='Grup Unik',
+            )
+            with patch.object(config, 'GROQ_API_KEY', 'key-groq-test'), \
+                 patch.object(config, 'GROQ_MODELS', 'openai/gpt-oss-20b'), \
+                 patch.object(config, 'GEMINI_API_KEY', 'key-gem-test'), \
+                 patch.object(config, 'GEMINI_MODELS', 'gemini-3.1-flash-lite'), \
+                 patch.object(config, 'OPENROUTER_API_KEY', ''), \
+                 patch.object(ai_parser.requests, 'post', side_effect=_fake_post_ai):
+                # 6a. /gm scan -> Groq kena 429 -> failover ke Gemini -> profil + regex_roulette tersimpan di SQLite!
+                r_scan = api_lokal.game_control(
+                    api_lokal.GameControlBody(chat_id=cid_unik, is_group=True, is_owner=True, teks='/gm scan')
+                )
+                self.assertTrue(r_scan['ok'])
+                self.assertIn('BotUnik', r_scan['teks'])
+                self.assertIn('gemini:gemini-3.1-flash-lite', r_scan['teks'])
+                pref_saved = db.baca_pref_game(cid_unik)
+                self.assertEqual(pref_saved['prefix'], '.')
+                self.assertEqual(pref_saved['cmd_saldo'], 'koin')
+                self.assertEqual(pref_saved['regex_roulette'], r'Bola=>(\d+)')
+
+                # /gm stats otomatis memakai regex_roulette hasil kalibrasi tanpa AI lagi!
+                r_st_u = api_lokal.game_control(
+                    api_lokal.GameControlBody(chat_id=cid_unik, is_group=True, is_owner=True, teks='/gm stats rl')
+                )
+                self.assertTrue(r_st_u['ok'])
+                self.assertIn('Ronde valid: 1', r_st_u['teks'])
+
+                # 6b. Live Auto-Play BJ fallback AI: Groq sudah cooldown (di-bypass!), langsung ke Gemini -> DP pilih `.double`!
+                mgr.mulai_sesi(cid_unik, game='bj', modal_awal=5000, min_bet=100, sekarang_mono=t0 + 20.0)
+                mgr.poll_aksi(sekarang_mono=t0 + 22.0)  # rilis `.bj 100`
+                jml_groq_sebelum = sum(1 for u in dipanggil if 'groq.com' in u)
+                ev_aneh = mgr.proses_event_grup(
+                    chat_id=cid_unik,
+                    msg_id='ev_aneh_1',
+                    sender_name='BotUnik',
+                    text='Meja 21 -> Tanganmu berisi As dan 5 (total 16), Bandar buka kartu 6, mau nambah atau stop?',
+                    sekarang_mono=t0 + 23.0,
+                )
+                self.assertTrue(ev_aneh['handled'])
+                self.assertEqual(ev_aneh['decision'], '.double')
+                # Pastikan circuit breaker mem-bypass Groq yg sedang cooldown!
+                jml_groq_sesudah = sum(1 for u in dipanggil if 'groq.com' in u)
+                self.assertEqual(jml_groq_sebelum, jml_groq_sesudah)
+                mgr.hentikan_sesi(cid_unik)
+
+            # 7. Tanpa API key sama sekali -> offline 100% aman tanpa crash
+            with patch.object(config, 'GROQ_API_KEY', ''), \
+                 patch.object(config, 'GEMINI_API_KEY', ''), \
+                 patch.object(config, 'OPENROUTER_API_KEY', ''), \
+                 patch.object(config, 'AI_CUSTOM_BASE_URL', ''):
+                self.assertFalse(ai_parser.ai_parser_tersedia())
+                self.assertIsNone(ai_parser.parse_event_game_ai('tes'))
 
 
 if __name__ == '__main__':

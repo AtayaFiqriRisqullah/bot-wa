@@ -212,6 +212,12 @@ class MemoriDB:
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS game_group_prefs (
+                    chat_id TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
                 '''
             )
             # Inisialisasi index FTS5 ringan (tanpa ML/embedding); fallback otomatis jika SQLite tanpa FTS5
@@ -946,3 +952,64 @@ class MemoriDB:
                 'UPDATE pending_approvals SET status=? WHERE UPPER(code)=?',
                 (status_baru, kunci),
             )
+
+    # ------------------------------------------------------------------
+    # Preferensi game per grup & peta identitas peserta (auto-atribusi)
+    # ------------------------------------------------------------------
+    def baca_pref_game(self, chat_id):
+        cid = str(chat_id or '').strip()
+        if not cid:
+            return {}
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT config_json FROM game_group_prefs WHERE chat_id=?',
+                (cid,),
+            ).fetchone()
+        if not row:
+            return {}
+        try:
+            data = json.loads(row['config_json'] or '{}')
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    def simpan_pref_game(self, chat_id, data):
+        cid = str(chat_id or '').strip()
+        if not cid:
+            return
+        kini = sekarang_wib().isoformat(timespec='seconds')
+        raw = json.dumps(data if isinstance(data, dict) else {}, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                '''
+                INSERT INTO game_group_prefs (chat_id, config_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    config_json=excluded.config_json,
+                    updated_at=excluded.updated_at
+                ''',
+                (cid, raw, kini),
+            )
+
+    def ambil_peta_identitas_chat(self, chat_id):
+        """Peta cepat nomor/LID/JID -> nama tampilan peserta pada grup ini untuk resolusi @mention."""
+        cid = str(chat_id or '').strip()
+        if not cid:
+            return {}
+        peta = {}
+        with self._lock, self._connect() as conn:
+            rows_p = conn.execute(
+                'SELECT jid, phone, display_name, push_name FROM participants WHERE chat_id=?',
+                (cid,),
+            ).fetchall()
+            for r in rows_p:
+                nama = (r['display_name'] or r['push_name'] or '').strip()
+                if not nama:
+                    continue
+                jid_base = str(r['jid'] or '').split('@')[0].split(':')[0]
+                phone = re.sub(r'\D', '', str(r['phone'] or ''))
+                if jid_base:
+                    peta[jid_base] = nama
+                if phone:
+                    peta[phone] = nama
+        return peta

@@ -52,7 +52,7 @@ GMAIL_POLL_INTERVAL_MENIT = max(
 GMAIL_QUERY_HARI = max(1, int(os.environ.get('GMAIL_QUERY_HARI', '2') or '2'))
 GMAIL_BANK_SENDERS = os.environ.get('GMAIL_BANK_SENDERS', '').strip()
 
-# Arsip Chat & Engine Auto-Play Game Lokal (Roulette & Blackjack, 100% SQLite lokal tanpa AI)
+# Arsip Chat & Engine Auto-Play Game Lokal (Roulette & Blackjack)
 GAME_DB_PATH = os.environ.get('GAME_DB_PATH', '').strip()
 _raw_max_hist = (
     os.environ.get('MAX_HISTORY_PER_CHAT')
@@ -63,6 +63,29 @@ try:
     MAX_HISTORY_PER_CHAT = 0 if int(_raw_max_hist) <= 0 else max(1000, int(_raw_max_hist))
 except ValueError:
     MAX_HISTORY_PER_CHAT = 50000
+
+# Opsional: AI Parser JSON Ringan untuk Auto-Kalibrasi Format Bot Game (`/gm scan`) & Fallback Live
+# Jika semua key kosong, bot tetap berjalan 100% lokal dengan regex & matematika deterministik.
+AI_PROVIDERS = os.environ.get('AI_PROVIDERS', 'groq,gemini,openrouter,custom').strip()
+GROQ_API_KEY = os.environ.get('GROQ_API_KEY', '').strip()
+GROQ_MODELS = os.environ.get(
+    'GROQ_MODELS',
+    'openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b',
+).strip()
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+GEMINI_MODELS = os.environ.get(
+    'GEMINI_MODELS',
+    'gemini-3.1-flash-lite,gemini-3.5-flash-lite',
+).strip()
+OPENROUTER_API_KEY = os.environ.get('OPENROUTER_API_KEY', '').strip()
+OPENROUTER_MODELS = os.environ.get('OPENROUTER_MODELS', 'openrouter/free').strip()
+AI_CUSTOM_BASE_URL = os.environ.get('AI_CUSTOM_BASE_URL', '').strip()
+AI_CUSTOM_API_KEY = os.environ.get('AI_CUSTOM_API_KEY', '').strip()
+AI_CUSTOM_MODEL = os.environ.get('AI_CUSTOM_MODEL', '').strip()
+try:
+    AI_COOLDOWN_MENIT = max(5, min(180, int((os.environ.get('AI_COOLDOWN_MENIT', '30') or '30').strip())))
+except ValueError:
+    AI_COOLDOWN_MENIT = 30
 
 # Bridge Kontrol Musik Windows PC (Morgana Companion -> VPS)
 MEDIA_BRIDGE_TOKEN = os.environ.get('MEDIA_BRIDGE_TOKEN', '').strip()

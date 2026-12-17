@@ -26,9 +26,12 @@ const {
     PERINTAH_GRUP_AMAN,
     PERINTAH_KLASIK_BOT,
     normalisasiNomor,
+    normalisasiLid,
     apakahOwner,
+    pelajariLidOwner,
     identitasBot,
     deteksiBalasanKontekstual,
+    ekstrakPerintahBotPrefix,
     klasifikasiPerintahSlash,
     apakahDokumenExportTxt,
     sudahDiprosesPesan,
@@ -41,6 +44,7 @@ const {
 assert.strictEqual(SYNC_HISTORY, true);
 assert.strictEqual(PERINTAH_GRUP_AMAN.has('/cuaca'), true);
 assert.strictEqual(PERINTAH_GRUP_AMAN.has('/play'), true);
+assert.strictEqual(PERINTAH_GRUP_AMAN.has('/saldo'), false);
 assert.strictEqual(PERINTAH_GRUP_AMAN.has('/roulette'), false);
 assert.strictEqual(PERINTAH_KLASIK_BOT.has('/saldo'), true);
 assert.strictEqual(PERINTAH_KLASIK_BOT.has('/rekap'), true);
@@ -53,7 +57,7 @@ const wl = {
     nomorUtama: '628123456789'
 };
 
-// 1. Cek owner DM & grup (PN + LID)
+// 1. Cek owner DM & grup (PN + LID + auto-learning LID Owner untuk grup Baileys v7)
 assert.strictEqual(apakahOwner({ key: { remoteJid: '628123456789@s.whatsapp.net' } }, wl), true);
 assert.strictEqual(apakahOwner({ key: { remoteJid: '628999999999@s.whatsapp.net' } }, wl), false);
 assert.strictEqual(
@@ -63,6 +67,16 @@ assert.strictEqual(
 assert.strictEqual(
     apakahOwner({ key: { remoteJid: '12345@g.us', participant: '888@lid' } }, wl),
     false
+);
+// Auto-learn LID dari DM remoteJidAlt -> langsung dikenali di grup walau tanpa participantAlt!
+assert.strictEqual(normalisasiLid('777888:12@lid'), '777888@lid');
+assert.strictEqual(
+    pelajariLidOwner({ key: { remoteJid: '777888:4@lid', remoteJidAlt: '628123456789@s.whatsapp.net' } }, wl, false),
+    true
+);
+assert.strictEqual(
+    apakahOwner({ key: { remoteJid: '12345@g.us', participant: '777888:9@lid' } }, wl),
+    true
 );
 
 // 2. Identitas bot (PN + LID)
@@ -98,7 +112,7 @@ const pesanWrapped = bukaIsiPesan({
     ephemeralMessage: {
         message: {
             extendedTextMessage: {
-                text: '/game status',
+                text: '/gm status',
                 contextInfo: {
                     stanzaId: 'MSG_TARGET_1',
                     quotedMessage: { conversation: '🎡 Roulette Hasil: 🔴 17' }
@@ -108,29 +122,41 @@ const pesanWrapped = bukaIsiPesan({
     }
 });
 const info = ambilInfoPesan(pesanWrapped);
-assert.strictEqual(info.teks, '/game status');
+assert.strictEqual(info.teks, '/gm status');
 assert.strictEqual(info.quotedText, '🎡 Roulette Hasil: 🔴 17');
 assert.strictEqual(info.contextInfo.stanzaId, 'MSG_TARGET_1');
 assert.strictEqual(normalisasiNomor('0812-3456-789'), '628123456789');
 
-// 6. Klasifikasi perintah slash (bantuan, game_local, owner_slash, unknown_slash anti-bentrok bot teman)
+// 6. Klasifikasi perintah slash & ekstraksi prefix `/bot ...` untuk grup
 assert.strictEqual(klasifikasiPerintahSlash('/bantuan'), 'bantuan');
 assert.strictEqual(klasifikasiPerintahSlash('/help'), 'bantuan');
 assert.strictEqual(klasifikasiPerintahSlash('/menu@bot'), 'bantuan');
+assert.strictEqual(klasifikasiPerintahSlash('/gm rl'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/gm bj 200 20x'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/gm info'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/gm saldo'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/gm menang'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/gm scan'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/auto rl'), 'game_local');
 assert.strictEqual(klasifikasiPerintahSlash('/game status'), 'game_local');
-assert.strictEqual(klasifikasiPerintahSlash('/game arsip'), 'game_local');
-assert.strictEqual(klasifikasiPerintahSlash('/game stats roulette'), 'game_local');
-assert.strictEqual(klasifikasiPerintahSlash('/game saran bj A 6 vs 6'), 'game_local');
 assert.strictEqual(klasifikasiPerintahSlash('/stopgame'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/stopauto'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/bot saldo'), 'bot_prefix');
+assert.strictEqual(klasifikasiPerintahSlash('/bot out 15rb kopi'), 'bot_prefix');
 assert.strictEqual(klasifikasiPerintahSlash('/saldo'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/cuaca jakarta'), 'owner_slash');
-assert.strictEqual(klasifikasiPerintahSlash('/out 15rb kopi'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/play lofi'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/roulette 100 merah'), 'unknown_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/bj 100'), 'unknown_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/hit'), 'unknown_slash');
-assert.strictEqual(klasifikasiPerintahSlash('/ask halo'), 'unknown_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/bal'), 'unknown_slash');
 assert.strictEqual(klasifikasiPerintahSlash('halo biasa'), null);
+
+assert.strictEqual(ekstrakPerintahBotPrefix('/bot saldo'), '/saldo');
+assert.strictEqual(ekstrakPerintahBotPrefix('/bot out 15rb kopi'), '/out 15rb kopi');
+assert.strictEqual(ekstrakPerintahBotPrefix('/bot /rekap'), '/rekap');
+assert.strictEqual(ekstrakPerintahBotPrefix('/bot 13rb lotek'), '13rb lotek');
+assert.strictEqual(ekstrakPerintahBotPrefix('/bot beli kopi 15rb qris'), 'beli kopi 15rb qris');
 
 // 7. Deduplikasi message ID agar pesan yang sama tidak diproses 2 kali
 const jejakDup = new Set();

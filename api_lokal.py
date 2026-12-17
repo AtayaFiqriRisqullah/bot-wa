@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 import config
 from game_engine import GameAutoManager, MemoriDB, jalankan_perintah_game_lokal
+from game_engine.ai_parser import info_provider_ai
 from media_hub import hub_media
 from otak import pengingat_berkala, proses_pesan_lengkap
 
@@ -84,6 +85,11 @@ class GameRecordBatchBody(BaseModel):
     messages: list[dict[str, Any]] = []
 
 
+class GameSyncParticipantsBody(BaseModel):
+    chat_id: str
+    participants: list[dict[str, Any]] = []
+
+
 class GameImportTxtBody(BaseModel):
     filename: str = 'export.txt'
     data_base64: str = ''
@@ -96,6 +102,9 @@ class GameControlBody(BaseModel):
     is_group: bool = False
     is_owner: bool = False
     teks: str = ''
+    bot_phone: str = ''
+    bot_lid: str = ''
+    sender_name: str = ''
 
 
 class GameEventBody(BaseModel):
@@ -115,6 +124,10 @@ class GameEventBody(BaseModel):
 class GameSentBody(BaseModel):
     chat_id: str
     wa_msg_id: str = ''
+    text: str = ''
+    bot_jid: str = ''
+    bot_phone: str = ''
+    ts: str = ''
 
 
 @app.get('/health')
@@ -122,8 +135,9 @@ def health():
     db, mgr = get_game_engine()
     return {
         'ok': True,
-        'mode': 'command_and_game_local',
+        'mode': 'command_and_game_hybrid',
         'rag_engine': 'sqlite_fts5' if db.fts5_aktif else 'like_fallback',
+        'ai_parser': info_provider_ai(),
         'max_history_per_chat': db.batas_arsip_per_chat(),
         'total_archived_messages': db.total_pesan_tersimpan(),
         'active_game_groups': mgr.grup_aktif(),
@@ -153,7 +167,7 @@ def pengingat():
 
 
 # ---------------------------------------------------------------------------
-# Engine Arsip Chat (50.000+ pesan) & Auto-Play Game Lokal (Roulette & Blackjack)
+# Engine Arsip Chat (50.000+ pesan), Intel Grup, & Auto-Play Game (Roulette & BJ)
 # ---------------------------------------------------------------------------
 
 @app.post('/game/record')
@@ -186,6 +200,14 @@ def game_record_batch(body: GameRecordBatchBody):
         tandai_tersummarize=True,
     )
     return {'ok': True, **res}
+
+
+@app.post('/game/sync_participants')
+def game_sync_participants(body: GameSyncParticipantsBody):
+    db, _ = get_game_engine()
+    if body.chat_id and body.participants:
+        db.sinkron_peserta(body.chat_id, body.participants)
+    return {'ok': True}
 
 
 @app.post('/game/impor_txt')
@@ -258,10 +280,9 @@ def game_impor_txt(body: GameImportTxtBody):
             f'• Terbaca: {res["parsed"]:,} pesan\n'
             f'• Baru masuk: {res["inserted"]:,} · Duplikat dilewati: {res["skipped"]:,}\n'
             f'• Total arsip grup ini: {res["total_chat"]:,} pesan\n\n'
-            f'Lanjut analisis lokal:\n'
-            f'• `/game stats roulette grup="{target_name}"`\n'
-            f'• `/game stats bj grup="{target_name}"`\n'
-            f'• `/game saran roulette grup="{target_name}"`'
+            f'Lanjut analisis cepat:\n'
+            f'• `/gm pilih {target_name}`\n'
+            f'• `/gm scan` · `/gm info` · `/gm menang` · `/gm stats rl`'
         ),
     }
 
@@ -269,7 +290,7 @@ def game_impor_txt(body: GameImportTxtBody):
 @app.post('/game/control')
 def game_control(body: GameControlBody):
     if not body.is_owner:
-        raise HTTPException(status_code=403, detail='Kontrol /game & /stopgame khusus untuk Owner.')
+        raise HTTPException(status_code=403, detail='Kontrol /gm & /stopgame khusus untuk Owner.')
     db, mgr = get_game_engine()
     return jalankan_perintah_game_lokal(
         mgr,
@@ -277,6 +298,9 @@ def game_control(body: GameControlBody):
         body.teks,
         chat_id=body.chat_id,
         is_group=body.is_group,
+        bot_phone=body.bot_phone,
+        bot_lid=body.bot_lid,
+        sender_name=body.sender_name,
     )
 
 
@@ -284,7 +308,7 @@ def game_control(body: GameControlBody):
 def game_event(body: GameEventBody):
     _, mgr = get_game_engine()
     return mgr.proses_event_grup(
-        body.chat_id,
+        chat_id=body.chat_id,
         msg_id=body.msg_id,
         sender_jid=body.sender_jid,
         sender_name=body.sender_name,
@@ -306,8 +330,18 @@ def game_poll():
 
 @app.post('/game/sent')
 def game_sent(body: GameSentBody):
-    _, mgr = get_game_engine()
+    db, mgr = get_game_engine()
     mgr.catat_command_terkirim(body.chat_id, body.wa_msg_id)
+    if body.chat_id and body.text:
+        db.rekam_pesan(
+            body.chat_id,
+            body.wa_msg_id,
+            body.bot_jid or 'bot:kita',
+            'BotKita',
+            body.text,
+            phone=body.bot_phone,
+            ts=body.ts,
+        )
     return {'ok': True}
 
 
