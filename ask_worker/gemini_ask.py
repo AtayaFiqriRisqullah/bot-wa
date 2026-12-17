@@ -37,11 +37,18 @@ from ask_worker.keamanan import (
 )
 from ask_worker.bot_tools import (
     NAMA_TOOL_ANALITIK_CHAT,
+    NAMA_TOOL_AUTO_GAME,
     NAMA_TOOL_PRIVAT_OWNER,
     NAMA_TOOL_TERSTRUKTUR_BOT,
     PERINTAH_AMAN_GRUP,
     deklarasi_tools_domain,
     kompilasi_tool_bot,
+)
+from ask_worker.game_agent import (
+    GameAutoManager,
+    keputusan_blackjack,
+    keputusan_roulette,
+    parse_input_manual_bj,
 )
 from ask_worker.memori_db import MemoriDB, _POLA_BARIS_EXPORT_WA, sekarang_wib
 from ask_worker.outbox_gen import MAKS_FILE_OUTBOX, MIME_MAP, sanitasi_nama_file, tulis_file_outbox
@@ -252,6 +259,7 @@ class AskEngine:
         os.makedirs(self.inbox_dir, exist_ok=True)
         os.makedirs(self.outbox_dir, exist_ok=True)
         self.db = MemoriDB(os.path.join(dasar, 'memori.db'))
+        self.game_agent = GameAutoManager(self.db)
         self.api_key_override = api_key
         self.model_override = model
         self._model_cache = {}
@@ -1329,6 +1337,137 @@ class AskEngine:
                 )
         return chat_id, ''
 
+    def _eksekusi_tool_auto_game(self, args, *, chat_id, is_owner, is_group):
+        """Eksekusi tool `auto_game` (khusus DM pribadi Owner) untuk Decision Lokal & Auto-Play mandiri."""
+        if not is_owner or is_group:
+            raise PermissionError(
+                'Kontrol Auto-Play & Decision Engine melalui AI hanya diizinkan di DM pribadi Owner '
+                '(di grup gunakan shortcut langsung `/game ...` atau `/stopgame`).'
+            )
+        a = args or {}
+        aksi = str(a.get('aksi') or 'status').strip().lower()
+
+        if aksi == 'status':
+            return self.game_agent.status_ringkas()
+
+        if aksi == 'stop':
+            target_q = str(a.get('chat_target') or '').strip()
+            cid_stop = ''
+            if target_q:
+                cid_r, _ = self.db.resolusi_chat_id(target_q)
+                cid_stop = cid_r or target_q
+            return self.game_agent.hentikan_sesi(chat_id=cid_stop)['teks']
+
+        if aksi == 'saran_roulette':
+            target_cid, _ = self._resolusi_target_analitik(
+                chat_id=chat_id,
+                is_group=False,
+                chat_target=str(a.get('chat_target') or '').strip(),
+                auto_pilih_grup_tunggal=True,
+            )
+            sumber_cid = ''
+            if str(a.get('sumber_data') or '').strip():
+                sc, _ = self.db.resolusi_chat_id(str(a.get('sumber_data')))
+                if sc:
+                    sumber_cid = sc
+            modal = int(a.get('modal_awal') or 10000)
+            mn_b = int(a.get('min_bet') or 100)
+            mx_b = int(a.get('max_bet') or max(mn_b * 5, 500))
+            dec = keputusan_roulette(
+                self.db,
+                target_cid,
+                saldo=modal,
+                min_bet=mn_b,
+                max_bet=mx_b,
+                pengirim=str(a.get('bot_sender') or '').strip(),
+                hanya_saat_bias=bool(a.get('hanya_saat_bias', False)),
+                sumber_chat_id=sumber_cid,
+                prefix_cmd=str(a.get('prefix_cmd') or '/').strip() or '/',
+            )
+            return dec['ringkasan']
+
+        if aksi == 'saran_blackjack':
+            kp = str(a.get('kartu_pemain') or '').strip()
+            kd = str(a.get('kartu_dealer') or '').strip()
+            if not kp or not kd:
+                raise ValueError('Isi `kartu_pemain` (mis. "A 6" atau "16") dan `kartu_dealer` (mis. "6" atau "10").')
+            p_tot, is_soft, num_c, d_up = parse_input_manual_bj(f'{kp} vs {kd}')
+            target_cid = ''
+            q_tgt = str(a.get('chat_target') or a.get('sumber_data') or '').strip()
+            if q_tgt:
+                target_cid, _ = self._resolusi_target_analitik(
+                    chat_id=chat_id,
+                    is_group=False,
+                    chat_target=q_tgt,
+                    auto_pilih_grup_tunggal=False,
+                )
+            else:
+                semua = self.db.daftar_chat_tersimpan(limit=20)
+                grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
+                if len(grup_list) == 1:
+                    target_cid = grup_list[0]['chat_id']
+            dec = keputusan_blackjack(
+                p_tot,
+                d_up,
+                is_soft=is_soft,
+                num_cards=num_c,
+                can_double=bool(a.get('bisa_double', True)),
+                db=self.db,
+                chat_id=target_cid,
+                pengirim=str(a.get('bot_sender') or '').strip(),
+                prefix_cmd=str(a.get('prefix_cmd') or '/').strip() or '/',
+            )
+            return dec['ringkasan']
+
+        if aksi == 'mulai_auto':
+            target_q = str(a.get('chat_target') or '').strip()
+            if target_q:
+                cid_r, nm_r = self.db.resolusi_chat_id(target_q)
+                if cid_r:
+                    target_cid, target_name = cid_r, nm_r
+                elif target_q.endswith('@g.us'):
+                    target_cid, target_name = target_q, ''
+                else:
+                    daftar = format_daftar_chat(self.db, limit=10)
+                    raise ValueError(f'Grup target "{target_q}" tidak ditemukan di arsip.\n{daftar}')
+            else:
+                semua = self.db.daftar_chat_tersimpan(limit=30)
+                live_grup = [c for c in semua if str(c['chat_id']).endswith('@g.us')]
+                if len(live_grup) == 1:
+                    target_cid, target_name = live_grup[0]['chat_id'], live_grup[0].get('chat_name') or ''
+                else:
+                    daftar = format_daftar_chat(self.db, limit=10)
+                    raise ValueError('Tentukan `chat_target` grup live (@g.us) yang akan dimainkan:\n' + daftar)
+
+            sumber_cid = ''
+            if str(a.get('sumber_data') or '').strip():
+                sc, _ = self.db.resolusi_chat_id(str(a.get('sumber_data')))
+                if sc:
+                    sumber_cid = sc
+
+            res = self.game_agent.mulai_sesi(
+                target_cid,
+                game=str(a.get('game') or 'roulette'),
+                chat_name=target_name,
+                sumber_chat_id=sumber_cid,
+                modal_awal=int(a.get('modal_awal') or 10000),
+                min_bet=int(a.get('min_bet') or 100),
+                max_bet=int(a['max_bet']) if a.get('max_bet') is not None else None,
+                stop_loss=int(a['stop_loss']) if a.get('stop_loss') is not None else None,
+                take_profit=int(a['take_profit']) if a.get('take_profit') is not None else None,
+                max_ronde=int(a.get('max_ronde') or 20),
+                hanya_saat_bias=bool(a.get('hanya_saat_bias', False)),
+                bot_sender=str(a.get('bot_sender') or '').strip(),
+                reply_to_bot=bool(a.get('reply_to_bot', False)),
+                delay_min=float(a.get('delay_min') or 4.0),
+                delay_max=float(a.get('delay_max') or 9.0),
+                mode=str(a.get('mode') or 'auto'),
+                prefix_cmd=str(a.get('prefix_cmd') or '/').strip() or '/',
+            )
+            return res['teks']
+
+        raise ValueError(f'Aksi auto_game tidak dikenal: {aksi}')
+
     # ------------------------------------------------------------------
     # Eksekusi /ask + Tool Calling + Gerbang Persetujuan Owner
     # ------------------------------------------------------------------
@@ -2016,6 +2155,26 @@ class AskEngine:
                                 }
                             except Exception as e:
                                 hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
+                    elif nama_fn in NAMA_TOOL_AUTO_GAME:
+                        if not is_owner or is_group:
+                            hasil_tool = {'error': 'Tool kontrol auto_game melalui AI hanya diizinkan di DM pribadi Owner.'}
+                        elif hitung_analitik >= MAKS_TOOL_ANALITIK:
+                            hasil_tool = {'error': f'Batas maksimal {MAKS_TOOL_ANALITIK} pemanggilan tool analitik/game per permintaan tercapai.'}
+                        else:
+                            hitung_analitik += 1
+                            try:
+                                teks_ag = self._eksekusi_tool_auto_game(
+                                    args,
+                                    chat_id=chat_id,
+                                    is_owner=True,
+                                    is_group=False,
+                                )
+                                teks_ag = sanitasi_output_rahasia(teks_ag, rahasia_ekstra=rahasia_api)
+                                hasil_tool = {
+                                    'result': bungkus_data_tak_dipercaya('HASIL_GAME_AGENT', teks_ag, nonce)
+                                }
+                            except Exception as e:
+                                hasil_tool = {'error': sanitasi_output_rahasia(str(e), rahasia_ekstra=rahasia_api)}
                     else:
                         hasil_tool = {'error': f'Tool tidak dikenal: {nama_fn}'}
 
@@ -2047,6 +2206,8 @@ class AskEngine:
                 'status': 'ok',
                 'teks': jawaban_final,
                 'outbox_files': outbox_files,
+                'game_session_active': self.game_agent.ada_sesi_aktif(),
+                'active_game_groups': self.game_agent.grup_aktif(),
             }
         finally:
             with self._lock_chat:

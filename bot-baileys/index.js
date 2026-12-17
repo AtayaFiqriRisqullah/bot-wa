@@ -107,6 +107,9 @@ const CACHE_METADATA_GRUP_MS = 15 * 60 * 1000;
 const CACHE_METADATA_GRUP_MAX = 200;
 const sedangAskPerChat = new Map();
 const MAKS_ASK_SERENTAK_CHAT = 2;
+const sesiGameGrupAktif = new Set();
+let timerGamePoll = null;
+let sedangPollGame = false;
 
 function apakahOwner(msg, whitelist = WHITELIST) {
     const remoteJid = msg?.key?.remoteJid || '';
@@ -301,6 +304,7 @@ function klasifikasiPerintahSlash(teks) {
     const bersih = String(teks || '').trim();
     if (!bersih.startsWith('/')) return null;
     if (/^\/(?:bantuan|help|menu)(?:@\S+)?$/i.test(bersih)) return 'bantuan';
+    if (/^\/(?:game|stopgame)(?:@\S+)?(?:\s|$)/i.test(bersih)) return 'game_local';
     if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(bersih)) return 'admin_ask';
     if (/^\/clear(?:\s+(\d+))?$/i.test(bersih)) return 'admin_ask';
     if (/^\/persona(?:\s+([\s\S]+))?$/i.test(bersih)) return 'admin_ask';
@@ -644,6 +648,78 @@ function mulaiPenjadwalPengingat(sock) {
     timerPengingat = setInterval(periksa, INTERVAL_PENGINGAT_MS);
 }
 
+function hentikanLoopGame() {
+    if (timerGamePoll) {
+        clearInterval(timerGamePoll);
+        timerGamePoll = null;
+    }
+}
+
+async function kirimLaporanGameOwner(sock, teksLaporan) {
+    const tujuan = jidChatOwnerTerakhir || jidTujuanPengingat;
+    if (!sock || !tujuan || !teksLaporan) return;
+    try {
+        const sent = await sock.sendMessage(tujuan, { text: teksLaporan });
+        catatPesanBotTerkirim(sent);
+    } catch (err) {
+        console.warn('[AutoGame DM]', err.message);
+    }
+}
+
+function sinkronGrupGameAktif(sock, activeGroups, isActive) {
+    if (Array.isArray(activeGroups)) {
+        sesiGameGrupAktif.clear();
+        for (const cid of activeGroups) {
+            if (cid) sesiGameGrupAktif.add(cid);
+        }
+    }
+    if (isActive || sesiGameGrupAktif.size > 0) {
+        mulaiLoopGame(sock);
+    } else {
+        hentikanLoopGame();
+    }
+}
+
+async function eksekusiPollGame(sock) {
+    if (!sock || sock !== sockAktif || sedangPollGame || !ASK_AKTIF) return;
+    sedangPollGame = true;
+    try {
+        const res = await postApiJson('/game/poll', {}, 15000);
+        const actions = Array.isArray(res?.actions) ? res.actions : [];
+        for (const act of actions) {
+            if (!act?.chat_id || !act?.text) continue;
+            try {
+                const opsi = act.reply_msg_key ? { quoted: { key: act.reply_msg_key } } : {};
+                const sent = await sock.sendMessage(act.chat_id, { text: act.text }, opsi);
+                catatPesanBotTerkirim(sent);
+                if (sent?.key?.id) {
+                    postApiJson('/game/sent', { chat_id: act.chat_id, wa_msg_id: sent.key.id }, 8000).catch(() => {});
+                }
+                console.log(`🎮 [AutoGame -> ${act.chat_id}] ${act.text}`);
+            } catch (errSend) {
+                console.warn('[AutoGame Send]', errSend.message);
+            }
+        }
+        const ownerDms = Array.isArray(res?.owner_dms) ? res.owner_dms : [];
+        for (const dm of ownerDms) {
+            await kirimLaporanGameOwner(sock, dm);
+        }
+        sinkronGrupGameAktif(sock, res?.active_groups, Boolean(res?.game_session_active));
+    } catch (err) {
+        console.warn('[AutoGame Poll]', err.message);
+    } finally {
+        sedangPollGame = false;
+    }
+}
+
+function mulaiLoopGame(sock) {
+    if (!sock || !ASK_AKTIF) return;
+    if (timerGamePoll) return;
+    timerGamePoll = setInterval(() => {
+        eksekusiPollGame(sock).catch(() => {});
+    }, 2000);
+}
+
 let utamakanWaWeb = false;
 
 async function ambilVersiWA(paksaRefresh = false) {
@@ -776,6 +852,7 @@ async function connectToWhatsApp() {
 
             if (connection === 'close') {
                 hentikanPenjadwalPengingat();
+                hentikanLoopGame();
                 tutupSocketLama(sock);
                 if (sockAktif === sock) {
                     sockAktif = null;
@@ -805,6 +882,9 @@ async function connectToWhatsApp() {
                 percobaanReconnect = 0;
                 console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'} | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
                 mulaiPenjadwalPengingat(sock);
+                if (ASK_AKTIF) {
+                    eksekusiPollGame(sock).catch(() => {});
+                }
             }
         });
 
@@ -904,6 +984,7 @@ async function connectToWhatsApp() {
             const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
 
             if (ASK_AKTIF) {
+                const botIds = identitasBot(sock);
                 // Rekam seluruh chat grup ke memori SQLite tanpa memblokir socket (termasuk output bot game)
                 if (isGroup && teks) {
                     const chatName = ambilNamaGrupCache(sock, from);
@@ -919,11 +1000,36 @@ async function connectToWhatsApp() {
                     }, 10000).catch((err) => {
                         console.warn('[Ask Record]', err.message);
                     });
+
+                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan pesan ke mesin keputusan lokal
+                    if (sesiGameGrupAktif.has(from)) {
+                        postApiJson('/game/event', {
+                            chat_id: from,
+                            msg_id: msg.key.id || '',
+                            sender_jid: senderJid,
+                            sender_name: senderName,
+                            sender_phone: senderPhone,
+                            text: teks,
+                            quoted_stanza_id: contextInfo?.stanzaId || '',
+                            mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
+                            bot_phone: botIds.phoneDigits,
+                            bot_lid: botIds.lidBase,
+                            msg_key: msg.key || null
+                        }, 15000)
+                            .then(async (resEvt) => {
+                                if (resEvt?.owner_dm) {
+                                    await kirimLaporanGameOwner(sock, resEvt.owner_dm);
+                                }
+                                sinkronGrupGameAktif(sock, resEvt?.active_groups, Boolean(resEvt?.game_session_active));
+                            })
+                            .catch((errEvt) => {
+                                console.warn('[AutoGame Event]', errEvt.message);
+                            });
+                    }
                 }
 
                 const taggedBot = apakahTagBot(sock, contextInfo);
                 const replyKeBot = apakahReplyKeBot(sock, contextInfo);
-                const botIds = identitasBot(sock);
                 let tanpaTagAwal = (teks || '').trim();
                 if (botIds.phoneDigits) {
                     tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
@@ -1072,6 +1178,9 @@ async function connectToWhatsApp() {
                             return;
                         }
                         await kirimBalasanAsk(sock, from, resAsk, msg, msg.key.id || '', isGroup);
+                        if (Array.isArray(resAsk.active_game_groups) || typeof resAsk.game_session_active === 'boolean') {
+                            sinkronGrupGameAktif(sock, resAsk.active_game_groups, Boolean(resAsk.game_session_active));
+                        }
                         if (resAsk.status === 'needs_approval' && resAsk.owner_dm && jidTujuanPengingat) {
                             sock.sendMessage(jidTujuanPengingat, { text: resAsk.owner_dm })
                                 .then((sentDm) => catatPesanBotTerkirim(sentDm))
@@ -1154,7 +1263,7 @@ async function connectToWhatsApp() {
                 }
 
                 // Tolak perintah slash khusus Owner bila dikirim oleh Non-Owner (DM atau saat tag/reply di grup)
-                if (!isOwner && (jenisSlash === 'admin_ask' || jenisSlash === 'owner_slash')) {
+                if (!isOwner && (jenisSlash === 'admin_ask' || jenisSlash === 'owner_slash' || jenisSlash === 'game_local')) {
                     if (!isGroup || taggedBot || replyKeBot) {
                         const sTolak = await sock.sendMessage(
                             from,
@@ -1162,6 +1271,26 @@ async function connectToWhatsApp() {
                             { quoted: msg }
                         );
                         catatPesanBotTerkirim(sTolak);
+                    }
+                    continue;
+                }
+
+                // 1c. Perintah lokal instan /game & /stopgame (khusus Owner, 0 ms tanpa cloud AI)
+                if (jenisSlash === 'game_local' && isOwner) {
+                    try {
+                        const resGame = await postApiJson('/game/control', {
+                            chat_id: from,
+                            is_group: isGroup,
+                            is_owner: true,
+                            teks: tanpaTagAwal
+                        }, 15000);
+                        sinkronGrupGameAktif(sock, resGame?.active_groups, Boolean(resGame?.game_session_active));
+                        if (resGame?.teks) {
+                            const sGm = await sock.sendMessage(from, { text: resGame.teks }, { quoted: msg });
+                            catatPesanBotTerkirim(sGm);
+                        }
+                    } catch (errGame) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /game: ${errGame.message}` }, { quoted: msg });
                     }
                     continue;
                 }
@@ -1434,6 +1563,7 @@ if (require.main === module) {
     const tutupRapi = (sinyal) => {
         console.log(`[Baileys] Menerima ${sinyal}, menutup penjadwal...`);
         hentikanPenjadwalPengingat();
+        hentikanLoopGame();
         if (timerReconnect) {
             clearTimeout(timerReconnect);
             timerReconnect = null;

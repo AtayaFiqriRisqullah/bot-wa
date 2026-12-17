@@ -2549,6 +2549,276 @@ class TestBotWA(unittest.TestCase):
             finally:
                 ask_srv.set_engine(eng_lama)
 
+    def test_decision_engine_lokal_dan_autoplay_roulette_blackjack(self):
+        import tempfile
+        from fastapi import HTTPException
+        import api_lokal
+        from ask_worker import game_agent, gemini_ask, server as ask_srv
+
+        # 1. Verifikasi Blackjack Exact DP Basic Strategy (Hard, Soft, Double eligibility)
+        self.assertEqual(game_agent.keputusan_blackjack(16, 10, is_soft=False, can_double=True)['aksi'], 'hit')
+        self.assertEqual(game_agent.keputusan_blackjack(16, 6, is_soft=False, can_double=True)['aksi'], 'stand')
+        self.assertEqual(game_agent.keputusan_blackjack(11, 6, is_soft=False, num_cards=2, can_double=True)['aksi'], 'double')
+        self.assertEqual(game_agent.keputusan_blackjack(11, 6, is_soft=False, num_cards=3, can_double=True)['aksi'], 'hit')
+        self.assertEqual(game_agent.keputusan_blackjack(17, 6, is_soft=True, num_cards=2, can_double=True)['aksi'], 'double')
+        self.assertEqual(game_agent.keputusan_blackjack(18, 9, is_soft=True, num_cards=2, can_double=True)['aksi'], 'hit')
+        self.assertEqual(game_agent.keputusan_blackjack(18, 2, is_soft=True, num_cards=2, can_double=True)['aksi'], 'stand')
+
+        # Parser live hand Blackjack (abaikan baris Player: @username, baca suit & soft Ace akurat)
+        hand_live = game_agent.parse_blackjack_hand_aktif(
+            '🃏 *BLACKJACK*\nPlayer: @BotKita\nKartu Kamu: A♠ 6♥ (17)\nKartu Dealer: 6♦ ?\nKetik /hit, /stand, atau /double!'
+        )
+        self.assertIsNotNone(hand_live)
+        self.assertEqual(hand_live['player_total'], 17)
+        self.assertTrue(hand_live['is_soft'])
+        self.assertEqual(hand_live['num_cards'], 2)
+        self.assertEqual(hand_live['dealer_upcard'], 6)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            eng = gemini_ask.AskEngine(data_dir=tmp_dir, api_key='KEY_UJI_GAME')
+
+            # 2. Kalibrasi empiris dealer Blackjack dari arsip (dealer bust 55% vs teori 28.2% -> Hard 12 vs 2 jadi Stand!)
+            self.assertEqual(game_agent.keputusan_blackjack(12, 2, is_soft=False)['aksi'], 'hit')
+            bj_hist = []
+            for i in range(60):
+                if i < 33:
+                    txt = '🃏 BLACKJACK\nKartu Kamu: 10♠ 8♥ (18)\nKartu Dealer: 10♦ 6♣ 8♠ (24)\nDealer bust! Kamu menang!'
+                else:
+                    txt = '🃏 BLACKJACK\nKartu Kamu: 10♠ 7♥ (17)\nKartu Dealer: 10♦ 9♣ (19)\nKamu kalah!'
+                bj_hist.append({'msg_id': f'bjh_{i}', 'sender_name': 'BotCasino', 'text': txt, 'ts': f'2026-12-15T10:{i % 60:02d}:00+07:00'})
+            eng.db.rekam_pesan_batch('grup_bj@g.us', bj_hist, chat_name='Grup BJ')
+            dec_kalib = game_agent.keputusan_blackjack(12, 2, is_soft=False, db=eng.db, chat_id='grup_bj@g.us', pengirim='BotCasino')
+            self.assertEqual(dec_kalib['aksi'], 'stand')
+            self.assertIn('dikalibrasi', dec_kalib['ringkasan'])
+
+            # 3. Roulette Adaptive EV: RNG adil (seeded pseudo-random 0..36) vs bias Markov vs bias Dozen d1 + Quarter-Kelly
+            import random as _rnd
+            rng = _rnd.Random(42)
+            fair_spins = []
+            for i in range(120):
+                n_spin = rng.randint(0, 36)
+                em = '🟢' if n_spin == 0 else ('🔴' if n_spin in game_agent.ROULETTE_RED else '⚫')
+                fair_spins.append({
+                    'msg_id': f'rf_{i}',
+                    'sender_name': 'BotCasino',
+                    'text': f'🎡 Roulette Hasil: {em} {n_spin}',
+                    'ts': '2026-12-15T11:00:00+07:00',
+                })
+            eng.db.rekam_pesan_batch('grup_fair@g.us', fair_spins, chat_name='Grup Fair')
+            dec_fair = game_agent.keputusan_roulette(eng.db, 'grup_fair@g.us', saldo=10000, min_bet=100, max_bet=500)
+            self.assertEqual(dec_fair['aksi'], 'bet')
+            self.assertEqual(dec_fair['bet'], 100)
+            self.assertEqual(dec_fair['mode'], 'konservatif_rng_adil')
+            dec_skip = game_agent.keputusan_roulette(eng.db, 'grup_fair@g.us', saldo=10000, min_bet=100, max_bet=500, hanya_saat_bias=True)
+            self.assertEqual(dec_skip['aksi'], 'skip')
+
+            # Bias transisi Markov murni pada warna (angka tersebar merata di d1/d2/d3 & ganjil/genap, tapi warna selalu selang-seling Merah <-> Hitam!)
+            red_pool = [1, 12, 14, 19, 25, 36]   # 3 ganjil, 3 genap; 2 di d1, 2 di d2, 2 di d3
+            blk_pool = [2, 11, 15, 20, 26, 35]   # 3 ganjil, 3 genap; 2 di d1, 2 di d2, 2 di d3
+            markov_spins = [
+                {
+                    'msg_id': f'rm_{i}',
+                    'sender_name': 'BotCasino',
+                    'text': f'🎡 Roulette Hasil: 🔴 {red_pool[(i // 2) % len(red_pool)]}' if i % 2 == 0 else f'🎡 Roulette Hasil: ⚫ {blk_pool[(i // 2) % len(blk_pool)]}',
+                    'ts': '2026-12-15T11:30:00+07:00',
+                }
+                for i in range(84)
+            ]
+            eng.db.rekam_pesan_batch('grup_markov@g.us', markov_spins, chat_name='Grup Markov')
+            dec_mkv = game_agent.keputusan_roulette(eng.db, 'grup_markov@g.us', saldo=10000, min_bet=100, max_bet=500)
+            self.assertTrue(dec_mkv['bias_terdeteksi'])
+            self.assertEqual(dec_mkv['choice'], 'merah')
+            self.assertGreater(dec_mkv['bet'], 100)
+            self.assertIn('markov', dec_mkv['ringkasan'])
+
+            # Bias kuat Dozen d1 (85 dari 120 spin keluar angka 1-12 -> EV sangat positif!)
+            bias_d1 = [
+                {'msg_id': f'rd_{i}', 'sender_name': 'BotCasino', 'text': f'🎡 Roulette Hasil: 🔴 {(i % 6) * 2 + 1}' if i < 85 else f'🎡 Roulette Hasil: ⚫ {20 + (i % 8) * 2}', 'ts': '2026-12-15T12:00:00+07:00'}
+                for i in range(120)
+            ]
+            eng.db.rekam_pesan_batch('grup_bias@g.us', bias_d1, chat_name='Grup Bias')
+            dec_bias = game_agent.keputusan_roulette(eng.db, 'grup_bias@g.us', saldo=10000, min_bet=100, max_bet=500)
+            self.assertTrue(dec_bias['bias_terdeteksi'])
+            self.assertEqual(dec_bias['choice'], 'd1')
+            self.assertGreater(dec_bias['bet'], 100)
+            self.assertLessEqual(dec_bias['bet'], 500)
+            self.assertTrue(dec_bias['command'].startswith('/roulette '))
+            self.assertTrue(dec_bias['command'].endswith(' d1'))
+
+            # 4. End-to-End Auto-Play Blackjack (/bj -> proteksi multiplayer -> /double -> Dealer bust +200 -> Take-Profit stop!)
+            mgr = eng.game_agent
+            t = 1000.0
+            res_start = mgr.mulai_sesi(
+                'grup_live_bj@g.us',
+                game='blackjack',
+                chat_name='Grup Live BJ',
+                modal_awal=5000,
+                min_bet=100,
+                max_bet=500,
+                stop_loss=500,
+                take_profit=200,
+                max_ronde=10,
+                bot_sender='BotCasino',
+                reply_to_bot=True,
+                delay_min=4.0,
+                delay_max=5.0,
+                sekarang_mono=t,
+            )
+            self.assertTrue(res_start['ok'])
+            self.assertTrue(res_start['game_session_active'])
+            self.assertEqual(res_start['next_command'], '/bj 100')
+
+            # Poll sebelum jeda habis -> belum rilis
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t + 0.5)['actions'], [])
+            # Poll setelah jeda -> rilis /bj 100
+            pol1 = mgr.poll_aksi(sekarang_mono=t + 1.5)
+            self.assertEqual(len(pol1['actions']), 1)
+            self.assertEqual(pol1['actions'][0]['text'], '/bj 100')
+            mgr.catat_command_terkirim('grup_live_bj@g.us', 'MSG_BOT_KITA_1')
+
+            # Proteksi multiplayer: pesan bot teman yang me-reply pesan pemain lain WAJIB diabaikan!
+            ev_orang_lain = mgr.proses_event_grup(
+                chat_id='grup_live_bj@g.us',
+                msg_id='ev_other',
+                sender_name='BotCasino',
+                text='🃏 BLACKJACK\nKartu Kamu: 10♠ 6♥ (16)\nKartu Dealer: 10♦ ?\nKetik /hit atau /stand!',
+                quoted_stanza_id='MSG_ORANG_LAIN_999',
+                sekarang_mono=t + 2.0,
+            )
+            self.assertFalse(ev_orang_lain['handled'])
+
+            # Balasan bot teman untuk ronde kita (Hard 11 vs Dealer 6 -> wajib pilih /double!)
+            ev_hand = mgr.proses_event_grup(
+                chat_id='grup_live_bj@g.us',
+                msg_id='ev_h1',
+                sender_name='BotCasino',
+                text='🃏 *BLACKJACK*\nKartu Kamu: 5♠ 6♥ (11)\nKartu Dealer: 6♦ ?\nKetik /hit, /stand, atau /double!',
+                quoted_stanza_id='MSG_BOT_KITA_1',
+                msg_key={'remoteJid': 'grup_live_bj@g.us', 'id': 'ev_h1'},
+                sekarang_mono=t + 2.5,
+            )
+            self.assertTrue(ev_hand['handled'])
+            self.assertEqual(ev_hand['decision'], '/double')
+
+            pol2 = mgr.poll_aksi(sekarang_mono=t + 10.0)
+            self.assertEqual(len(pol2['actions']), 1)
+            self.assertEqual(pol2['actions'][0]['text'], '/double')
+            self.assertEqual(pol2['actions'][0]['reply_msg_key']['id'], 'ev_h1')
+            mgr.catat_command_terkirim('grup_live_bj@g.us', 'MSG_BOT_KITA_2')
+
+            # Bot teman balas Dealer Bust -> profit +200 (2x bet 100) -> kena Take-Profit 200 -> Auto-Stop!
+            ev_win = mgr.proses_event_grup(
+                chat_id='grup_live_bj@g.us',
+                msg_id='ev_w1',
+                sender_name='BotCasino',
+                text='🃏 *BLACKJACK*\nKartu Kamu: 5♠ 6♥ 9♦ (20)\nKartu Dealer: 6♦ 10♣ 8♠ (24)\nDealer bust! Kamu menang!',
+                quoted_stanza_id='MSG_BOT_KITA_2',
+                sekarang_mono=t + 12.0,
+            )
+            self.assertTrue(ev_win['handled'])
+            self.assertFalse(ev_win['game_session_active'])
+            self.assertIn('Take-Profit tercapai', ev_win['owner_dm'])
+            self.assertIn('+200', ev_win['owner_dm'])
+
+            # 5. Auto-Play Roulette + Stop-Loss + Timeout Fail-Safe + Dry-Run
+            mgr.mulai_sesi(
+                'grup_live_rl@g.us',
+                game='roulette',
+                sumber_chat_id='grup_bias@g.us',
+                modal_awal=4000,
+                min_bet=100,
+                max_bet=200,
+                stop_loss=200,
+                take_profit=1000,
+                max_ronde=5,
+                bot_sender='BotCasino',
+                delay_min=4.0,
+                delay_max=5.0,
+                sekarang_mono=t + 20.0,
+            )
+            p_rl = mgr.poll_aksi(sekarang_mono=t + 22.0)
+            self.assertEqual(len(p_rl['actions']), 1)
+            self.assertEqual(p_rl['actions'][0]['text'], '/roulette 200 d1')
+            # Hasil keluar angka 30 (bukan d1) -> rugi -200 -> langsung kena Stop-Loss!
+            ev_lose = mgr.proses_event_grup(
+                chat_id='grup_live_rl@g.us',
+                msg_id='rl_l1',
+                sender_name='BotCasino',
+                text='🎡 Roulette Hasil: 🔴 30 Merah\nKamu kalah!',
+                sekarang_mono=t + 24.0,
+            )
+            self.assertTrue(ev_lose['handled'])
+            self.assertFalse(ev_lose['game_session_active'])
+            self.assertIn('Stop-Loss tercapai', ev_lose['owner_dm'])
+
+            # Timeout fail-safe (bot teman diam > 35 detik)
+            mgr.mulai_sesi(
+                'grup_to@g.us',
+                game='roulette',
+                modal_awal=5000,
+                min_bet=100,
+                timeout_balasan=20.0,
+                sekarang_mono=t + 30.0,
+            )
+            mgr.poll_aksi(sekarang_mono=t + 32.0)  # rilis bet -> masuk WAITING_RESULT
+            p_to = mgr.poll_aksi(sekarang_mono=t + 60.0)
+            self.assertFalse(p_to['game_session_active'])
+            self.assertEqual(len(p_to['owner_dms']), 1)
+            self.assertIn('timeout fail-safe', p_to['owner_dms'][0])
+
+            # 6. Endpoint Lokal /game/control (0 ms tanpa AI) & Isolasi Privasi ketat
+            tools_dm = [d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=False)[0]['function_declarations']]
+            tools_grup = [d['name'] for d in eng._deklarasi_tools(is_owner=True, is_group=True)[0]['function_declarations']]
+            tools_tamu = [d['name'] for d in eng._deklarasi_tools(is_owner=False, is_group=False)[0]['function_declarations']]
+            self.assertIn('auto_game', tools_dm)
+            self.assertNotIn('auto_game', tools_grup)
+            self.assertNotIn('auto_game', tools_tamu)
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_auto_game({'aksi': 'status'}, chat_id='g@g.us', is_owner=True, is_group=True)
+            with self.assertRaises(PermissionError):
+                eng._eksekusi_tool_auto_game({'aksi': 'status'}, chat_id='u@s.whatsapp.net', is_owner=False, is_group=False)
+
+            eng_lama = ask_srv._ENGINE
+            ask_srv.set_engine(eng)
+            try:
+                with patch.object(config, 'ASK_WORKER_URL', 'local'):
+                    # Non-owner ditolak HTTP 403
+                    with self.assertRaises(HTTPException) as cm_ng:
+                        api_lokal.game_control(
+                            api_lokal.GameControlBody(chat_id='dm', is_group=False, is_owner=False, teks='/game status')
+                        )
+                    self.assertEqual(cm_ng.exception.status_code, 403)
+
+                    # Owner shortcut lokal 0 ms
+                    r_bj_adv = api_lokal.game_control(
+                        api_lokal.GameControlBody(chat_id='dm', is_group=False, is_owner=True, teks='/game saran bj A 6 vs 6')
+                    )
+                    self.assertTrue(r_bj_adv['ok'])
+                    self.assertIn('/double', r_bj_adv['teks'])
+
+                    r_rl_adv = api_lokal.game_control(
+                        api_lokal.GameControlBody(chat_id='dm', is_group=False, is_owner=True, teks='/game saran roulette "Grup Bias"')
+                    )
+                    self.assertTrue(r_rl_adv['ok'])
+                    self.assertIn('d1', r_rl_adv['teks'])
+
+                    r_st = api_lokal.game_control(
+                        api_lokal.GameControlBody(
+                            chat_id='grup_bias@g.us', is_group=True, is_owner=True,
+                            teks='/game start roulette modal=5000 min=100 max=300 ronde=5 dry=true',
+                        )
+                    )
+                    self.assertTrue(r_st['ok'])
+                    self.assertTrue(r_st['game_session_active'])
+
+                    r_kill = api_lokal.game_control(
+                        api_lokal.GameControlBody(chat_id='dm', is_group=False, is_owner=True, teks='/stopgame')
+                    )
+                    self.assertTrue(r_kill['ok'])
+                    self.assertFalse(r_kill['game_session_active'])
+            finally:
+                ask_srv.set_engine(eng_lama)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

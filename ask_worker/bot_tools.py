@@ -22,6 +22,7 @@ NAMA_TOOL_PRIVAT_OWNER = frozenset({
     'gmail_bank',
     'jadwal_tugas',
     'catatan',
+    'auto_game',
     'konfirmasi_aksi_tertunda',
     'list_project_files',
     'search_project_files',
@@ -36,6 +37,10 @@ NAMA_TOOL_AMAN_OWNER = frozenset({
 NAMA_TOOL_ANALITIK_CHAT = frozenset({
     'arsip_chat',
     'analisis_game',
+})
+
+NAMA_TOOL_AUTO_GAME = frozenset({
+    'auto_game',
 })
 
 NAMA_TOOL_TERSTRUKTUR_BOT = frozenset({
@@ -614,6 +619,105 @@ def deklarasi_tools_domain(is_owner=False, is_group=False, ada_konfirmasi_tertun
                     'jumlah': {
                         'type': 'integer',
                         'description': 'Jumlah catatan yang ditampilkan (opsional untuk lihat).',
+                    },
+                },
+                'required': ['aksi'],
+            },
+        },
+        {
+            'name': 'auto_game',
+            'description': (
+                'Decision Engine Lokal & Kontrol Auto-Play Mandiri untuk Roulette (/roulette <bet> <choice>) '
+                'dan Blackjack (/bj <bet>, /hit, /stand, /double) berbasis seluruh data arsip SQLite (100% lokal). '
+                'Khusus DM pribadi Owner: bisa minta rekomendasi keputusan eksak (saran_roulette / saran_blackjack), '
+                'menjalankan Auto-Play mandiri di grup target dengan guardrails Stop-Loss/Take-Profit/Max-Ronde (mulai_auto), '
+                'melihat status/P&L (status), atau menghentikan sesi seketika (stop).'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'aksi': {
+                        'type': 'string',
+                        'enum': ['saran_roulette', 'saran_blackjack', 'mulai_auto', 'status', 'stop'],
+                        'description': 'Aksi decision engine / kontrol auto-play.',
+                    },
+                    'game': {
+                        'type': 'string',
+                        'enum': ['roulette', 'blackjack'],
+                        'description': 'Jenis permainan (wajib untuk aksi mulai_auto).',
+                    },
+                    'chat_target': {
+                        'type': 'string',
+                        'description': 'Nama grup atau chat_id tujuan live (@g.us) / sumber arsip (bisa dicek via arsip_chat aksi="daftar_chat").',
+                    },
+                    'sumber_data': {
+                        'type': 'string',
+                        'description': 'Opsional nama/chat_id arsip lain (mis. hasil impor .txt) sebagai sumber statistik saat main di grup live.',
+                    },
+                    'kartu_pemain': {
+                        'type': 'string',
+                        'description': 'Khusus saran_blackjack: kartu atau total pemain, mis. "A 6", "10 6", "soft 17", atau "16".',
+                    },
+                    'kartu_dealer': {
+                        'type': 'string',
+                        'description': 'Khusus saran_blackjack: 1 kartu terbuka dealer, mis. "6", "10", "K", atau "A".',
+                    },
+                    'bisa_double': {
+                        'type': 'boolean',
+                        'description': 'Khusus saran_blackjack: apakah boleh /double (default true pada 2 kartu awal).',
+                    },
+                    'modal_awal': {
+                        'type': 'integer',
+                        'description': 'Saldo/modal awal sesi (default 10000).',
+                    },
+                    'min_bet': {
+                        'type': 'integer',
+                        'description': 'Taruhan minimum per ronde (default 100).',
+                    },
+                    'max_bet': {
+                        'type': 'integer',
+                        'description': 'Taruhan maksimum per ronde (default 5x min_bet).',
+                    },
+                    'stop_loss': {
+                        'type': 'integer',
+                        'description': 'Batas rugi bersih maksimal sebelum otomatis berhenti.',
+                    },
+                    'take_profit': {
+                        'type': 'integer',
+                        'description': 'Target untung bersih sebelum otomatis berhenti.',
+                    },
+                    'max_ronde': {
+                        'type': 'integer',
+                        'description': 'Jumlah ronde maksimal dalam 1 sesi (default 20).',
+                    },
+                    'bot_sender': {
+                        'type': 'string',
+                        'description': 'Nama atau nomor bot game teman di grup (untuk memfilter balasan & mencegah salah baca giliran orang lain).',
+                    },
+                    'hanya_saat_bias': {
+                        'type': 'boolean',
+                        'description': 'Jika true, di Roulette bot hanya memasang taruhan saat arsip membuktikan bias statistik (EV > 0 & p < 0.05).',
+                    },
+                    'reply_to_bot': {
+                        'type': 'boolean',
+                        'description': 'Jika true, /hit /stand /double dikirim dengan me-reply pesan kartu bot teman.',
+                    },
+                    'mode': {
+                        'type': 'string',
+                        'enum': ['auto', 'dry_run'],
+                        'description': 'auto=kirim command sungguhan ke grup; dry_run=simulasi tanpa mengirim ke bot teman.',
+                    },
+                    'delay_min': {
+                        'type': 'number',
+                        'description': 'Jeda acak minimum antar-aksi dalam detik (default 4).',
+                    },
+                    'delay_max': {
+                        'type': 'number',
+                        'description': 'Jeda acak maksimum antar-aksi dalam detik (default 9).',
+                    },
+                    'prefix_cmd': {
+                        'type': 'string',
+                        'description': 'Prefix command bot teman jika bukan "/" (mis. "." atau "!").',
                     },
                 },
                 'required': ['aksi'],

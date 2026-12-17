@@ -150,6 +150,14 @@ def _panggil_ask_worker(path, body, timeout=60):
             return ask_srv.approve_request(ask_srv.ApproveBody(**body))
         if path == '/persona':
             return ask_srv.manage_persona(ask_srv.PersonaBody(**body))
+        if path == '/game/control':
+            return ask_srv.game_control(ask_srv.GameControlBody(**body))
+        if path == '/game/event':
+            return ask_srv.game_event(ask_srv.GameEventBody(**body))
+        if path == '/game/poll':
+            return ask_srv.game_poll()
+        if path == '/game/sent':
+            return ask_srv.game_sent(ask_srv.GameSentBody(**body))
         raise HTTPException(status_code=404, detail=f'Endpoint worker tidak dikenal: {path}')
 
     headers = {}
@@ -329,6 +337,52 @@ def ask_approve(body: AskApproveBody):
 @app.post('/ask/persona')
 def ask_persona(body: AskPersonaBody):
     return _panggil_ask_worker('/persona', body.model_dump(), timeout=15)
+
+
+class GameControlBody(BaseModel):
+    chat_id: str
+    is_group: bool = False
+    is_owner: bool = False
+    teks: str = ''
+
+
+class GameEventBody(BaseModel):
+    chat_id: str
+    msg_id: str = ''
+    sender_jid: str = ''
+    sender_name: str = ''
+    sender_phone: str = ''
+    text: str = ''
+    quoted_stanza_id: str = ''
+    mentioned_jids: list[str] = []
+    bot_phone: str = ''
+    bot_lid: str = ''
+    msg_key: dict[str, Any] | None = None
+
+
+class GameSentBody(BaseModel):
+    chat_id: str
+    wa_msg_id: str = ''
+
+
+@app.post('/game/control')
+def game_control(body: GameControlBody):
+    return _panggil_ask_worker('/game/control', body.model_dump(), timeout=15)
+
+
+@app.post('/game/event')
+def game_event(body: GameEventBody):
+    return _panggil_ask_worker('/game/event', body.model_dump(), timeout=15)
+
+
+@app.post('/game/poll')
+def game_poll():
+    return _panggil_ask_worker('/game/poll', {}, timeout=15)
+
+
+@app.post('/game/sent')
+def game_sent(body: GameSentBody):
+    return _panggil_ask_worker('/game/sent', body.model_dump(), timeout=10)
 
 
 # ---------------------------------------------------------------------------

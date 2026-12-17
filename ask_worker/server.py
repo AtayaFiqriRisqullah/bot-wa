@@ -153,6 +153,7 @@ def health():
         'rag_engine': 'fts5' if getattr(eng.db, 'fts5_aktif', False) else 'keyword_fallback',
         'max_history_per_chat': eng.db.batas_arsip_per_chat(),
         'total_archived_messages': eng.db.total_pesan_tersimpan(),
+        'active_game_groups': eng.game_agent.grup_aktif(),
         'cooldown_models': eng.cooldown_model.status(),
         'circuit': eng.sirkuit.status(),
     }
@@ -276,3 +277,76 @@ def manage_persona(body: PersonaBody):
         isi = eng.reset_persona()
         return {'ok': True, 'teks': f'🔄 Personality /ask dikembalikan ke bawaan:\n\n{isi}'}
     return {'ok': True, 'teks': f'🎭 Personality /ask saat ini:\n\n{eng.baca_persona()}'}
+
+
+class GameControlBody(BaseModel):
+    chat_id: str
+    is_group: bool = False
+    is_owner: bool = False
+    teks: str = ''
+
+
+class GameEventBody(BaseModel):
+    chat_id: str
+    msg_id: str = ''
+    sender_jid: str = ''
+    sender_name: str = ''
+    sender_phone: str = ''
+    text: str = ''
+    quoted_stanza_id: str = ''
+    mentioned_jids: list[str] = []
+    bot_phone: str = ''
+    bot_lid: str = ''
+    msg_key: dict[str, Any] | None = None
+
+
+class GameSentBody(BaseModel):
+    chat_id: str
+    wa_msg_id: str = ''
+
+
+@app.post('/game/control', dependencies=[Depends(_verifikasi_token)])
+def game_control(body: GameControlBody):
+    if not body.is_owner:
+        raise HTTPException(status_code=403, detail='Perintah /game hanya diizinkan untuk Owner.')
+    from ask_worker.game_agent import jalankan_perintah_game_lokal
+    eng = get_engine()
+    return jalankan_perintah_game_lokal(
+        eng.game_agent,
+        eng.db,
+        body.teks,
+        chat_id=body.chat_id,
+        is_group=body.is_group,
+    )
+
+
+@app.post('/game/event', dependencies=[Depends(_verifikasi_token)])
+def game_event(body: GameEventBody):
+    eng = get_engine()
+    return eng.game_agent.proses_event_grup(
+        chat_id=body.chat_id,
+        msg_id=body.msg_id,
+        sender_jid=body.sender_jid,
+        sender_name=body.sender_name,
+        sender_phone=body.sender_phone,
+        text=body.text,
+        quoted_stanza_id=body.quoted_stanza_id,
+        mentioned_jids=body.mentioned_jids,
+        bot_phone=body.bot_phone,
+        bot_lid=body.bot_lid,
+        msg_key=body.msg_key,
+    )
+
+
+@app.post('/game/poll', dependencies=[Depends(_verifikasi_token)])
+def game_poll():
+    eng = get_engine()
+    return eng.game_agent.poll_aksi()
+
+
+@app.post('/game/sent', dependencies=[Depends(_verifikasi_token)])
+def game_sent(body: GameSentBody):
+    eng = get_engine()
+    eng.game_agent.catat_command_terkirim(body.chat_id, body.wa_msg_id)
+    return {'ok': True}
+
