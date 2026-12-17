@@ -16,6 +16,7 @@ morgana_sync.json
 gmail_credentials.json
 gmail_token.json
 gmail_sync.json
+data/
 ask_worker/.env
 ask_worker/memori.db*
 ask_worker/inbox/

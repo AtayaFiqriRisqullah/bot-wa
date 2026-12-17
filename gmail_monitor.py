@@ -2,7 +2,7 @@
 
 Desain:
 - Menggunakan gmail.readonly melalui gmail_token.json (atau GMAIL_TOKEN_JSON).
-- Parser hybrid: regex lokal terlebih dahulu (0 biaya API), fallback ke Gemini bila format baru.
+- Parser 100% regex lokal tanpa biaya API / tanpa cloud AI.
 - Deduplikasi berlapis: Gmail message_id + batas waktu aktif + riwayat manual (+/-30 menit).
 - Setiap entri yang dicatat masuk ke riwayat.json (bisa /undo) dan diberi ID #gN (bisa /koreksi).
 """
@@ -22,8 +22,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 import config
-from ai_input import (KATEGORI_VALID, InputAIGagal, _deteksi_kategori, _ekstrak_json,
-                      _panggil_gemini, ai_tersedia)
+from parser_lokal import KATEGORI_VALID, _deteksi_kategori
 from google_akses import muat_token_gmail, simpan_token_gmail
 from penyimpanan import (GAGAL_JARINGAN, TabTidakAda, WIB,
                          ambil_saldo, baca_gmail_sync, cari_kemiripan_riwayat,
@@ -386,72 +385,9 @@ def parse_email_bank_lokal(pengirim, subjek, isi):
     }
 
 
-def parse_email_bank_ai(pengirim, subjek, isi):
-    """Fallback parser Gemini untuk email notifikasi bank berformat baru/tidak standar."""
-    if not ai_tersedia() or not getattr(config, 'GEMINI_API_KEY', ''):
-        return None
-    bank_awal = deteksi_bank_email(pengirim, subjek, isi)
-    if not bank_awal:
-        return None
-    if _EMAIL_ABAIKAN_RE.search(f'{subjek}\n{isi}'[:1000]):
-        return None
-
-    cuplikan = (isi or '')[:2200]
-    prompt = (
-        'Kamu parser email notifikasi transaksi bank Indonesia (BNI dan Mandiri).\n'
-        'Analisis email di bawah dan kembalikan JSON SAJA:\n'
-        '{\n'
-        '  "cocok": true,\n'
-        '  "bank": "BNI" | "Mandiri",\n'
-        '  "jenis": "qris_debit" | "transfer_keluar" | "tarik_tunai" | "pemasukan_bank",\n'
-        '  "nominal": 25000,\n'
-        '  "merchant": "nama merchant/pengirim/tujuan singkat maks 40 karakter",\n'
-        '  "kategori": "Jajan" | "Alat" | "Mingguan&Bulanan" | "Hiburan"\n'
-        '}\n'
-        'Jika email ini BUKAN notifikasi transaksi berhasil (misal OTP, gagal, promo, e-statement), '
-        'kembalikan {"cocok": false}.\n\n'
-        f'Pengirim: {pengirim}\nSubjek: {subjek}\nIsi:\n{cuplikan}'
-    )
-    try:
-        jawaban = _panggil_gemini([{'text': prompt}], minta_json=True, timeout=30)
-        data = _ekstrak_json(jawaban)
-    except (InputAIGagal, ValueError):
-        return None
-    if not isinstance(data, dict) or not data.get('cocok'):
-        return None
-
-    bank = str(data.get('bank') or bank_awal).strip()
-    if bank not in ('BNI', 'Mandiri'):
-        bank = bank_awal
-    jenis = str(data.get('jenis') or '').strip().lower()
-    if jenis not in ('qris_debit', 'transfer_keluar', 'tarik_tunai', 'pemasukan_bank'):
-        return None
-    try:
-        nominal = int(round(float(data.get('nominal') or 0)))
-    except (TypeError, ValueError):
-        return None
-    if nominal <= 0:
-        return None
-    kategori = str(data.get('kategori') or 'Jajan').strip()
-    if kategori not in KATEGORI_VALID:
-        kategori = 'Jajan'
-    merchant = str(data.get('merchant') or 'Transaksi Bank').strip()[:60] or 'Transaksi Bank'
-    return {
-        'bank': bank,
-        'jenis': jenis,
-        'nominal': nominal,
-        'merchant': merchant,
-        'kategori': kategori,
-        'sumber_parse': 'gemini',
-    }
-
-
 def parse_email_bank(pengirim, subjek, isi):
-    """Parse email bank: regex lokal dulu, fallback Gemini hanya jika regex belum mengenali."""
-    hasil = parse_email_bank_lokal(pengirim, subjek, isi)
-    if hasil is not None:
-        return hasil
-    return parse_email_bank_ai(pengirim, subjek, isi)
+    """Parse email bank 100% secara lokal memakai regex (tanpa API AI)."""
+    return parse_email_bank_lokal(pengirim, subjek, isi)
 
 
 def _rupiah(angka):

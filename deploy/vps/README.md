@@ -1,8 +1,8 @@
-# Panduan Deploy VPS 24 Jam (`bot-wa` + Gmail Bank + `/ask` Terisolasi + Media Bridge)
+# Panduan Deploy VPS 24 Jam (`bot-wa`: Auto-Play Roulette & Blackjack + Keuangan + Cuaca + Gmail + Media Bridge)
 
-## 1. Persiapan Awal di VPS (Ubuntu/Debian, RAM minimal 1 GB)
+Arsitektur 100% lokal tanpa AI/LLM eksternal — cukup 1 user Linux (`botwa`) dan 2 service systemd (`botwa-api` + `botwa-baileys`), sangat ringan (RAM < 200 MB).
 
-Jalankan skrip provisioning otomatis untuk membuat 2 user Linux terisolasi (`botwa` untuk keuangan/WA/Gmail dan `botask` untuk worker publik `/ask`):
+## 1. Persiapan Awal di VPS (Ubuntu/Debian, RAM minimal 512 MB – 1 GB)
 
 ```bash
 git clone https://github.com/AtayaFiqriRisqullah/bot-wa.git /tmp/bot-wa-init
@@ -10,23 +10,17 @@ sudo bash /tmp/bot-wa-init/deploy/vps/setup_vps.sh
 rm -rf /tmp/bot-wa-init
 ```
 
-## 2. Konfigurasi Kredensial
+## 2. Konfigurasi Kredensial (`/home/botwa/bot-wa/.env`)
 
-### A. User `botwa` (`/home/botwa/bot-wa/.env`)
 Salin `.env.example` menjadi `.env`, set `chmod 600 /home/botwa/bot-wa/.env`, lalu isi:
-- `NOMOR_KAMU`, `SHEET_ID`, `CALENDAR_ID`, `CATATAN_DOC_ID`, `GEMINI_API_KEY`
-- `ASK_AKTIF=true`
-- `ASK_WORKER_URL=http://127.0.0.1:8090`
-- `ASK_INTERNAL_TOKEN=<salin persis dari /home/botask/agent/.env>`
-- `MEDIA_BRIDGE_TOKEN=<token acak: openssl rand -hex 24>`
-- `MEDIA_DEFAULT_PLAYER=youtube` (atau `spotify`)
+- `NOMOR_KAMU` (nomor WhatsApp Owner)
+- `SHEET_ID`, `CALENDAR_ID`, `CATATAN_DOC_ID` (opsional untuk fitur keuangan/jadwal/catatan)
+- `MAX_HISTORY_PER_CHAT=50000`, `SYNC_HISTORY=true` (arsip chat grup SQLite untuk statistik & Auto-Play Roulette/Blackjack)
+- `MEDIA_BRIDGE_TOKEN=<token acak: openssl rand -hex 24>` & `MEDIA_DEFAULT_PLAYER=youtube` (opsional untuk kontrol lagu PC)
 
-Salin juga `kunci-google.json` ke `/home/botwa/bot-wa/kunci-google.json` (`chmod 600`).
+Salin juga `kunci-google.json` ke `/home/botwa/bot-wa/kunci-google.json` (`chmod 600`). Tidak perlu API key AI apa pun.
 
-### B. User Terisolasi `botask` (`/home/botask/agent/.env`)
-Isi `ASK_GEMINI_API_KEY` di `/home/botask/agent/.env`. User `botask` berjalan dengan `ProtectHome=tmpfs` sehingga **tidak dapat membaca** `.env`, `kunci-google.json`, `gmail_token.json`, atau `auth_info` milik `botwa`.
-
-### C. Otorisasi Gmail Read-Only (`BNI` & `Mandiri`)
+### Otorisasi Gmail Read-Only (`BNI` & `Mandiri`, Opsional)
 1. Di Google Cloud Console (project yang sama), aktifkan **Gmail API** lalu buat **OAuth Client ID (Desktop App)** dan unduh sebagai `/home/botwa/bot-wa/gmail_credentials.json` (`chmod 600`).
 2. Jalankan otorisasi satu kali (mode headless untuk VPS SSH):
    ```bash
@@ -39,9 +33,9 @@ Isi `ASK_GEMINI_API_KEY` di `/home/botask/agent/.env`. User `botask` berjalan de
    ```bash
    pkill -f node && pkill -f python
    ```
-2. Nyalakan ketiga layanan di VPS:
+2. Nyalakan kedua layanan di VPS:
    ```bash
-   sudo systemctl start botask-worker botwa-api botwa-baileys
+   sudo systemctl start botwa-api botwa-baileys
    ```
 3. Lihat QR WhatsApp pertama kali dan scan dengan HP nomor bot:
    ```bash
@@ -55,10 +49,10 @@ Isi `ASK_GEMINI_API_KEY` di `/home/botask/agent/.env`. User `botask` berjalan de
    - Isi **VPS Bridge URL**: `https://media.domainkamu.com` (atau `http://IP_VPS:8000` jika sementara via tunnel/VPN).
    - Isi **Bridge Token** persis sama dengan `MEDIA_BRIDGE_TOKEN` di VPS.
    - Pilih **Default Player** (`YouTube` atau `Spotify`) lalu klik **TEST** dan **SAVE**.
-3. Dari WhatsApp owner (`NOMOR_KAMU`), uji: `/lagu status`, `/play beneath the mask`, `/pause`, `/next`, `/stop`.
+3. Dari WhatsApp Owner (`NOMOR_KAMU`), uji: `/lagu status`, `/play beneath the mask`, `/pause`, `/next`, `/stop`.
 
 ## 5. Backup Harian (Opsional via Cron)
 ```bash
 # Tambahkan via: sudo crontab -e
-0 3 * * * sqlite3 /home/botask/agent/memori.db ".backup '/var/backups/botask-memori.db'" && tar -czf /var/backups/botwa-state.tar.gz /home/botwa/bot-wa/*.json 2>/dev/null
+0 3 * * * sqlite3 /home/botwa/bot-wa/data/arsip_game.db ".backup '/var/backups/botwa-arsip-game.db'" && tar -czf /var/backups/botwa-state.tar.gz /home/botwa/bot-wa/*.json 2>/dev/null
 ```

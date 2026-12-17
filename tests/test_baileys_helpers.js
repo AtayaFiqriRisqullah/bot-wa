@@ -22,25 +22,29 @@ Module._load = function (request, parent, isMain) {
 };
 
 const {
-    ASK_AKTIF,
+    SYNC_HISTORY,
+    PERINTAH_GRUP_AMAN,
+    PERINTAH_KLASIK_BOT,
     normalisasiNomor,
     apakahOwner,
     identitasBot,
-    apakahTagBot,
-    apakahReplyKeBot,
     deteksiBalasanKontekstual,
-    apakahCaptionUntukAsk,
-    bersihkanPemicuAsk,
     klasifikasiPerintahSlash,
+    apakahDokumenExportTxt,
     sudahDiprosesPesan,
-    siapkanMentionTeks,
     ambilTeksDariIsi,
     konversiTimestampKeWibIso,
     ambilInfoPesan,
     bukaIsiPesan
 } = require('../bot-baileys/index');
 
-assert.strictEqual(ASK_AKTIF, true);
+assert.strictEqual(SYNC_HISTORY, true);
+assert.strictEqual(PERINTAH_GRUP_AMAN.has('/cuaca'), true);
+assert.strictEqual(PERINTAH_GRUP_AMAN.has('/play'), true);
+assert.strictEqual(PERINTAH_GRUP_AMAN.has('/roulette'), false);
+assert.strictEqual(PERINTAH_KLASIK_BOT.has('/saldo'), true);
+assert.strictEqual(PERINTAH_KLASIK_BOT.has('/rekap'), true);
+assert.strictEqual(PERINTAH_KLASIK_BOT.has('/ask'), false);
 
 const wl = {
     nomorSet: new Set(['628123456789']),
@@ -61,137 +65,81 @@ assert.strictEqual(
     false
 );
 
-// 2. Cek deteksi @tag bot & reply ke pesan bot (PN, LID, dan jejak stanzaId)
+// 2. Identitas bot (PN + LID)
 const sockFake = { user: { id: '628777888999:14@s.whatsapp.net', lid: '44556677:2@lid' } };
-assert.deepStrictEqual(identitasBot(sockFake).phoneDigits, '628777888999');
-assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['628777888999@s.whatsapp.net'] }), true);
-assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['44556677@lid'] }), true);
-assert.strictEqual(apakahTagBot(sockFake, { mentionedJid: ['628111111111@s.whatsapp.net'] }), false);
+assert.strictEqual(identitasBot(sockFake).phoneDigits, '628777888999');
+assert.strictEqual(identitasBot(sockFake).lidBase, '44556677');
 
-const jejakFake = new Set(['BOT_MSG_99']);
-assert.strictEqual(
-    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '628777888999@s.whatsapp.net' }, jejakFake),
-    true
-);
-assert.strictEqual(
-    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '44556677@lid' }, jejakFake),
-    true
-);
-assert.strictEqual(
-    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, stanzaId: 'BOT_MSG_99', participant: '' }, jejakFake),
-    true
-);
-assert.strictEqual(
-    apakahReplyKeBot(sockFake, { quotedMessage: { conversation: 'hi' }, participant: '628111111111@s.whatsapp.net' }, jejakFake),
-    false
-);
-
-// 3. Aksi kontekstual via Reply (approval, koreksi bank #gN, hapus pesan AI)
+// 3. Aksi kontekstual via Reply (koreksi bank #gN & undo, khusus Owner)
 assert.deepStrictEqual(
-    deteksiBalasanKontekstual('gas', '🛡️ *Persetujuan Outbox AI (A12)*\nReply ok/tolak', true, true),
-    { tipe: 'approve', code: 'A12', setuju: true }
-);
-assert.deepStrictEqual(
-    deteksiBalasanKontekstual('ok', '🛡️ *Persetujuan Outbox Fairy (A15)*\nReply ok/tolak', true, true),
-    { tipe: 'approve', code: 'A15', setuju: true }
-);
-assert.deepStrictEqual(
-    deteksiBalasanKontekstual('tolak', 'Balas */setuju A7* atau */tolak A7*', true, true),
-    { tipe: 'approve', code: 'A7', setuju: false }
-);
-assert.deepStrictEqual(
-    deteksiBalasanKontekstual('jajan', '🏦 Transaksi BNI #g3 Rp40.000 (Alat)', true, true),
+    deteksiBalasanKontekstual('jajan', '🏦 Transaksi BNI #g3 Rp40.000 (Alat)', true),
     { tipe: 'proses', teks: '/koreksi #g3 jajan' }
 );
 assert.deepStrictEqual(
-    deteksiBalasanKontekstual('ganti ke makan', '🏦 Transaksi BNI #g4 Rp20.000 (Alat)', true, true),
+    deteksiBalasanKontekstual('ganti ke makan', '🏦 Transaksi BNI #g4 Rp20.000 (Alat)', true),
     { tipe: 'proses', teks: '/koreksi #g4 jajan' }
 );
 assert.deepStrictEqual(
-    deteksiBalasanKontekstual('hapus', 'Afirmatif, Master.', true, true),
-    { tipe: 'clear_quoted' }
+    deteksiBalasanKontekstual('undo', '🏦 Transaksi BNI #g5 Rp20.000 (Alat)', true),
+    { tipe: 'proses', teks: '/undo' }
 );
-// Non-owner tidak boleh memicu aksi kontekstual owner
 assert.strictEqual(
-    deteksiBalasanKontekstual('ok', '🛡️ *Persetujuan Outbox Fairy (A12)*', false, true),
+    deteksiBalasanKontekstual('jajan', '🏦 Transaksi BNI #g3 Rp40.000 (Alat)', false),
     null
 );
 
-// 4. Deteksi caption foto untuk Fairy AI vs Scan Struk
-assert.strictEqual(apakahCaptionUntukAsk(''), false);
-assert.strictEqual(apakahCaptionUntukAsk('struk indomaret qris'), false);
-assert.strictEqual(apakahCaptionUntukAsk('jelaskan error di screenshot ini'), true);
-assert.strictEqual(apakahCaptionUntukAsk('ini tanaman apa?'), true);
-assert.strictEqual(apakahCaptionUntukAsk('! analisis grafik ini'), true);
+// 4. Deteksi dokumen .txt Export Chat WA
+assert.strictEqual(apakahDokumenExportTxt({ fileName: 'Chat WhatsApp dengan Grup Casino.txt', mimetype: 'text/plain' }), true);
+assert.strictEqual(apakahDokumenExportTxt({ fileName: 'arsip.TXT', mimetype: 'application/octet-stream' }), true);
+assert.strictEqual(apakahDokumenExportTxt({ fileName: 'foto.pdf', mimetype: 'application/pdf' }), false);
 
-// 5. Pembersihan pemicu /ask dan @tag bot
-assert.strictEqual(bersihkanPemicuAsk('/ask siapa penemu python?', sockFake), 'siapa penemu python?');
-assert.strictEqual(bersihkanPemicuAsk('@628777888999 jelaskan hukum newton', sockFake), 'jelaskan hukum newton');
-assert.strictEqual(bersihkanPemicuAsk('@44556677 /ask ringkas grup', sockFake), 'ringkas grup');
-
-// 6. Konversi @Nama menjadi mention asli + proteksi email & code block
-const peserta = [
-    { jid: '628111111@s.whatsapp.net', display_name: 'Budi Santoso', push_name: 'Budi' },
-    { jid: '778899@lid', display_name: 'Andi Wijaya', push_name: 'Andi' }
-];
-const resMention = siapkanMentionTeks(
-    'Halo @Budi dan @Andi Wijaya, email admin@budi.com serta ```@Budi``` tetap utuh.',
-    peserta
-);
-assert.strictEqual(
-    resMention.text,
-    'Halo @628111111 dan @778899, email admin@budi.com serta ```@Budi``` tetap utuh.'
-);
-assert.deepStrictEqual(
-    resMention.mentions.slice().sort(),
-    ['628111111@s.whatsapp.net', '778899@lid'].sort()
-);
-
-// 7. Unwrapping ephemeral / quoted text
+// 5. Unwrapping ephemeral / quoted text
 const pesanWrapped = bukaIsiPesan({
     ephemeralMessage: {
         message: {
             extendedTextMessage: {
-                text: '/clear 2',
+                text: '/game status',
                 contextInfo: {
                     stanzaId: 'MSG_TARGET_1',
-                    quotedMessage: { conversation: 'Ini jawaban AI sebelumnya' }
+                    quotedMessage: { conversation: '🎡 Roulette Hasil: 🔴 17' }
                 }
             }
         }
     }
 });
 const info = ambilInfoPesan(pesanWrapped);
-assert.strictEqual(info.teks, '/clear 2');
-assert.strictEqual(info.quotedText, 'Ini jawaban AI sebelumnya');
+assert.strictEqual(info.teks, '/game status');
+assert.strictEqual(info.quotedText, '🎡 Roulette Hasil: 🔴 17');
 assert.strictEqual(info.contextInfo.stanzaId, 'MSG_TARGET_1');
 assert.strictEqual(normalisasiNomor('0812-3456-789'), '628123456789');
 
-// 8. Klasifikasi perintah slash (bantuan publik vs admin vs owner-only vs /ask)
+// 6. Klasifikasi perintah slash (bantuan, game_local, owner_slash, unknown_slash anti-bentrok bot teman)
 assert.strictEqual(klasifikasiPerintahSlash('/bantuan'), 'bantuan');
 assert.strictEqual(klasifikasiPerintahSlash('/help'), 'bantuan');
 assert.strictEqual(klasifikasiPerintahSlash('/menu@bot'), 'bantuan');
-assert.strictEqual(klasifikasiPerintahSlash('/ask off'), 'admin_ask');
-assert.strictEqual(klasifikasiPerintahSlash('/clear 2'), 'admin_ask');
-assert.strictEqual(klasifikasiPerintahSlash('/persona reset'), 'admin_ask');
-assert.strictEqual(klasifikasiPerintahSlash('/setuju A12'), 'admin_ask');
 assert.strictEqual(klasifikasiPerintahSlash('/game status'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/game arsip'), 'game_local');
+assert.strictEqual(klasifikasiPerintahSlash('/game stats roulette'), 'game_local');
 assert.strictEqual(klasifikasiPerintahSlash('/game saran bj A 6 vs 6'), 'game_local');
 assert.strictEqual(klasifikasiPerintahSlash('/stopgame'), 'game_local');
 assert.strictEqual(klasifikasiPerintahSlash('/saldo'), 'owner_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/cuaca jakarta'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/out 15rb kopi'), 'owner_slash');
 assert.strictEqual(klasifikasiPerintahSlash('/play lofi'), 'owner_slash');
-assert.strictEqual(klasifikasiPerintahSlash('/ask halo fairy'), null);
+assert.strictEqual(klasifikasiPerintahSlash('/roulette 100 merah'), 'unknown_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/bj 100'), 'unknown_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/hit'), 'unknown_slash');
+assert.strictEqual(klasifikasiPerintahSlash('/ask halo'), 'unknown_slash');
 assert.strictEqual(klasifikasiPerintahSlash('halo biasa'), null);
 
-// 9. Deduplikasi message ID agar pesan yang sama tidak diproses 2 kali
+// 7. Deduplikasi message ID agar pesan yang sama tidak diproses 2 kali
 const jejakDup = new Set();
 assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), false);
 assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_1', jejakDup), true);
 assert.strictEqual(sudahDiprosesPesan('MSG_UNIK_2', jejakDup), false);
 assert.strictEqual(sudahDiprosesPesan('', jejakDup), false);
 
-// 10. Ekstraksi teks format bot game WA (buttons, template, list, interactive) & konversi timestamp WIB
+// 8. Ekstraksi teks format bot game WA (buttons, template, list, interactive) & konversi timestamp WIB
 assert.strictEqual(
     ambilInfoPesan({
         buttonsMessage: { contentText: '🎡 Roulette Hasil: 🔴 17', footerText: 'BotCasino' }

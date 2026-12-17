@@ -1,42 +1,74 @@
 import asyncio
-import hmac
+import base64
+import binascii
+import os
+import re
+import tempfile
+import threading
 from typing import Any
 
-import requests
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 import config
+from game_engine import GameAutoManager, MemoriDB, jalankan_perintah_game_lokal
 from media_hub import hub_media
-from otak import (
-    pengingat_berkala,
-    proses_media,
-    proses_pesan_lengkap,
-    ringkasan_konteks_lokal_owner,
-)
+from otak import pengingat_berkala, proses_pesan_lengkap
 
-app = FastAPI(title='Bot WA Keuangan & Produktivitas')
+app = FastAPI(title='Bot WA Auto-Play Game & Asisten Lokal')
+
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_MAKS_IMPOR_TXT_BYTE = 25 * 1024 * 1024  # 25 MB
+
+_game_lock = threading.Lock()
+_game_db: MemoriDB | None = None
+_game_mgr: GameAutoManager | None = None
+
+
+def _resolve_game_db_path() -> str:
+    """Tentukan lokasi database SQLite arsip game dengan kompatibilitas arsip lama."""
+    custom = (getattr(config, 'GAME_DB_PATH', '') or '').strip()
+    if custom:
+        return custom
+    legacy = os.path.join(_BASE_DIR, 'ask_worker', 'memori.db')
+    if os.path.isfile(legacy):
+        return legacy
+    return os.path.join(_BASE_DIR, 'data', 'arsip_game.db')
+
+
+def get_game_engine() -> tuple[MemoriDB, GameAutoManager]:
+    """Ambil singleton (MemoriDB, GameAutoManager) 100% lokal."""
+    global _game_db, _game_mgr
+    with _game_lock:
+        if _game_db is None:
+            db_path = _resolve_game_db_path()
+            parent = os.path.dirname(os.path.abspath(db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            _game_db = MemoriDB(db_path)
+        if _game_mgr is None:
+            _game_mgr = GameAutoManager(_game_db)
+        return _game_db, _game_mgr
+
+
+def set_game_engine(db: MemoriDB | None, mgr: GameAutoManager | None = None) -> None:
+    """Override singleton game engine (berguna untuk pengujian unit)."""
+    global _game_db, _game_mgr
+    with _game_lock:
+        _game_db = db
+        _game_mgr = mgr if mgr is not None else (GameAutoManager(db) if db is not None else None)
 
 
 class PesanMasuk(BaseModel):
     teks: str
     pengirim: str = 'default'
-    mode_dm_ask: bool = False
     is_owner: bool = True
     is_group: bool = False
 
 
-class MediaMasuk(BaseModel):
-    jenis: str              # 'gambar' atau 'audio'
-    mime_type: str = ''
-    data_base64: str
-    caption: str = ''
-    pengirim: str = 'default'
-
-
-class AskRecordBody(BaseModel):
+class GameRecordBody(BaseModel):
     chat_id: str
-    msg_id: str
+    msg_id: str = ''
     sender_jid: str = ''
     sender_name: str = ''
     phone: str = ''
@@ -45,298 +77,18 @@ class AskRecordBody(BaseModel):
     ts: str = ''
 
 
-class AskRecordBatchBody(BaseModel):
+class GameRecordBatchBody(BaseModel):
     chat_id: str
     chat_name: str = ''
     is_group: bool = True
     messages: list[dict[str, Any]] = []
 
 
-class AskSyncParticipantsBody(BaseModel):
-    chat_id: str
-    participants: list[dict[str, Any]] = []
-
-
-class AskQueryBody(BaseModel):
-    chat_id: str
-    msg_id: str = ''
-    is_group: bool = False
-    sender_jid: str = ''
-    sender_name: str = ''
+class GameImportTxtBody(BaseModel):
+    filename: str = 'export.txt'
+    data_base64: str = ''
+    nama_arsip: str = ''
     is_owner: bool = False
-    prompt_text: str = ''
-    reply_context: str = ''
-    inbox_files: list[dict[str, Any]] = []
-    participants: list[dict[str, Any]] = []
-
-
-class AskToggleBody(BaseModel):
-    chat_id: str
-    enabled: bool
-    is_global: bool = False
-
-
-class AskTrackAiBody(BaseModel):
-    chat_id: str
-    wa_msg_id: str
-    wa_msg_key: dict[str, Any]
-    prompt_msg_id: str = ''
-    reply_text: str = ''
-
-
-class AskClearLookupBody(BaseModel):
-    chat_id: str
-    jumlah: int = 1
-    target_wa_msg_id: str = ''
-
-
-class AskMarkClearedBody(BaseModel):
-    ids: list[int] = []
-
-
-class AskApproveBody(BaseModel):
-    code: str
-    setuju: bool = True
-
-
-class AskPersonaBody(BaseModel):
-    aksi: str = 'get'
-    teks: str = ''
-
-
-def _timeout_ask_proxy():
-    return max(30, int(getattr(config, 'ASK_TIMEOUT_DETIK', 75) or 75) + 15)
-
-
-def _eksekusi_slash_lokal(command, pengirim='default', is_owner=True):
-    """Eksekutor in-process untuk tool domain terstruktur milik AI (khusus Owner)."""
-    if not is_owner:
-        raise PermissionError('Eksekusi command slash melalui AI hanya diizinkan untuk Owner.')
-    cmd = str(command or '').strip()
-    if not cmd.startswith('/'):
-        raise ValueError('Perintah harus diawali "/".')
-    return proses_pesan_lengkap(
-        cmd,
-        pengirim=pengirim,
-        izinkan_fallback_ai_chat=False,
-        is_owner=True,
-    )
-
-
-def _panggil_ask_worker(path, body, timeout=60):
-    target = (getattr(config, 'ASK_WORKER_URL', 'local') or 'local').strip().rstrip('/')
-    if target.lower() == 'local':
-        from ask_worker import server as ask_srv
-        ask_srv.set_slash_executor(_eksekusi_slash_lokal)
-        ask_srv.set_context_provider(ringkasan_konteks_lokal_owner)
-
-        if path == '/record':
-            return ask_srv.record_message(ask_srv.RecordMessageBody(**body))
-        if path == '/record_batch':
-            return ask_srv.record_message_batch(ask_srv.RecordBatchBody(**body))
-        if path == '/sync_participants':
-            return ask_srv.sync_participants(ask_srv.SyncParticipantsBody(**body))
-        if path == '/query':
-            return ask_srv.query_ask(ask_srv.QueryAskBody(**body))
-        if path == '/toggle':
-            return ask_srv.toggle_ask(ask_srv.ToggleAskBody(**body))
-        if path == '/track_ai':
-            return ask_srv.track_ai(ask_srv.TrackAiBody(**body))
-        if path == '/clear_lookup':
-            return ask_srv.clear_lookup(ask_srv.ClearLookupBody(**body))
-        if path == '/mark_cleared':
-            return ask_srv.mark_cleared(ask_srv.MarkClearedBody(**body))
-        if path == '/approve':
-            return ask_srv.approve_request(ask_srv.ApproveBody(**body))
-        if path == '/persona':
-            return ask_srv.manage_persona(ask_srv.PersonaBody(**body))
-        if path == '/game/control':
-            return ask_srv.game_control(ask_srv.GameControlBody(**body))
-        if path == '/game/event':
-            return ask_srv.game_event(ask_srv.GameEventBody(**body))
-        if path == '/game/poll':
-            return ask_srv.game_poll()
-        if path == '/game/sent':
-            return ask_srv.game_sent(ask_srv.GameSentBody(**body))
-        raise HTTPException(status_code=404, detail=f'Endpoint worker tidak dikenal: {path}')
-
-    headers = {}
-    token = getattr(config, 'ASK_INTERNAL_TOKEN', '') or ''
-    if token:
-        headers['X-Ask-Token'] = token
-    try:
-        resp = requests.post(f'{target}{path}', json=body, headers=headers, timeout=timeout)
-    except requests.exceptions.Timeout as e:
-        if path == '/query':
-            return {
-                'status': 'timeout',
-                'teks': '⏱️ Worker /ask melewati batas waktu tunggu. Coba kirim ulang sebentar lagi.',
-                'outbox_files': [],
-                'participants': [],
-            }
-        if path == '/approve':
-            return {
-                'ok': False,
-                'aksi': 'timeout',
-                'pesan': '⏱️ Worker /ask melewati batas waktu tunggu. Silakan ulangi /setuju sebentar lagi.',
-            }
-        raise HTTPException(status_code=504, detail='Worker /ask timeout') from e
-    except requests.exceptions.RequestException as e:
-        if path == '/query':
-            return {
-                'status': 'error',
-                'teks': '⚠️ Layanan worker /ask sedang tidak dapat dihubungi. Coba lagi sebentar.',
-                'outbox_files': [],
-                'participants': [],
-            }
-        if path == '/approve':
-            return {
-                'ok': False,
-                'aksi': 'error',
-                'pesan': f'⚠️ Layanan worker /ask sedang tidak dapat dihubungi ({type(e).__name__}).',
-            }
-        raise HTTPException(status_code=503, detail=f'Worker /ask tidak dapat dihubungi ({type(e).__name__})') from e
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text[:200])
-    return resp.json()
-
-
-@app.get('/health')
-def health():
-    return {'ok': True}
-
-
-@app.get('/internal/context')
-def internal_context(x_ask_token: str = Header(default='')):
-    """Bridge read-only terotentikasi untuk mengambil snapshot konteks lokal Owner (DM pribadi saja)."""
-    expected = (getattr(config, 'ASK_INTERNAL_TOKEN', '') or '').strip()
-    if expected and not hmac.compare_digest((x_ask_token or '').encode('utf-8'), expected.encode('utf-8')):
-        raise HTTPException(status_code=401, detail='Token worker /ask tidak valid')
-    return {'konteks': ringkasan_konteks_lokal_owner()}
-
-
-@app.post('/internal/slash')
-def internal_slash(pesan: PesanMasuk, x_ask_token: str = Header(default='')):
-    """Bridge internal terotentikasi agar worker /ask terisolasi (VPS) bisa mengeksekusi fungsi Owner."""
-    expected = (getattr(config, 'ASK_INTERNAL_TOKEN', '') or '').strip()
-    if expected and not hmac.compare_digest((x_ask_token or '').encode('utf-8'), expected.encode('utf-8')):
-        raise HTTPException(status_code=401, detail='Token worker /ask tidak valid')
-    if not pesan.is_owner:
-        raise HTTPException(status_code=403, detail='Eksekusi fungsi melalui AI hanya untuk Owner.')
-    cmd = (pesan.teks or '').strip()
-    if not cmd.startswith('/') or '\n' in cmd or '\r' in cmd:
-        raise HTTPException(status_code=400, detail='Perintah internal harus satu baris dan diawali "/".')
-    if pesan.is_group:
-        from ask_worker.bot_tools import PERINTAH_AMAN_GRUP
-        token_cmd = cmd.split(None, 1)[0].split('@', 1)[0].lower()
-        if token_cmd not in PERINTAH_AMAN_GRUP:
-            raise HTTPException(status_code=403, detail='Fungsi privat Owner hanya boleh dijalankan dari DM pribadi.')
-    hasil = _eksekusi_slash_lokal(cmd, pengirim=pesan.pengirim, is_owner=True)
-    return {
-        'balasan': hasil['teks'],
-        'gambar_base64': hasil.get('gambar_base64'),
-        'caption': hasil.get('caption'),
-    }
-
-
-@app.post('/proses')
-def proses(pesan: PesanMasuk):
-    # Memasukkan teks dari Node.js ke otak botmu.
-    # Saat mode AI-First (ASK_AKTIF=True), teks bebas yang tidak dikenali jangan pernah membalas
-    # "Pesan tidak dikenali" (termasuk bila masih ada proses node lama yang ikut memanggil /proses).
-    ask_aktif = bool(getattr(config, 'ASK_AKTIF', False))
-    teks_bersih = (pesan.teks or '').strip()
-    boleh_fallback_ask = bool(ask_aktif and (pesan.mode_dm_ask or (pesan.is_owner and not teks_bersih.startswith('/'))))
-    hasil = proses_pesan_lengkap(
-        pesan.teks,
-        pengirim=pesan.pengirim,
-        izinkan_fallback_ai_chat=boleh_fallback_ask,
-        is_owner=pesan.is_owner,
-    )
-    if ask_aktif and not pesan.mode_dm_ask and hasil.get('teruskan_ke_ask'):
-        print(
-            f'[api_lokal][WARN] /proses menerima teks bebas dari klien lama (pengirim={pesan.pengirim}) '
-            'saat ASK_AKTIF=True; balasan legacy ditekan. Cek proses node/bot-baileys lama yang masih aktif.'
-        )
-    return {
-        'balasan': hasil['teks'],
-        'gambar_base64': hasil.get('gambar_base64'),
-        'caption': hasil.get('caption'),
-        'teruskan_ke_ask': bool(hasil.get('teruskan_ke_ask', False)),
-    }
-
-
-@app.post('/proses_media')
-def proses_media_endpoint(media: MediaMasuk):
-    # Memproses foto struk (gambar) atau voice note (audio) dari Node.js
-    hasil = proses_media(
-        media.jenis,
-        media.mime_type,
-        media.data_base64,
-        caption=media.caption,
-        pengirim=media.pengirim,
-    )
-    return {
-        'balasan': hasil['teks'],
-        'gambar_base64': hasil.get('gambar_base64'),
-        'caption': hasil.get('caption'),
-    }
-
-
-@app.get('/pengingat')
-def pengingat():
-    # Dipanggil berkala oleh bot-baileys (tiap menit) untuk mengirim pengingat proaktif
-    return {'pesan': pengingat_berkala()}
-
-
-@app.post('/ask/record')
-def ask_record(body: AskRecordBody):
-    return _panggil_ask_worker('/record', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/record_batch')
-def ask_record_batch(body: AskRecordBatchBody):
-    return _panggil_ask_worker('/record_batch', body.model_dump(), timeout=30)
-
-
-@app.post('/ask/sync_participants')
-def ask_sync_participants(body: AskSyncParticipantsBody):
-    return _panggil_ask_worker('/sync_participants', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/query')
-def ask_query(body: AskQueryBody):
-    return _panggil_ask_worker('/query', body.model_dump(), timeout=_timeout_ask_proxy())
-
-
-@app.post('/ask/toggle')
-def ask_toggle(body: AskToggleBody):
-    return _panggil_ask_worker('/toggle', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/track_ai')
-def ask_track_ai(body: AskTrackAiBody):
-    return _panggil_ask_worker('/track_ai', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/clear_lookup')
-def ask_clear_lookup(body: AskClearLookupBody):
-    return _panggil_ask_worker('/clear_lookup', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/mark_cleared')
-def ask_mark_cleared(body: AskMarkClearedBody):
-    return _panggil_ask_worker('/mark_cleared', body.model_dump(), timeout=15)
-
-
-@app.post('/ask/approve')
-def ask_approve(body: AskApproveBody):
-    return _panggil_ask_worker('/approve', body.model_dump(), timeout=_timeout_ask_proxy())
-
-
-@app.post('/ask/persona')
-def ask_persona(body: AskPersonaBody):
-    return _panggil_ask_worker('/persona', body.model_dump(), timeout=15)
 
 
 class GameControlBody(BaseModel):
@@ -365,24 +117,198 @@ class GameSentBody(BaseModel):
     wa_msg_id: str = ''
 
 
+@app.get('/health')
+def health():
+    db, mgr = get_game_engine()
+    return {
+        'ok': True,
+        'mode': 'command_and_game_local',
+        'rag_engine': 'sqlite_fts5' if db.fts5_aktif else 'like_fallback',
+        'max_history_per_chat': db.batas_arsip_per_chat(),
+        'total_archived_messages': db.total_pesan_tersimpan(),
+        'active_game_groups': mgr.grup_aktif(),
+    }
+
+
+@app.post('/proses')
+def proses(pesan: PesanMasuk):
+    """Jalankan seluruh perintah klasik (keuangan, cuaca, jadwal, catatan, gmail, musik)."""
+    hasil = proses_pesan_lengkap(
+        pesan.teks,
+        pengirim=pesan.pengirim,
+        is_owner=pesan.is_owner,
+    )
+    return {
+        'balasan': hasil['teks'],
+        'gambar_base64': hasil.get('gambar_base64'),
+        'caption': hasil.get('caption'),
+        'dikenal': bool(hasil.get('dikenal', True)),
+    }
+
+
+@app.get('/pengingat')
+def pengingat():
+    """Dipanggil berkala oleh bot-baileys (tiap menit) untuk mengirim pengingat proaktif."""
+    return {'pesan': pengingat_berkala()}
+
+
+# ---------------------------------------------------------------------------
+# Engine Arsip Chat (50.000+ pesan) & Auto-Play Game Lokal (Roulette & Blackjack)
+# ---------------------------------------------------------------------------
+
+@app.post('/game/record')
+def game_record(body: GameRecordBody):
+    db, _ = get_game_engine()
+    if body.chat_id and body.text:
+        db.rekam_pesan(
+            body.chat_id,
+            body.msg_id,
+            body.sender_jid,
+            body.sender_name,
+            body.text,
+            phone=body.phone,
+            chat_name=body.chat_name,
+            ts=body.ts,
+        )
+    return {'ok': True}
+
+
+@app.post('/game/record_batch')
+def game_record_batch(body: GameRecordBatchBody):
+    db, _ = get_game_engine()
+    if not body.chat_id or not body.messages:
+        return {'ok': True, 'inserted': 0, 'skipped': 0, 'total_chat': 0}
+    res = db.rekam_pesan_batch(
+        body.chat_id,
+        body.messages,
+        chat_name=body.chat_name,
+        is_group=body.is_group,
+        tandai_tersummarize=True,
+    )
+    return {'ok': True, **res}
+
+
+@app.post('/game/impor_txt')
+def game_impor_txt(body: GameImportTxtBody):
+    """Impor file Export Chat WhatsApp (.txt) hingga 25 MB langsung ke arsip SQLite lokal."""
+    if not body.is_owner:
+        raise HTTPException(status_code=403, detail='Impor arsip chat hanya untuk Owner.')
+    if not body.data_base64:
+        return {'ok': False, 'teks': '⚠️ File `.txt` kosong atau tidak terbaca.'}
+
+    try:
+        raw_bytes = base64.b64decode(body.data_base64, validate=True)
+    except (binascii.Error, ValueError):
+        return {'ok': False, 'teks': '⚠️ Gagal mendekode lampiran `.txt`.'}
+
+    if not raw_bytes:
+        return {'ok': False, 'teks': '⚠️ File `.txt` kosong.'}
+    if len(raw_bytes) > _MAKS_IMPOR_TXT_BYTE:
+        return {'ok': False, 'teks': '⚠️ Ukuran file terlalu besar (maksimal 25 MB).'}
+
+    nama_asli = os.path.basename((body.filename or 'export.txt').strip()) or 'export.txt'
+    stem = os.path.splitext(nama_asli)[0]
+    stem_bersih = re.sub(
+        r'^(?:whatsapp\s+chat\s+with|chat\s+whatsapp\s+dengan)\s+',
+        '',
+        stem,
+        flags=re.IGNORECASE,
+    ).strip()
+    label_arsip = (body.nama_arsip or '').strip() or stem_bersih or 'Arsip WA'
+
+    db, _ = get_game_engine()
+    target_cid = ''
+    target_name = label_arsip
+    label_low = label_arsip.lower()
+    for item in db.daftar_chat_tersimpan(limit=100):
+        cid_i = str(item.get('chat_id') or '')
+        nm_i = str(item.get('chat_name') or '').strip()
+        if cid_i.lower() == label_low or (nm_i and nm_i.lower() == label_low):
+            target_cid = cid_i
+            target_name = nm_i or label_arsip
+            break
+
+    if not target_cid:
+        slug = re.sub(r'[^a-z0-9]+', '_', label_low).strip('_')[:48] or 'arsip_wa'
+        target_cid = f'import:{slug}'
+
+    tmp_path = ''
+    try:
+        with tempfile.NamedTemporaryFile(mode='wb', suffix='.txt', delete=False) as tf:
+            tf.write(raw_bytes)
+            tmp_path = tf.name
+        res = db.impor_export_wa_txt(tmp_path, target_cid, chat_name=target_name)
+    except ValueError as e:
+        return {'ok': False, 'teks': f'⚠️ {e}'}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return {
+        'ok': True,
+        'chat_id': target_cid,
+        'chat_name': target_name,
+        **res,
+        'teks': (
+            f'✅ *Impor Export Chat WA Selesai!*\n'
+            f'• Arsip: *{target_name}* (`{target_cid}`)\n'
+            f'• Terbaca: {res["parsed"]:,} pesan\n'
+            f'• Baru masuk: {res["inserted"]:,} · Duplikat dilewati: {res["skipped"]:,}\n'
+            f'• Total arsip grup ini: {res["total_chat"]:,} pesan\n\n'
+            f'Lanjut analisis lokal:\n'
+            f'• `/game stats roulette grup="{target_name}"`\n'
+            f'• `/game stats bj grup="{target_name}"`\n'
+            f'• `/game saran roulette grup="{target_name}"`'
+        ),
+    }
+
+
 @app.post('/game/control')
 def game_control(body: GameControlBody):
-    return _panggil_ask_worker('/game/control', body.model_dump(), timeout=15)
+    if not body.is_owner:
+        raise HTTPException(status_code=403, detail='Kontrol /game & /stopgame khusus untuk Owner.')
+    db, mgr = get_game_engine()
+    return jalankan_perintah_game_lokal(
+        mgr,
+        db,
+        body.teks,
+        chat_id=body.chat_id,
+        is_group=body.is_group,
+    )
 
 
 @app.post('/game/event')
 def game_event(body: GameEventBody):
-    return _panggil_ask_worker('/game/event', body.model_dump(), timeout=15)
+    _, mgr = get_game_engine()
+    return mgr.proses_event_grup(
+        body.chat_id,
+        msg_id=body.msg_id,
+        sender_jid=body.sender_jid,
+        sender_name=body.sender_name,
+        sender_phone=body.sender_phone,
+        text=body.text,
+        quoted_stanza_id=body.quoted_stanza_id,
+        mentioned_jids=body.mentioned_jids,
+        bot_phone=body.bot_phone,
+        bot_lid=body.bot_lid,
+        msg_key=body.msg_key,
+    )
 
 
 @app.post('/game/poll')
 def game_poll():
-    return _panggil_ask_worker('/game/poll', {}, timeout=15)
+    _, mgr = get_game_engine()
+    return mgr.poll_aksi()
 
 
 @app.post('/game/sent')
 def game_sent(body: GameSentBody):
-    return _panggil_ask_worker('/game/sent', body.model_dump(), timeout=10)
+    _, mgr = get_game_engine()
+    mgr.catat_command_terkirim(body.chat_id, body.wa_msg_id)
+    return {'ok': True}
 
 
 # ---------------------------------------------------------------------------

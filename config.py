@@ -21,16 +21,6 @@ WA_TOKEN = os.environ.get('WA_TOKEN', '')
 PHONE_NUMBER_ID = os.environ.get('PHONE_NUMBER_ID', '')
 APP_SECRET = os.environ.get('APP_SECRET', '')
 
-# Input Cerdas (Scan Struk, Voice Note, Bahasa Natural / LLM Fallback)
-GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
-GEMINI_MODEL = (
-    os.environ.get('GEMINI_MODEL', '').strip().lstrip('/').removeprefix('models/').strip('/')
-    or 'gemini-3.1-flash-lite'
-)
-OPENAI_API_KEY = os.environ.get('OPENAI_API_KEY', '').strip()
-OPENAI_MODEL = os.environ.get('OPENAI_MODEL', '').strip() or 'gpt-4o-mini'
-AI_AKTIF = os.environ.get('AI_AKTIF', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
-
 # Sinkronisasi /deadline ke Google Calendar secara otomatis
 DEADLINE_KE_KALENDER = os.environ.get('DEADLINE_KE_KALENDER', 'true').strip().lower() not in (
     '0', 'false', 'no', 'off'
@@ -49,7 +39,7 @@ MORGANA_PENGINGAT_AKTIF = os.environ.get('MORGANA_PENGINGAT_AKTIF', 'true').stri
     '0', 'false', 'no', 'off'
 )
 
-# Gmail Bank Monitor (OAuth 2.0 gmail.readonly -> Monthly Budget)
+# Gmail Bank Monitor (OAuth 2.0 gmail.readonly -> Monthly Budget, 100% regex lokal)
 GMAIL_AKTIF = os.environ.get('GMAIL_AKTIF', 'true').strip().lower() not in (
     '0', 'false', 'no', 'off'
 )
@@ -62,14 +52,17 @@ GMAIL_POLL_INTERVAL_MENIT = max(
 GMAIL_QUERY_HARI = max(1, int(os.environ.get('GMAIL_QUERY_HARI', '2') or '2'))
 GMAIL_BANK_SENDERS = os.environ.get('GMAIL_BANK_SENDERS', '').strip()
 
-# Gemini /ask & Worker Terisolasi (default aktif: mode AI-First terpadu)
-ASK_AKTIF = os.environ.get('ASK_AKTIF', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
-ASK_WORKER_URL = (os.environ.get('ASK_WORKER_URL', 'local').strip().rstrip('/')) or 'local'
-ASK_INTERNAL_TOKEN = os.environ.get('ASK_INTERNAL_TOKEN', '').strip()
+# Arsip Chat & Engine Auto-Play Game Lokal (Roulette & Blackjack, 100% SQLite lokal tanpa AI)
+GAME_DB_PATH = os.environ.get('GAME_DB_PATH', '').strip()
+_raw_max_hist = (
+    os.environ.get('MAX_HISTORY_PER_CHAT')
+    or os.environ.get('ASK_MAX_HISTORY_PER_CHAT')
+    or '50000'
+).strip()
 try:
-    ASK_TIMEOUT_DETIK = max(15, min(180, int((os.environ.get('ASK_TIMEOUT_DETIK', '75') or '75').strip())))
+    MAX_HISTORY_PER_CHAT = 0 if int(_raw_max_hist) <= 0 else max(1000, int(_raw_max_hist))
 except ValueError:
-    ASK_TIMEOUT_DETIK = 75
+    MAX_HISTORY_PER_CHAT = 50000
 
 # Bridge Kontrol Musik Windows PC (Morgana Companion -> VPS)
 MEDIA_BRIDGE_TOKEN = os.environ.get('MEDIA_BRIDGE_TOKEN', '').strip()

@@ -1,5 +1,5 @@
 [Unit]
-Description=Bot-WA Python FastAPI Core (Keuangan, Gmail, Morgana, Media Hub)
+Description=Bot-WA Python FastAPI Core (Auto-Play Game, Keuangan, Cuaca, Gmail, Morgana, Media Hub)
 After=network-online.target
 Wants=network-online.target
 

@@ -43,12 +43,29 @@ muatEnvLokal();
 const API_URL = (process.env.API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const INTERVAL_PENGINGAT_MS = Math.max(15, parseInt(process.env.INTERVAL_PENGINGAT_DETIK || '60', 10) || 60) * 1000;
 const MODE_TERBUKA = ['1', 'true', 'yes', 'on'].includes((process.env.MODE_TERBUKA || '').trim().toLowerCase());
-const ASK_AKTIF = !['0', 'false', 'no', 'off'].includes((process.env.ASK_AKTIF || 'true').trim().toLowerCase());
-const ASK_SYNC_HISTORY = !['0', 'false', 'no', 'off'].includes((process.env.ASK_SYNC_HISTORY || 'true').trim().toLowerCase());
-const ASK_TIMEOUT_DETIK = Math.max(15, Math.min(180, parseInt(process.env.ASK_TIMEOUT_DETIK || '75', 10) || 75));
-const ASK_TIMEOUT_MS = (ASK_TIMEOUT_DETIK + 20) * 1000;
-const MAKS_MEDIA_BYTE = 10 * 1024 * 1024; // 10 MB
-const MAKS_MEDIA_ASK_BYTE = 25 * 1024 * 1024; // 25 MB untuk lampiran inbox /ask (termasuk Export Chat WA .txt)
+const SYNC_HISTORY = !['0', 'false', 'no', 'off'].includes(
+    (process.env.SYNC_HISTORY || process.env.ASK_SYNC_HISTORY || 'true').trim().toLowerCase()
+);
+const MAKS_DOKUMEN_TXT_BYTE = 25 * 1024 * 1024; // 25 MB untuk Export Chat WA (.txt)
+
+// Daftar perintah klasik bot yang aman dijalankan Owner di grup mana pun (anti-tabrakan dengan bot game lain)
+const PERINTAH_GRUP_AMAN = new Set([
+    '/bantuan', '/cuaca', '/weather',
+    '/play', '/pause', '/stop', '/next', '/skip', '/prev', '/lagu', '/musik', '/music'
+]);
+
+// Daftar lengkap perintah klasik bot (juga diizinkan di grup yang masuk WHITELIST_GRUP)
+const PERINTAH_KLASIK_BOT = new Set([
+    '/out', '/qris', '/in', '/masuk', '/transfer', '/tf', '/tarik', '/topup',
+    '/saldo', '/rekap', '/grafik', '/chart', '/cari_transaksi', '/caritransaksi', '/transaksi',
+    '/tagihan', '/rutin', '/gmail', '/koreksi',
+    '/play', '/pause', '/stop', '/next', '/skip', '/prev', '/lagu', '/musik', '/music',
+    '/pintasan', '/batas', '/hariini', '/riwayat', '/undo',
+    '/ingatkan', '/remind', '/deadline', '/morgana', '/tugas',
+    '/cuaca', '/weather', '/pagi', '/malam',
+    '/catat', '/ide', '/catatan', '/cari', '/todo',
+    '/bantuan', '/help', '/menu'
+]);
 
 function normalisasiNomor(teks) {
     if (!teks) return '';
@@ -105,8 +122,6 @@ const JEDA_RECONNECT_MS = [3000, 6000, 12000, 20000];
 const cacheMetadataGrup = new Map();
 const CACHE_METADATA_GRUP_MS = 15 * 60 * 1000;
 const CACHE_METADATA_GRUP_MAX = 200;
-const sedangAskPerChat = new Map();
-const MAKS_ASK_SERENTAK_CHAT = 2;
 const sesiGameGrupAktif = new Set();
 let timerGamePoll = null;
 let sedangPollGame = false;
@@ -134,7 +149,6 @@ function apakahDiizinkan(msg) {
         return false;
     }
 
-    // Pesan grup: harus masuk WHITELIST_GRUP
     if (remoteJid.endsWith('@g.us')) {
         if (!WHITELIST.grupSet.has(remoteJid)) return false;
         if (WHITELIST.nomorSet.size === 0 && WHITELIST.jidLangsungSet.size === 0) return true;
@@ -144,7 +158,6 @@ function apakahDiizinkan(msg) {
         );
     }
 
-    // Pesan pribadi (mendukung JID @s.whatsapp.net maupun @lid Baileys v7 via remoteJidAlt)
     const kandidat = [remoteJid, msg.key.remoteJidAlt].filter(Boolean);
     return kandidat.some((jid) =>
         WHITELIST.jidLangsungSet.has(jid) || WHITELIST.nomorSet.has(normalisasiNomor(jid))
@@ -205,51 +218,12 @@ function identitasBot(sock) {
     return { idRaw, lidRaw, phoneDigits, lidBase };
 }
 
-function apakahTagBot(sock, contextInfo) {
-    const mentioned = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
-    if (!mentioned.length) return false;
-    const bot = identitasBot(sock);
-    for (const jid of mentioned) {
-        if (!jid) continue;
-        const base = jid.split('@')[0].split(':')[0];
-        if (bot.phoneDigits && normalisasiNomor(jid) === bot.phoneDigits) return true;
-        if (bot.lidBase && base === bot.lidBase) return true;
-    }
-    return false;
-}
-
-function apakahReplyKeBot(sock, contextInfo, jejakBot = pesanBotTerkirim) {
-    if (!contextInfo?.quotedMessage) return false;
-    if (contextInfo.stanzaId && jejakBot && jejakBot.has(contextInfo.stanzaId)) {
-        return true;
-    }
-    const participant = contextInfo.participant || '';
-    if (!participant) return false;
-    const bot = identitasBot(sock);
-    const base = participant.split('@')[0].split(':')[0];
-    if (bot.phoneDigits && normalisasiNomor(participant) === bot.phoneDigits) return true;
-    if (bot.lidBase && base === bot.lidBase) return true;
-    return false;
-}
-
-function deteksiBalasanKontekstual(teks, quotedText, isOwner, replyKeBot) {
+function deteksiBalasanKontekstual(teks, quotedText, isOwner) {
     if (!isOwner || !quotedText) return null;
     const low = String(teks || '').trim().toLowerCase().replace(/\s+/g, ' ');
     if (!low) return null;
 
-    // 1. Reply DM persetujuan outbox ("ok"/"gas" atau "tolak") tanpa perlu ketik "/setuju A12"
-    const mApp = quotedText.match(/\/setuju\s+(A\d+)\b/i) || quotedText.match(/Outbox[^(]*\((A\d+)\)/i);
-    if (mApp) {
-        const code = mApp[1].toUpperCase();
-        if (/^(?:ok|oke|ya|gas|acc|setuju|approve|lanjut)$/.test(low)) {
-            return { tipe: 'approve', code, setuju: true };
-        }
-        if (/^(?:tolak|tidak|no|batal|ga|gak|nggak|reject)$/.test(low)) {
-            return { tipe: 'approve', code, setuju: false };
-        }
-    }
-
-    // 2. Reply notifikasi transaksi Gmail Bank (#g12) untuk koreksi kategori / undo langsung
+    // Reply notifikasi transaksi Gmail Bank (#g12) untuk koreksi kategori / undo langsung
     const mBank = quotedText.match(/#(g\d+)\b/i);
     if (mBank) {
         const ref = '#' + mBank[1].toLowerCase();
@@ -264,40 +238,7 @@ function deteksiBalasanKontekstual(teks, quotedText, isOwner, replyKeBot) {
         }
     }
 
-    // 3. Reply pesan jawaban AI bot dengan "hapus"/"del" (tanpa perlu ketik "/clear")
-    if (replyKeBot && /^(?:hapus|del|delete)$/.test(low)) {
-        return { tipe: 'clear_quoted' };
-    }
-
     return null;
-}
-
-function apakahCaptionUntukAsk(caption) {
-    const teks = String(caption || '').trim();
-    if (!teks) return false;
-    if (/^(\/ask\b|!)/i.test(teks)) return true;
-    const low = teks.toLowerCase();
-    // Jika jelas terkait struk/belanja tanpa tanda tanya -> tetap masuk scan struk
-    if (!teks.includes('?') && /\b(struk|nota|bon|kwitansi|kuitansi|qris|tunai|belanja|catat|bayar)\b/.test(low)) {
-        return false;
-    }
-    if (teks.includes('?') || teks.length > 35) return true;
-    return /\b(jelaskan|jelasin|apa\s+ini|apa\s+itu|translate|terjemah|ringkas|baca|koreksi|cek|kode|code|error|tolong|bantu|jawab|hitung|cari|fairy|analisis)\b/.test(low);
-}
-
-function bersihkanPemicuAsk(teks, sockOrBot) {
-    let hasil = (teks || '').trim();
-    const bot = sockOrBot?.user ? identitasBot(sockOrBot) : (sockOrBot || {});
-    if (bot.phoneDigits) {
-        hasil = hasil.replace(new RegExp(`^@${bot.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
-    }
-    if (bot.lidBase) {
-        hasil = hasil.replace(new RegExp(`^@${bot.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
-    }
-    if (/^\/ask(?:@\S+)?(?:\s|$)/i.test(hasil)) {
-        hasil = hasil.replace(/^\/ask(?:@\S+)?\s*/i, '').trim();
-    }
-    return hasil;
 }
 
 function klasifikasiPerintahSlash(teks) {
@@ -305,12 +246,16 @@ function klasifikasiPerintahSlash(teks) {
     if (!bersih.startsWith('/')) return null;
     if (/^\/(?:bantuan|help|menu)(?:@\S+)?$/i.test(bersih)) return 'bantuan';
     if (/^\/(?:game|stopgame)(?:@\S+)?(?:\s|$)/i.test(bersih)) return 'game_local';
-    if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(bersih)) return 'admin_ask';
-    if (/^\/clear(?:\s+(\d+))?$/i.test(bersih)) return 'admin_ask';
-    if (/^\/persona(?:\s+([\s\S]+))?$/i.test(bersih)) return 'admin_ask';
-    if (/^\/(setuju|tolak)\s+(\S+)/i.test(bersih)) return 'admin_ask';
-    if (/^\/ask(?:@\S+)?(?:\s|$)/i.test(bersih)) return null;
-    return 'owner_slash';
+    const token = bersih.split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase();
+    if (PERINTAH_KLASIK_BOT.has(token)) return 'owner_slash';
+    return 'unknown_slash';
+}
+
+function apakahDokumenExportTxt(docMsg) {
+    if (!docMsg || typeof docMsg !== 'object') return false;
+    const nama = String(docMsg.fileName || '').trim().toLowerCase();
+    const mime = String(docMsg.mimetype || '').trim().toLowerCase();
+    return nama.endsWith('.txt') || mime.startsWith('text/plain');
 }
 
 function ambilTeksDariIsi(isiPesan) {
@@ -406,87 +351,23 @@ function ambilInfoPesan(isiPesan) {
     return { teks, contextInfo, quotedText };
 }
 
-function escapeRegExp(s) {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function siapkanMentionTeks(teks, pesertaList) {
-    if (!teks || !teks.includes('@') || !Array.isArray(pesertaList) || !pesertaList.length) {
-        return { text: teks || '', mentions: [] };
-    }
-
-    // Pemetaan nama (lowercase) -> Set kandidat JID agar nama ambigu tidak salah mention
-    const petaNama = new Map();
-    for (const p of pesertaList) {
-        const jid = p?.jid || '';
-        if (!jid) continue;
-        const namaKandidat = new Set();
-        for (const sumber of [p.display_name, p.push_name]) {
-            const bersih = String(sumber || '').trim();
-            if (!bersih) continue;
-            namaKandidat.add(bersih);
-            const kataPertama = bersih.split(/\s+/)[0];
-            if (kataPertama.length >= 3) namaKandidat.add(kataPertama);
-        }
-        for (const nm of namaKandidat) {
-            const k = nm.toLowerCase();
-            if (!petaNama.has(k)) petaNama.set(k, new Map());
-            petaNama.get(k).set(jid, nm);
-        }
-    }
-
-    const unik = [];
-    for (const [keyLower, jidMap] of petaNama.entries()) {
-        if (jidMap.size === 1) {
-            const [[jid, namaAsli]] = jidMap.entries();
-            unik.push({ keyLower, jid, namaAsli });
-        }
-    }
-    unik.sort((a, b) => b.namaAsli.length - a.namaAsli.length);
-    if (!unik.length) return { text: teks, mentions: [] };
-
-    const mentionsSet = new Set();
-    const segmen = teks.split(/(```[\s\S]*?```)/g);
-    for (let i = 0; i < segmen.length; i += 2) {
-        let bagian = segmen[i];
-        for (const item of unik) {
-            const localToken = item.jid.split('@')[0].split(':')[0];
-            if (!localToken) continue;
-            const re = new RegExp(`(^|[\\s(\\[{\"'*])@${escapeRegExp(item.namaAsli)}(?=$|[\\s,.:;!?\\])}\"'*])`, 'gi');
-            bagian = bagian.replace(re, (full, prefix) => {
-                mentionsSet.add(item.jid);
-                return `${prefix}@${localToken}`;
-            });
-        }
-        segmen[i] = bagian;
-    }
-    return { text: segmen.join(''), mentions: Array.from(mentionsSet) };
-}
-
-async function ambilPesertaGrup(sock, groupJid) {
-    if (!groupJid || !groupJid.endsWith('@g.us')) return [];
+async function muatNamaGrup(sock, groupJid) {
+    if (!groupJid || !groupJid.endsWith('@g.us')) return '';
     const cached = cacheMetadataGrup.get(groupJid);
     if (cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
-        return cached.peserta;
+        return cached.subject;
     }
     try {
         const meta = await sock.groupMetadata(groupJid);
-        const peserta = (meta?.participants || []).map((p) => ({
-            jid: p.id,
-            phone: normalisasiNomor(p.phoneNumber || (String(p.id).endsWith('@s.whatsapp.net') ? p.id : '')),
-            display_name: p.notify || p.name || '',
-            push_name: ''
-        }));
         const subject = String(meta?.subject || '').trim();
         if (!cacheMetadataGrup.has(groupJid) && cacheMetadataGrup.size >= CACHE_METADATA_GRUP_MAX) {
             const kunciTerlama = cacheMetadataGrup.keys().next().value;
             if (kunciTerlama !== undefined) cacheMetadataGrup.delete(kunciTerlama);
         }
-        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), peserta, subject });
-        return peserta;
-    } catch (err) {
-        console.warn('[Ask] Gagal memuat metadata grup:', err.message);
-        return cached ? cached.peserta : [];
+        cacheMetadataGrup.set(groupJid, { waktu: Date.now(), subject });
+        return subject;
+    } catch (_) {
+        return cached ? cached.subject : '';
     }
 }
 
@@ -496,9 +377,8 @@ function ambilNamaGrupCache(sock, groupJid) {
     if (cached && (Date.now() - cached.waktu) < CACHE_METADATA_GRUP_MS) {
         return cached.subject || '';
     }
-    // Muat metadata grup secara malas di latar belakang tanpa memblokir socket
     if (sock && typeof sock.groupMetadata === 'function') {
-        ambilPesertaGrup(sock, groupJid).catch(() => {});
+        muatNamaGrup(sock, groupJid).catch(() => {});
     }
     return cached?.subject || '';
 }
@@ -525,73 +405,21 @@ async function postApiJson(pathEndpoint, body, timeoutMs = 30000) {
     return resp.json();
 }
 
-async function kirimBalasan(sock, tujuan, data) {
+async function kirimBalasan(sock, tujuan, data, quotedMsg = null) {
     if (!data) return;
+    const opsi = quotedMsg ? { quoted: quotedMsg } : {};
     if (data.gambar_base64) {
         const buffer = Buffer.from(data.gambar_base64, 'base64');
         const sentImg = await sock.sendMessage(tujuan, {
             image: buffer,
             caption: data.caption || data.balasan || ''
-        });
+        }, opsi);
         catatPesanBotTerkirim(sentImg);
         return;
     }
     if (data.balasan) {
-        const sentTxt = await sock.sendMessage(tujuan, { text: data.balasan });
+        const sentTxt = await sock.sendMessage(tujuan, { text: data.balasan }, opsi);
         catatPesanBotTerkirim(sentTxt);
-    }
-}
-
-async function kirimBalasanAsk(sock, chatId, hasil, quotedMsg, promptMsgId, isGroup) {
-    let peserta = Array.isArray(hasil?.participants) ? hasil.participants : [];
-    if (isGroup && !peserta.length) {
-        peserta = await ambilPesertaGrup(sock, chatId);
-    }
-
-    const opsiQuoted = quotedMsg ? { quoted: quotedMsg } : {};
-    const teksMentah = hasil?.teks || '';
-    if (teksMentah) {
-        const { text, mentions } = isGroup ? siapkanMentionTeks(teksMentah, peserta) : { text: teksMentah, mentions: [] };
-        const sent = await sock.sendMessage(
-            chatId,
-            mentions.length ? { text, mentions } : { text },
-            opsiQuoted
-        );
-        catatPesanBotTerkirim(sent);
-        if (sent?.key?.id) {
-            postApiJson('/ask/track_ai', {
-                chat_id: chatId,
-                wa_msg_id: sent.key.id,
-                wa_msg_key: sent.key,
-                prompt_msg_id: promptMsgId || '',
-                reply_text: teksMentah
-            }, 10000).catch(() => {});
-        }
-    }
-
-    const outboxFiles = Array.isArray(hasil?.outbox_files) ? hasil.outbox_files : [];
-    for (const file of outboxFiles) {
-        if (!file?.data_base64) continue;
-        const buffer = Buffer.from(file.data_base64, 'base64');
-        const mime = (file.mime_type || 'application/octet-stream').split(';')[0].trim();
-        const capRaw = file.caption || '';
-        const { text: capText, mentions } = isGroup && capRaw
-            ? siapkanMentionTeks(capRaw, peserta)
-            : { text: capRaw, mentions: [] };
-        const payload = mime.startsWith('image/')
-            ? { image: buffer, caption: capText, ...(mentions.length ? { mentions } : {}) }
-            : { document: buffer, mimetype: mime, fileName: file.filename || 'output.pdf', caption: capText, ...(mentions.length ? { mentions } : {}) };
-        const sentFile = await sock.sendMessage(chatId, payload, opsiQuoted);
-        catatPesanBotTerkirim(sentFile);
-        if (sentFile?.key?.id) {
-            postApiJson('/ask/track_ai', {
-                chat_id: chatId,
-                wa_msg_id: sentFile.key.id,
-                wa_msg_key: sentFile.key,
-                prompt_msg_id: promptMsgId || '',
-                reply_text: `[File Outbox: ${file.filename}]`
-            }, 10000).catch(() => {});
-        }
     }
 }
 
@@ -624,17 +452,6 @@ function mulaiPenjadwalPengingat(sock) {
                 console.log(`[Pengingat Proaktif -> ${jidTujuanPengingat}] Mengirim pengingat...`);
                 const sentNotif = await sock.sendMessage(jidTujuanPengingat, { text: data.pesan });
                 catatPesanBotTerkirim(sentNotif);
-                if (ASK_AKTIF) {
-                    const chatTargetMem = jidChatOwnerTerakhir || jidTujuanPengingat;
-                    postApiJson('/ask/record', {
-                        chat_id: chatTargetMem,
-                        msg_id: sentNotif?.key?.id || `proaktif_${Date.now()}`,
-                        sender_jid: 'assistant:proaktif',
-                        sender_name: 'Notifikasi Bot',
-                        phone: '',
-                        text: data.pesan
-                    }, 10000).catch(() => {});
-                }
             }
         } catch (error) {
             console.error('[Pengingat] Gagal memeriksa pengingat:', error.message);
@@ -681,7 +498,7 @@ function sinkronGrupGameAktif(sock, activeGroups, isActive) {
 }
 
 async function eksekusiPollGame(sock) {
-    if (!sock || sock !== sockAktif || sedangPollGame || !ASK_AKTIF) return;
+    if (!sock || sock !== sockAktif || sedangPollGame) return;
     sedangPollGame = true;
     try {
         const res = await postApiJson('/game/poll', {}, 15000);
@@ -713,7 +530,7 @@ async function eksekusiPollGame(sock) {
 }
 
 function mulaiLoopGame(sock) {
-    if (!sock || !ASK_AKTIF) return;
+    if (!sock) return;
     if (timerGamePoll) return;
     timerGamePoll = setInterval(() => {
         eksekusiPollGame(sock).catch(() => {});
@@ -804,7 +621,7 @@ async function connectToWhatsApp() {
             if (!WHITELIST.nomorSet.size && !WHITELIST.jidLangsungSet.size && !WHITELIST.grupSet.size) {
                 console.warn('⚠️ PERINGATAN: NOMOR_KAMU belum diatur di .env. Bot tidak akan membalas nomor mana pun sampai NOMOR_KAMU diisi.');
             } else {
-                console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor, ${WHITELIST.grupSet.size} grup).`);
+                console.log(`🔒 Whitelist aktif (${WHITELIST.nomorSet.size} nomor Owner, ${WHITELIST.grupSet.size} grup whitelist).`);
             }
         }
 
@@ -824,7 +641,6 @@ async function connectToWhatsApp() {
             console.log(`📡 Menggunakan protokol WA Web v${version.join('.')}`);
         }
 
-        // Pastikan socket sebelumnya benar-benar dilepas agar listener tidak menumpuk saat reconnect
         if (sockAktif) {
             tutupSocketLama(sockAktif);
             sockAktif = null;
@@ -867,7 +683,6 @@ async function connectToWhatsApp() {
                     return;
                 }
                 if (statusCode === 405) {
-                    // Versi WA Web ditolak server -> paksa ambil ulang dari sumber alternatif saat reconnect
                     versiWACache = null;
                     waktuAmbilVersiWA = 0;
                     utamakanWaWeb = !utamakanWaWeb;
@@ -880,11 +695,9 @@ async function connectToWhatsApp() {
                 jadwalkanReconnect();
             } else if (connection === 'open') {
                 percobaanReconnect = 0;
-                console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: ${ASK_AKTIF ? 'AI-First Terpadu' : 'Legacy'} | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
+                console.log(`✅ Bot WhatsApp Baileys berhasil terhubung! (Mode: Auto-Play Game & Perintah Lokal | PID: ${process.pid} | Auth: ${path.resolve(folderAuth)})`);
                 mulaiPenjadwalPengingat(sock);
-                if (ASK_AKTIF) {
-                    eksekusiPollGame(sock).catch(() => {});
-                }
+                eksekusiPollGame(sock).catch(() => {});
             }
         });
 
@@ -894,7 +707,7 @@ async function connectToWhatsApp() {
         });
 
         sock.ev.on('messaging-history.set', ({ chats = [], messages: histMessages = [] }) => {
-            if (sock !== sockAktif || !ASK_AKTIF || !ASK_SYNC_HISTORY) return;
+            if (sock !== sockAktif || !SYNC_HISTORY) return;
             const petaNamaGrup = new Map();
             for (const c of chats || []) {
                 const cid = c?.id || '';
@@ -930,7 +743,7 @@ async function connectToWhatsApp() {
                     for (let i = 0; i < listPesan.length; i += 300) {
                         const chunk = listPesan.slice(i, i + 300);
                         try {
-                            const resB = await postApiJson('/ask/record_batch', {
+                            const resB = await postApiJson('/game/record_batch', {
                                 chat_id: cid,
                                 chat_name: namaG,
                                 is_group: true,
@@ -938,13 +751,13 @@ async function connectToWhatsApp() {
                             }, 30000);
                             totalMasuk += Number(resB?.inserted || 0);
                         } catch (errB) {
-                            console.warn(`[Ask History] Gagal sinkron batch ${cid}:`, errB.message);
+                            console.warn(`[Arsip History] Gagal sinkron batch ${cid}:`, errB.message);
                             break;
                         }
                     }
                 }
                 if (totalMasuk > 0) {
-                    console.log(`📚 [Ask History] Tersinkron ${totalMasuk} pesan baru dari ${perGrup.size} grup ke arsip SQLite.`);
+                    console.log(`📚 [Arsip History] Tersinkron ${totalMasuk} pesan baru dari ${perGrup.size} grup ke arsip SQLite.`);
                 }
             })().catch(() => {});
         });
@@ -957,38 +770,39 @@ async function connectToWhatsApp() {
                 if (msg.key.fromMe) continue;
                 if (sudahDiprosesPesan(msg.key?.id)) continue;
 
-            const from = msg.key.remoteJid;
-            if (!from || from === 'status@broadcast') continue;
+                const from = msg.key.remoteJid;
+                if (!from || from === 'status@broadcast') continue;
 
-            const isiPesan = bukaIsiPesan(msg.message);
-            if (!isiPesan) continue;
+                const isiPesan = bukaIsiPesan(msg.message);
+                if (!isiPesan) continue;
 
-            const isGroup = from.endsWith('@g.us');
-            const isOwner = apakahOwner(msg);
-            // Simpan JID pribadi owner yang valid sebagai tujuan pengingat proaktif, DM approval & memori AI
-            if (isOwner && !isGroup) {
-                jidChatOwnerTerakhir = from;
-                if (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net')) {
-                    jidTujuanPengingat = from;
+                const isGroup = from.endsWith('@g.us');
+                const isOwner = apakahOwner(msg);
+                const diizinkanDm = isOwner || (!isGroup && apakahDiizinkan(msg));
+
+                if (isOwner && !isGroup) {
+                    jidChatOwnerTerakhir = from;
+                    if (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net')) {
+                        jidTujuanPengingat = from;
+                    }
                 }
-            }
-            const senderJid = isGroup
-                ? (msg.key.participant || msg.key.participantAlt || from)
-                : from;
-            const senderPhone = normalisasiNomor(
-                isGroup
-                    ? (msg.key.participantAlt || msg.key.participant || '')
-                    : (msg.key.remoteJidAlt || from)
-            );
-            const senderName = msg.pushName || '';
-            const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
 
-            if (ASK_AKTIF) {
+                const senderJid = isGroup
+                    ? (msg.key.participant || msg.key.participantAlt || from)
+                    : from;
+                const senderPhone = normalisasiNomor(
+                    isGroup
+                        ? (msg.key.participantAlt || msg.key.participant || '')
+                        : (msg.key.remoteJidAlt || from)
+                );
+                const senderName = msg.pushName || '';
+                const { teks, contextInfo, quotedText } = ambilInfoPesan(isiPesan);
                 const botIds = identitasBot(sock);
-                // Rekam seluruh chat grup ke memori SQLite tanpa memblokir socket (termasuk output bot game)
+
+                // 1. Rekam seluruh chat grup secara senyap ke SQLite (termasuk output bot game teman)
                 if (isGroup && teks) {
                     const chatName = ambilNamaGrupCache(sock, from);
-                    postApiJson('/ask/record', {
+                    postApiJson('/game/record', {
                         chat_id: from,
                         msg_id: msg.key.id || '',
                         sender_jid: senderJid,
@@ -998,10 +812,10 @@ async function connectToWhatsApp() {
                         chat_name: chatName,
                         ts: konversiTimestampKeWibIso(msg.messageTimestamp)
                     }, 10000).catch((err) => {
-                        console.warn('[Ask Record]', err.message);
+                        console.warn('[Arsip Record]', err.message);
                     });
 
-                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan pesan ke mesin keputusan lokal
+                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event ke mesin keputusan lokal
                     if (sesiGameGrupAktif.has(from)) {
                         postApiJson('/game/event', {
                             chat_id: from,
@@ -1028,262 +842,159 @@ async function connectToWhatsApp() {
                     }
                 }
 
-                const taggedBot = apakahTagBot(sock, contextInfo);
-                const replyKeBot = apakahReplyKeBot(sock, contextInfo);
-                let tanpaTagAwal = (teks || '').trim();
-                if (botIds.phoneDigits) {
-                    tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
-                }
-                if (botIds.lidBase) {
-                    tanpaTagAwal = tanpaTagAwal.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
-                }
-
-                const jalaniClear = async (jumlah, targetMsgId) => {
-                    try {
-                        const resLookup = await postApiJson('/ask/clear_lookup', {
-                            chat_id: from,
-                            jumlah,
-                            target_wa_msg_id: targetMsgId || ''
-                        }, 15000);
-                        const items = Array.isArray(resLookup.items) ? resLookup.items : [];
-                        const terhapusIds = [];
-                        for (const item of items) {
-                            try {
-                                await sock.sendMessage(from, { delete: item.key });
-                                terhapusIds.push(item.id);
-                            } catch (errDel) {
-                                console.warn('[Clear] Gagal hapus pesan WA:', errDel.message);
-                            }
-                        }
-                        if (terhapusIds.length) {
-                            await postApiJson('/ask/mark_cleared', { ids: terhapusIds }, 10000);
-                            const sClr = await sock.sendMessage(from, { text: `🧹 Dihapus ${terhapusIds.length} pesan jawaban AI.` }, { quoted: msg });
-                            catatPesanBotTerkirim(sClr);
-                        } else {
-                            const sInfo = await sock.sendMessage(from, { text: 'ℹ️ Tidak ditemukan pesan jawaban AI yang bisa dihapus.' }, { quoted: msg });
-                            catatPesanBotTerkirim(sInfo);
-                        }
-                    } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal menghapus pesan AI: ${err.message}` }, { quoted: msg });
-                    }
-                };
-
-                const jalaniApproval = async (code, setuju) => {
-                    try {
-                        await sock.sendPresenceUpdate('composing', from).catch(() => {});
-                        const resApp = await postApiJson('/ask/approve', { code, setuju }, ASK_TIMEOUT_MS);
-                        if (resApp.ok && resApp.aksi === 'approved' && resApp.chat_id) {
-                            const reqNama = resApp.requester_name ? `@${resApp.requester_name} ` : '';
-                            const pesertaApp = Array.isArray(resApp.participants) ? resApp.participants.slice() : [];
-                            if (resApp.requester_jid && resApp.requester_name) {
-                                pesertaApp.push({
-                                    jid: resApp.requester_jid,
-                                    display_name: resApp.requester_name,
-                                    push_name: resApp.requester_name
-                                });
-                            }
-                            await kirimBalasanAsk(
-                                sock,
-                                resApp.chat_id,
-                                {
-                                    ...resApp,
-                                    participants: pesertaApp,
-                                    teks: reqNama ? `${reqNama}${resApp.teks || ''}` : (resApp.teks || '')
-                                },
-                                null,
-                                msg.key.id || '',
-                                String(resApp.chat_id).endsWith('@g.us')
-                            );
-                        }
-                        const sApp = await sock.sendMessage(from, { text: resApp.pesan || 'Selesai.' }, { quoted: msg });
-                        catatPesanBotTerkirim(sApp);
-                    } catch (err) {
-                        const pesanErr = err?.name === 'AbortError'
-                            ? '⏱️ Permintaan persetujuan melewati batas waktu tunggu. Silakan ulangi sebentar lagi.'
-                            : `⚠️ Gagal memproses persetujuan: ${err.message}`;
-                        await sock.sendMessage(from, { text: pesanErr }, { quoted: msg });
-                    } finally {
-                        await sock.sendPresenceUpdate('paused', from).catch(() => {});
-                    }
-                };
-
-                const jalaniAsk = async (promptOverride = null) => {
-                    const aktifDiChat = sedangAskPerChat.get(from) || 0;
-                    if (aktifDiChat >= MAKS_ASK_SERENTAK_CHAT) {
-                        await sock.sendMessage(
-                            from,
-                            { text: '⏳ Masih ada permintaan yang sedang diproses di chat ini. Tunggu sebentar.' },
-                            { quoted: msg }
-                        );
-                        return;
-                    }
-
-                    const promptAsk = promptOverride !== null ? promptOverride : bersihkanPemicuAsk(teks, sock);
-                    const inboxFiles = [];
-                    const mediaObj = isiPesan.imageMessage || isiPesan.documentMessage || isiPesan.audioMessage;
-                    if (mediaObj) {
+                // 2. Impor file .txt Export Chat WhatsApp di DM Owner -> langsung masuk arsip SQLite
+                if (!isGroup && isOwner && isiPesan.documentMessage) {
+                    if (apakahDokumenExportTxt(isiPesan.documentMessage)) {
                         try {
+                            await sock.sendPresenceUpdate('composing', from).catch(() => {});
                             const buffer = await downloadMediaMessage(
                                 { ...msg, message: isiPesan },
                                 'buffer',
                                 {},
                                 { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
                             );
-                            if (buffer.length > MAKS_MEDIA_ASK_BYTE) {
-                                await sock.sendMessage(from, { text: '⚠️ Ukuran file inbox terlalu besar (maksimal 25 MB).' }, { quoted: msg });
-                                return;
+                            if (buffer.length > MAKS_DOKUMEN_TXT_BYTE) {
+                                const sBig = await sock.sendMessage(from, { text: '⚠️ Ukuran file `.txt` terlalu besar (maksimal 25 MB).' }, { quoted: msg });
+                                catatPesanBotTerkirim(sBig);
+                                continue;
                             }
-                            const defaultName = isiPesan.imageMessage
-                                ? 'gambar.jpg'
-                                : isiPesan.audioMessage
-                                    ? 'audio.ogg'
-                                    : 'dokumen.bin';
-                            inboxFiles.push({
-                                filename: mediaObj.fileName || defaultName,
-                                mime_type: mediaObj.mimetype || 'application/octet-stream',
-                                data_base64: buffer.toString('base64')
-                            });
-                        } catch (errDl) {
-                            console.warn('[Ask Inbox] Gagal unduh lampiran:', errDl.message);
-                        }
-                    }
-
-                    if (!promptAsk && !inboxFiles.length && !quotedText) {
-                        await sock.sendMessage(
-                            from,
-                            { text: 'Kirim pesan, foto, voice note, atau dokumen untuk mulai mengobrol.' },
-                            { quoted: msg }
-                        );
-                        return;
-                    }
-
-                    sedangAskPerChat.set(from, (sedangAskPerChat.get(from) || 0) + 1);
-                    try {
-                        await sock.sendPresenceUpdate('composing', from).catch(() => {});
-                        const peserta = isGroup ? await ambilPesertaGrup(sock, from) : [];
-                        const resAsk = await postApiJson('/ask/query', {
-                            chat_id: from,
-                            msg_id: msg.key?.id || '',
-                            is_group: isGroup,
-                            sender_jid: senderJid,
-                            sender_name: senderName || senderPhone || 'Pengguna',
-                            is_owner: isOwner,
-                            prompt_text: promptAsk,
-                            reply_context: quotedText,
-                            inbox_files: inboxFiles,
-                            participants: peserta
-                        }, ASK_TIMEOUT_MS);
-
-                        if (resAsk.status === 'disabled' || resAsk.status === 'duplicate') {
-                            return;
-                        }
-                        await kirimBalasanAsk(sock, from, resAsk, msg, msg.key.id || '', isGroup);
-                        if (Array.isArray(resAsk.active_game_groups) || typeof resAsk.game_session_active === 'boolean') {
-                            sinkronGrupGameAktif(sock, resAsk.active_game_groups, Boolean(resAsk.game_session_active));
-                        }
-                        if (resAsk.status === 'needs_approval' && resAsk.owner_dm && jidTujuanPengingat) {
-                            sock.sendMessage(jidTujuanPengingat, { text: resAsk.owner_dm })
-                                .then((sentDm) => catatPesanBotTerkirim(sentDm))
-                                .catch((errDm) => {
-                                    console.warn('[Ask Approval DM]', errDm.message);
-                                });
-                        }
-                    } catch (errAsk) {
-                        console.error('[Ask Error]', errAsk.message);
-                        const pesanGagal = errAsk?.name === 'AbortError'
-                            ? '⏱️ Permintaan melewati batas waktu tunggu. Coba kirim ulang atau ringkas pertanyaanmu.'
-                            : '⚠️ Sistem AI sedang mengalami gangguan sementara. Coba lagi sebentar.';
-                        await sock.sendMessage(from, { text: pesanGagal }, { quoted: msg });
-                    } finally {
-                        const sisaAktif = (sedangAskPerChat.get(from) || 1) - 1;
-                        if (sisaAktif <= 0) {
-                            sedangAskPerChat.delete(from);
-                        } else {
-                            sedangAskPerChat.set(from, sisaAktif);
-                        }
-                        await sock.sendPresenceUpdate('paused', from).catch(() => {});
-                    }
-                };
-
-                // 1. Aksi kontekstual via Reply (Owner): "ok"/"tolak" pada DM approval, kategori/#gN pada notif bank, "hapus" pada jawaban AI
-                const aksiReply = deteksiBalasanKontekstual(tanpaTagAwal, quotedText, isOwner, replyKeBot);
-                if (aksiReply) {
-                    if (aksiReply.tipe === 'approve') {
-                        await jalaniApproval(aksiReply.code, aksiReply.setuju);
-                        continue;
-                    }
-                    if (aksiReply.tipe === 'clear_quoted') {
-                        await jalaniClear(1, contextInfo?.stanzaId || '');
-                        continue;
-                    }
-                    if (aksiReply.tipe === 'proses') {
-                        try {
-                            const respCtx = await fetchDenganTimeout(`${API_URL}/proses`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ teks: aksiReply.teks, pengirim: from, mode_dm_ask: false, is_owner: isOwner })
-                            }, 30000);
-                            const dataCtx = await respCtx.json();
-                            await kirimBalasan(sock, from, dataCtx);
-                            if (dataCtx?.balasan) {
-                                postApiJson('/ask/record', {
-                                    chat_id: from,
-                                    msg_id: `ctx_${msg.key?.id || Date.now()}`,
-                                    sender_jid: 'assistant:aksi',
-                                    sender_name: 'Notifikasi Bot',
-                                    phone: '',
-                                    text: dataCtx.balasan
-                                }, 10000).catch(() => {});
+                            const resImp = await postApiJson('/game/impor_txt', {
+                                filename: isiPesan.documentMessage.fileName || 'export.txt',
+                                data_base64: buffer.toString('base64'),
+                                nama_arsip: (isiPesan.documentMessage.caption || '').trim(),
+                                is_owner: true
+                            }, 60000);
+                            if (resImp?.teks) {
+                                const sImp = await sock.sendMessage(from, { text: resImp.teks }, { quoted: msg });
+                                catatPesanBotTerkirim(sImp);
                             }
-                        } catch (errCtx) {
-                            await sock.sendMessage(from, { text: `⚠️ Gagal memproses aksi cepat: ${errCtx.message}` }, { quoted: msg });
+                        } catch (errImp) {
+                            console.error('[Impor TXT]', errImp.message);
+                            await sock.sendMessage(from, { text: `⚠️ Gagal mengimpor file .txt: ${errImp.message}` }, { quoted: msg });
+                        } finally {
+                            await sock.sendPresenceUpdate('paused', from).catch(() => {});
                         }
                         continue;
                     }
                 }
 
-                // 1b. Perintah /bantuan (/help, /menu): menampilkan menu berbeda untuk Owner vs Non-Owner
-                const jenisSlash = klasifikasiPerintahSlash(tanpaTagAwal);
+                // Bersihkan tag @bot di awal pesan bila Owner men-tag bot sebelum perintah
+                let teksBersih = (teks || '').trim();
+                if (botIds.phoneDigits) {
+                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.phoneDigits}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+                if (botIds.lidBase) {
+                    teksBersih = teksBersih.replace(new RegExp(`^@${botIds.lidBase}\\b[:\\s,-]*`, 'i'), '').trim();
+                }
+                if (!teksBersih) continue;
+
+                // 3. Aksi reply cepat pada notifikasi Gmail Bank (#gN -> kategori / undo) khusus Owner
+                const aksiReply = deteksiBalasanKontekstual(teksBersih, quotedText, isOwner);
+                if (aksiReply && aksiReply.tipe === 'proses') {
+                    try {
+                        const dataCtx = await postApiJson('/proses', {
+                            teks: aksiReply.teks,
+                            pengirim: from,
+                            is_owner: true,
+                            is_group: isGroup
+                        }, 30000);
+                        await kirimBalasan(sock, from, dataCtx, msg);
+                    } catch (errCtx) {
+                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses koreksi cepat: ${errCtx.message}` }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                const jenisSlash = klasifikasiPerintahSlash(teksBersih);
+                const tokenSlash = jenisSlash ? teksBersih.split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase() : '';
+
+                // 4. Penanganan pesan di GRUP: selalu senyap terhadap obrolan biasa & perintah bot lain
+                if (isGroup) {
+                    if (!isOwner) continue;
+
+                    if (jenisSlash === 'game_local') {
+                        try {
+                            const resGame = await postApiJson('/game/control', {
+                                chat_id: from,
+                                is_group: true,
+                                is_owner: true,
+                                teks: teksBersih
+                            }, 20000);
+                            sinkronGrupGameAktif(sock, resGame?.active_groups, Boolean(resGame?.game_session_active));
+                            if (resGame?.teks) {
+                                const sGm = await sock.sendMessage(from, { text: resGame.teks }, { quoted: msg });
+                                catatPesanBotTerkirim(sGm);
+                            }
+                        } catch (errGame) {
+                            await sock.sendMessage(from, { text: `⚠️ Gagal memproses perintah /game: ${errGame.message}` }, { quoted: msg });
+                        }
+                        continue;
+                    }
+
+                    // Di grup mana pun: izinkan /bantuan, /cuaca, & kontrol musik PC;
+                    // di grup WHITELIST_GRUP: izinkan juga semua perintah klasik bot yang dikenal.
+                    const bolehDiGrup =
+                        PERINTAH_GRUP_AMAN.has(tokenSlash) ||
+                        (WHITELIST.grupSet.has(from) && PERINTAH_KLASIK_BOT.has(tokenSlash));
+                    if (!bolehDiGrup) continue;
+
+                    try {
+                        const dataGrp = await postApiJson('/proses', {
+                            teks: teksBersih,
+                            pengirim: from,
+                            is_owner: true,
+                            is_group: true
+                        }, 45000);
+                        if (dataGrp?.dikenal !== false) {
+                            await kirimBalasan(sock, from, dataGrp, msg);
+                        }
+                    } catch (errGrp) {
+                        console.error('[Grup Proses]', errGrp.message);
+                        if (errGrp?.name === 'AbortError') {
+                            await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu.' }, { quoted: msg }).catch(() => {});
+                        }
+                    }
+                    continue;
+                }
+
+                // 5. Penanganan pesan di DM
                 if (jenisSlash === 'bantuan') {
                     try {
-                        const respHelp = await fetchDenganTimeout(`${API_URL}/proses`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ teks: '/bantuan', pengirim: from, mode_dm_ask: false, is_owner: isOwner })
+                        const dataHelp = await postApiJson('/proses', {
+                            teks: '/bantuan',
+                            pengirim: from,
+                            is_owner: diizinkanDm,
+                            is_group: false
                         }, 15000);
-                        const dataHelp = await respHelp.json();
-                        if (dataHelp.balasan) {
-                            const sHelp = await sock.sendMessage(from, { text: dataHelp.balasan }, { quoted: msg });
-                            catatPesanBotTerkirim(sHelp);
-                        }
+                        await kirimBalasan(sock, from, dataHelp, msg);
                     } catch (errHelp) {
                         await sock.sendMessage(from, { text: `⚠️ Gagal memuat menu bantuan: ${errHelp.message}` }, { quoted: msg });
                     }
                     continue;
                 }
 
-                // Tolak perintah slash khusus Owner bila dikirim oleh Non-Owner (DM atau saat tag/reply di grup)
-                if (!isOwner && (jenisSlash === 'admin_ask' || jenisSlash === 'owner_slash' || jenisSlash === 'game_local')) {
-                    if (!isGroup || taggedBot || replyKeBot) {
+                if (!diizinkanDm) {
+                    if (jenisSlash) {
                         const sTolak = await sock.sendMessage(
                             from,
-                            { text: '🔒 Perintah ini khusus untuk Owner. Ketik /bantuan untuk melihat fitur yang bisa kamu gunakan.' },
+                            { text: '🔒 Perintah ini khusus untuk Owner. Ketik /bantuan untuk info bot.' },
                             { quoted: msg }
                         );
                         catatPesanBotTerkirim(sTolak);
+                    } else {
+                        console.log(`[Abaikan] Pesan DM dari pengirim tidak terdaftar: ${from}`);
                     }
                     continue;
                 }
 
-                // 1c. Perintah lokal instan /game & /stopgame (khusus Owner, 0 ms tanpa cloud AI)
-                if (jenisSlash === 'game_local' && isOwner) {
+                if (jenisSlash === 'game_local') {
                     try {
                         const resGame = await postApiJson('/game/control', {
                             chat_id: from,
-                            is_group: isGroup,
+                            is_group: false,
                             is_owner: true,
-                            teks: tanpaTagAwal
-                        }, 15000);
+                            teks: teksBersih
+                        }, 20000);
                         sinkronGrupGameAktif(sock, resGame?.active_groups, Boolean(resGame?.game_session_active));
                         if (resGame?.teks) {
                             const sGm = await sock.sendMessage(from, { text: resGame.teks }, { quoted: msg });
@@ -1295,194 +1006,21 @@ async function connectToWhatsApp() {
                     continue;
                 }
 
-                // 2. Perintah admin /ask off|on, /clear [n], /persona, /setuju, /tolak (khusus Owner)
-                if (/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokToggle = tanpaTagAwal.match(/^\/ask\s+(on|off)(?:\s+(all|semua))?$/i);
-                    try {
-                        const resToggle = await postApiJson('/ask/toggle', {
-                            chat_id: from,
-                            enabled: cocokToggle[1].toLowerCase() === 'on',
-                            is_global: Boolean(cocokToggle[2])
-                        }, 15000);
-                        const sTog = await sock.sendMessage(from, { text: resToggle.teks || 'Status /ask diperbarui.' }, { quoted: msg });
-                        catatPesanBotTerkirim(sTog);
-                    } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal mengubah status /ask: ${err.message}` }, { quoted: msg });
-                    }
-                    continue;
-                }
-
-                if (/^\/clear(?:\s+(\d+))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokClear = tanpaTagAwal.match(/^\/clear(?:\s+(\d+))?$/i);
-                    const jumlah = cocokClear[1] ? parseInt(cocokClear[1], 10) : 1;
-                    await jalaniClear(jumlah, contextInfo?.stanzaId || '');
-                    continue;
-                }
-
-                if (/^\/persona(?:\s+([\s\S]+))?$/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokPersona = tanpaTagAwal.match(/^\/persona(?:\s+([\s\S]+))?$/i);
-                    const argP = (cocokPersona[1] || '').trim();
-                    let aksi = 'get';
-                    let teksP = '';
-                    if (/^reset$/i.test(argP)) {
-                        aksi = 'reset';
-                    } else if (/^set\s+([\s\S]+)$/i.test(argP)) {
-                        aksi = 'set';
-                        teksP = argP.replace(/^set\s+/i, '').trim();
-                    } else if (argP) {
-                        aksi = 'set';
-                        teksP = argP;
-                    }
-                    try {
-                        const resP = await postApiJson('/ask/persona', { aksi, teks: teksP }, 15000);
-                        const sPer = await sock.sendMessage(from, { text: resP.teks || '' }, { quoted: msg });
-                        catatPesanBotTerkirim(sPer);
-                    } catch (err) {
-                        await sock.sendMessage(from, { text: `⚠️ Gagal memproses /persona: ${err.message}` }, { quoted: msg });
-                    }
-                    continue;
-                }
-
-                if (/^\/(setuju|tolak)\s+(\S+)/i.test(tanpaTagAwal)) {
-                    if (!isOwner) continue;
-                    const cocokApp = tanpaTagAwal.match(/^\/(setuju|tolak)\s+(\S+)/i);
-                    await jalaniApproval(cocokApp[2], cocokApp[1].toLowerCase() === 'setuju');
-                    continue;
-                }
-
-                // 3. Mode AI-First Terpadu:
-                //    - Di DM (Owner maupun Non-Owner): seluruh teks (termasuk /saldo, /out, !deep), foto (struk/pertanyaan),
-                //      voice note, dan dokumen langsung masuk ke AI tunggal tanpa parser/scanner terpisah.
-                //    - Di GRUP: dipicu saat /ask, @tag bot, atau reply pesan bot sebelumnya.
-                const adaKontenAi = Boolean(
-                    teks ||
-                    isiPesan.imageMessage ||
-                    isiPesan.documentMessage ||
-                    isiPesan.audioMessage ||
-                    quotedText
-                );
-                const isAskSlash = /^\/ask(?:@\S+)?(?:\s|$)/i.test(tanpaTagAwal) || /^\/ask(?:@\S+)?(?:\s|$)/i.test(teks);
-                const isTriggerGrup = isGroup && (taggedBot || replyKeBot || isAskSlash);
-                const isTriggerDm = !isGroup && adaKontenAi;
-
-                if (isTriggerDm || isTriggerGrup) {
-                    await jalaniAsk();
-                }
-
-                // Saat AI-First aktif, JANGAN pernah jatuh ke jalur commandset legacy ("Pesan tidak dikenali")
-                continue;
-            }
-
-            if (!apakahDiizinkan(msg)) {
-                console.log(`[Abaikan] Pesan dari pengirim tidak terdaftar: ${from}`);
-                continue;
-            }
-
-            // Simpan JID pribadi yang valid sebagai tujuan pengingat proaktif
-            if (!from.endsWith('@g.us') && (!jidTujuanPengingat || from.endsWith('@s.whatsapp.net'))) {
-                jidTujuanPengingat = from;
-            }
-
-            // 1. Foto (Scan Struk Belanja)
-            if (isiPesan.imageMessage) {
-                const caption = isiPesan.imageMessage.caption || '';
-                const mimeType = isiPesan.imageMessage.mimetype || 'image/jpeg';
-                console.log(`[Foto Masuk dari ${from}]: caption="${caption}"`);
+                console.log(`[DM Owner ${from}]: ${teksBersih}`);
                 try {
-                    await sock.sendPresenceUpdate('composing', from).catch(() => {});
-                    const buffer = await downloadMediaMessage(
-                        { ...msg, message: isiPesan },
-                        'buffer',
-                        {},
-                        { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-                    );
-                    if (buffer.length > MAKS_MEDIA_BYTE) {
-                        await sock.sendMessage(from, { text: '⚠️ Ukuran foto terlalu besar (maksimal 10 MB).' });
-                        continue;
-                    }
-                    const response = await fetchDenganTimeout(`${API_URL}/proses_media`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            jenis: 'gambar',
-                            mime_type: mimeType,
-                            data_base64: buffer.toString('base64'),
-                            caption,
-                            pengirim: from
-                        })
-                    }, 60000);
-                    const data = await response.json();
-                    await kirimBalasan(sock, from, data);
+                    const dataDm = await postApiJson('/proses', {
+                        teks: teksBersih,
+                        pengirim: from,
+                        is_owner: true,
+                        is_group: false
+                    }, 45000);
+                    await kirimBalasan(sock, from, dataDm);
                 } catch (error) {
-                    console.error('Gagal memproses foto:', error.message);
-                    await sock.sendMessage(from, { text: '⚠️ Gagal memproses foto struk. Coba kirim ulang.' });
-                } finally {
-                    await sock.sendPresenceUpdate('paused', from).catch(() => {});
-                }
-                continue;
-            }
-
-            // 2. Voice Note / Audio
-            if (isiPesan.audioMessage) {
-                const mimeType = isiPesan.audioMessage.mimetype || 'audio/ogg; codecs=opus';
-                console.log(`[Voice Note Masuk dari ${from}]: ${mimeType}`);
-                try {
-                    await sock.sendPresenceUpdate('composing', from).catch(() => {});
-                    const buffer = await downloadMediaMessage(
-                        { ...msg, message: isiPesan },
-                        'buffer',
-                        {},
-                        { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-                    );
-                    if (buffer.length > MAKS_MEDIA_BYTE) {
-                        await sock.sendMessage(from, { text: '⚠️ Ukuran voice note terlalu besar (maksimal 10 MB).' });
-                        continue;
+                    console.error('Gagal menghubungi API Python:', error.message);
+                    if (error?.name === 'AbortError') {
+                        await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
                     }
-                    const response = await fetchDenganTimeout(`${API_URL}/proses_media`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            jenis: 'audio',
-                            mime_type: mimeType,
-                            data_base64: buffer.toString('base64'),
-                            caption: '',
-                            pengirim: from
-                        })
-                    }, 60000);
-                    const data = await response.json();
-                    await kirimBalasan(sock, from, data);
-                } catch (error) {
-                    console.error('Gagal memproses voice note:', error.message);
-                    await sock.sendMessage(from, { text: '⚠️ Gagal memproses voice note. Coba kirim ulang.' });
-                } finally {
-                    await sock.sendPresenceUpdate('paused', from).catch(() => {});
                 }
-                continue;
-            }
-
-            // 3. Pesan Teks
-            const text = isiPesan.conversation || isiPesan.extendedTextMessage?.text || '';
-            if (!text) continue;
-            console.log(`[Pesan Masuk dari ${from}]: ${text}`);
-
-            try {
-                const response = await fetchDenganTimeout(`${API_URL}/proses`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ teks: text, pengirim: from, mode_dm_ask: false, is_owner: apakahOwner(msg) })
-                }, 45000);
-
-                const data = await response.json();
-                await kirimBalasan(sock, from, data);
-            } catch (error) {
-                console.error('Gagal menghubungi API Python:', error.message);
-                if (error?.name === 'AbortError') {
-                    await sock.sendMessage(from, { text: '⏱️ Permintaan melewati batas waktu tunggu. Coba lagi sebentar.' }).catch(() => {});
-                }
-            }
             }
         });
     } finally {
@@ -1491,19 +1029,17 @@ async function connectToWhatsApp() {
 }
 
 module.exports = {
-    ASK_AKTIF,
+    SYNC_HISTORY,
+    PERINTAH_GRUP_AMAN,
+    PERINTAH_KLASIK_BOT,
     normalisasiNomor,
     apakahOwner,
     apakahDiizinkan,
     identitasBot,
-    apakahTagBot,
-    apakahReplyKeBot,
     deteksiBalasanKontekstual,
-    apakahCaptionUntukAsk,
-    bersihkanPemicuAsk,
     klasifikasiPerintahSlash,
+    apakahDokumenExportTxt,
     sudahDiprosesPesan,
-    siapkanMentionTeks,
     ambilTeksDariIsi,
     konversiTimestampKeWibIso,
     ambilInfoPesan,
@@ -1518,7 +1054,6 @@ if (require.main === module) {
             const lama = parseInt(fs.readFileSync(pidLockFile, 'utf8').trim(), 10);
             if (!lama || lama === process.pid) return;
             process.kill(lama, 0);
-            // Pada Linux/Termux, pastikan PID lama benar-benar proses node/index.js
             const procCmd = `/proc/${lama}/cmdline`;
             if (fs.existsSync(procCmd)) {
                 const cmdline = fs.readFileSync(procCmd, 'utf8');
@@ -1535,9 +1070,7 @@ if (require.main === module) {
                 `⚠️ PERINGATAN: Terdeteksi proses lain yang mungkin masih aktif (PID ${lama}). ` +
                 'Jika balasan ganda, tutup terminal bot lama lalu jalankan ulang.'
             );
-        } catch (_) {
-            // PID lama sudah tidak hidup -> lanjut menimpa file lock
-        }
+        } catch (_) {}
     };
     const hapusPidLock = () => {
         try {

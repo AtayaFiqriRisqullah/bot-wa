@@ -24,14 +24,19 @@ import re
 import threading
 import time
 
-from ask_worker.statistik_chat import (
+from game_engine.statistik_chat import (
     ROULETTE_BLACK,
     ROULETTE_RED,
     _bersihkan_format_wa,
     _ekstrak_ronde_blackjack,
     _ekstrak_ronde_roulette,
+    analisis_game_arsip,
     binomial_z_p_value,
+    cari_sampel_arsip,
     chi2_p_value,
+    format_daftar_chat,
+    hitung_pola_arsip,
+    ringkas_statistik_arsip,
 )
 
 # ---------------------------------------------------------------------------
@@ -1437,7 +1442,7 @@ class GameAutoManager:
                     if s['parse_errors'] >= 3:
                         rekap = self._hentikan_internal(
                             s,
-                            '3x pesan bot teman tidak dikenali formatnya (fail-safe). Cek sampel format pakai `arsip_chat`.',
+                            '3x pesan bot teman tidak dikenali formatnya (fail-safe). Cek sampel format pakai `/game cari`.',
                             kini,
                         )
                         s['owner_dm_pending'] = ''
@@ -1472,25 +1477,33 @@ def _parse_kv_tokens(teks):
 
 
 def jalankan_perintah_game_lokal(manager, db, teks_perintah, *, chat_id='', is_group=False):
-    """Jalankan perintah lokal instan `/game ...` atau `/stopgame` tanpa memanggil AI cloud."""
+    """Jalankan seluruh perintah lokal game & arsip (`/game ...` atau `/stopgame`) 100% lokal tanpa AI."""
     raw = str(teks_perintah or '').strip()
     if re.fullmatch(r'/stopgame(?:@\S+)?', raw, re.IGNORECASE):
         return manager.hentikan_sesi(chat_id=chat_id if is_group else '')
 
     m = re.match(r'^/game(?:@\S+)?(?:\s+([\s\S]+))?$', raw, re.IGNORECASE)
     if not m:
-        return {'ok': False, 'teks': '⚠️ Format tidak dikenal. Ketik `/game` untuk melihat panduan cepat.'}
+        return {'ok': False, 'teks': '⚠️ Format tidak dikenal. Ketik `/game` untuk melihat panduan lengkap.'}
 
     arg = (m.group(1) or '').strip()
     if not arg or arg.lower() in ('help', 'bantuan'):
         return {
             'ok': True,
             'teks': (
-                '🎮 *Perintah Lokal Cepat Game (0 ms, Tanpa Cloud AI):*\n'
-                '• `/game saran roulette [nama_grup]` — rekomendasi `/roulette <bet> <choice>` dari arsip\n'
-                '• `/game saran bj <kartu> vs <dealer> [grup=...]` — rekomendasi `/hit`, `/stand`, `/double` (contoh: `/game saran bj A 6 vs 6`)\n'
-                '• `/game start <roulette|bj> [grup="Nama"] [modal=10000] [min=100] [max=500] [ronde=20] [sl=2000] [tp=3000] [bot="BotTeman"] [bias=true|false] [reply=true|false] [dry=true|false]`\n'
-                '• `/game status` — lihat status sesi, saldo, & P/L\n'
+                '🎮 *Panduan Game Auto-Play & Analisis Statistik Lokal (Roulette & Blackjack):*\n\n'
+                '📊 *Arsip & Statistik (50.000+ chat SQLite):*\n'
+                '• Kirim file `.txt` hasil *Export Chat WA (Tanpa Media)* langsung ke DM (caption opsional = nama arsip) untuk impor massal!\n'
+                '• `/game arsip` — lihat daftar semua arsip grup & jumlah pesan *(DM)*\n'
+                '• `/game stats <roulette|bj|umum|chat> [grup="Nama"] [bot="BotTeman"]` — statistik eksak, streak, Markov, & uji RNG\n'
+                '• `/game cari [grup="Nama"] [bot="BotTeman"] [kata="..."] [regex="..."]` — intip sampel teks mentah bot teman\n'
+                '• `/game pola [grup="Nama"] [bot="BotTeman"] regex="..."` — hitung frekuensi, streak, Markov, & Chi-Square regex kustom\n\n'
+                '🧠 *Rekomendasi Keputusan Lokal (Dry-Run):*\n'
+                '• `/game saran roulette [grup="Nama"] [modal=10000] [min=100] [max=500] [bias=true]`\n'
+                '• `/game saran bj <kartu> vs <dealer> [grup="Nama"]` *(contoh: `/game saran bj A 6 vs 6`)*\n\n'
+                '🤖 *Auto-Play Mandiri di Grup:*\n'
+                '• `/game start <roulette|bj> [grup="Nama"] [modal=10000] [min=100] [max=500] [ronde=20] [sl=2000] [tp=3000] [bot="BotTeman"] [bias=true] [reply=true] [dry=true] [sumber="Arsip"]`\n'
+                '• `/game status` — pantau progres ronde, saldo, & P/L\n'
                 '• `/game stop` (atau `/stopgame`) — Kill-Switch hentikan sesi seketika'
             ),
             'active_groups': manager.grup_aktif(),
@@ -1500,6 +1513,123 @@ def jalankan_perintah_game_lokal(manager, db, teks_perintah, *, chat_id='', is_g
     parts = arg.split(None, 1)
     sub = parts[0].lower()
     rest = parts[1].strip() if len(parts) > 1 else ''
+
+    def _pilih_cid(target_q, wajib_live=False):
+        if is_group:
+            if target_q and target_q != chat_id:
+                raise ValueError('Di dalam grup, perintah `/game` terkunci khusus untuk grup ini saja.')
+            for item in db.daftar_chat_tersimpan(limit=50):
+                if item['chat_id'] == chat_id:
+                    return chat_id, item.get('chat_name') or ''
+            return chat_id, ''
+        if target_q:
+            cid_r, nm_r = db.resolusi_chat_id(target_q)
+            if cid_r:
+                return cid_r, nm_r
+            if wajib_live and target_q.endswith('@g.us'):
+                return target_q, ''
+            raise ValueError(f'Arsip grup "{target_q}" tidak ditemukan. Cek daftar via `/game arsip`.')
+        semua = db.daftar_chat_tersimpan(limit=30)
+        if wajib_live:
+            live_g = [c for c in semua if str(c['chat_id']).endswith('@g.us')]
+            if len(live_g) == 1:
+                return live_g[0]['chat_id'], live_g[0].get('chat_name') or ''
+            raise ValueError('Sebutkan `grup="<nama grup>"` (atau jalankan langsung di dalam grup target).')
+        grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
+        if len(grup_list) == 1:
+            return grup_list[0]['chat_id'], grup_list[0].get('chat_name') or ''
+        if len(grup_list) > 1:
+            raise ValueError('Ada lebih dari 1 arsip grup. Sebutkan `grup="<nama>"` (cek daftar lewat `/game arsip`).')
+        return chat_id, ''
+
+    if sub in ('arsip', 'daftar', 'list'):
+        if is_group:
+            return {'ok': False, 'teks': '🔒 Daftar semua arsip chat hanya bisa dilihat di DM pribadi Owner.'}
+        return {
+            'ok': True,
+            'teks': format_daftar_chat(db),
+            'active_groups': manager.grup_aktif(),
+            'game_session_active': manager.ada_sesi_aktif(),
+        }
+
+    if sub in ('stats', 'statistik', 'analisis', 'analisa'):
+        sp = rest.split(None, 1) if rest else []
+        jenis = sp[0].lower() if sp else 'roulette'
+        arg_s = sp[1].strip() if len(sp) > 1 else ''
+        if jenis not in ('roulette', 'rolet', 'rl', 'bj', 'blackjack', 'umum', 'chat', 'aktivitas'):
+            # Jika user menulis `/game stats "Nama Grup"` tanpa menyebut jenis -> default roulette
+            arg_s = rest
+            jenis = 'roulette'
+        kv, pos = _parse_kv_tokens(arg_s)
+        target_g = kv.get('grup') or kv.get('chat') or (' '.join(pos).strip() if pos else '')
+        try:
+            cid_t, nm_t = _pilih_cid(target_g)
+            if jenis in ('chat', 'aktivitas'):
+                teks_st = ringkas_statistik_arsip(
+                    db,
+                    cid_t,
+                    chat_name=nm_t,
+                    pengirim=kv.get('bot') or kv.get('pengirim') or '',
+                    dari_ts=kv.get('dari') or '',
+                    sampai_ts=kv.get('sampai') or '',
+                )
+            else:
+                g_norm = 'blackjack' if jenis in ('bj', 'blackjack') else ('umum' if jenis == 'umum' else 'roulette')
+                teks_st = analisis_game_arsip(
+                    db,
+                    cid_t,
+                    game=g_norm,
+                    chat_name=nm_t,
+                    pengirim=kv.get('bot') or kv.get('pengirim') or '',
+                    dari_ts=kv.get('dari') or '',
+                    sampai_ts=kv.get('sampai') or '',
+                    batas_ronde=int(kv.get('batas') or 50000),
+                    custom_regex=kv.get('regex') or '',
+                )
+            return {'ok': True, 'teks': teks_st}
+        except ValueError as e:
+            return {'ok': False, 'teks': f'⚠️ {e}'}
+
+    if sub == 'cari':
+        kv, pos = _parse_kv_tokens(rest)
+        target_g = kv.get('grup') or kv.get('chat') or ''
+        kata_q = kv.get('kata') or kv.get('q') or (' '.join(pos).strip() if pos else '')
+        try:
+            cid_t, nm_t = _pilih_cid(target_g)
+            teks_c = cari_sampel_arsip(
+                db,
+                cid_t,
+                chat_name=nm_t,
+                kata_kunci=kata_q,
+                regex=kv.get('regex') or '',
+                pengirim=kv.get('bot') or kv.get('pengirim') or '',
+                dari_ts=kv.get('dari') or '',
+                sampai_ts=kv.get('sampai') or '',
+                batas_sampel=int(kv.get('n') or kv.get('limit') or 15),
+            )
+            return {'ok': True, 'teks': teks_c}
+        except ValueError as e:
+            return {'ok': False, 'teks': f'⚠️ {e}'}
+
+    if sub == 'pola':
+        kv, pos = _parse_kv_tokens(rest)
+        target_g = kv.get('grup') or kv.get('chat') or ''
+        kata_q = kv.get('kata') or (' '.join(pos).strip() if (pos and not kv.get('regex')) else '')
+        try:
+            cid_t, nm_t = _pilih_cid(target_g)
+            teks_p = hitung_pola_arsip(
+                db,
+                cid_t,
+                chat_name=nm_t,
+                kata_kunci=kata_q,
+                extract_regex=kv.get('regex') or '',
+                pengirim=kv.get('bot') or kv.get('pengirim') or '',
+                dari_ts=kv.get('dari') or '',
+                sampai_ts=kv.get('sampai') or '',
+            )
+            return {'ok': True, 'teks': teks_p}
+        except ValueError as e:
+            return {'ok': False, 'teks': f'⚠️ {e}'}
 
     if sub == 'status':
         return {
@@ -1520,20 +1650,6 @@ def jalankan_perintah_game_lokal(manager, db, teks_perintah, *, chat_id='', is_g
         arg_j = sp[1].strip() if len(sp) > 1 else ''
         kv, pos = _parse_kv_tokens(arg_j)
 
-        def _pilih_cid(target_q):
-            if is_group:
-                return chat_id, ''
-            if target_q:
-                cid_r, nm_r = db.resolusi_chat_id(target_q)
-                if not cid_r:
-                    raise ValueError(f'Arsip grup "{target_q}" tidak ditemukan.')
-                return cid_r, nm_r
-            semua = db.daftar_chat_tersimpan(limit=20)
-            grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
-            if len(grup_list) == 1:
-                return grup_list[0]['chat_id'], grup_list[0].get('chat_name') or ''
-            return chat_id, ''
-
         try:
             if jenis in ('roulette', 'rolet', 'rl'):
                 target_g = kv.get('grup') or kv.get('chat') or (' '.join(pos).strip() if pos else '')
@@ -1550,10 +1666,18 @@ def jalankan_perintah_game_lokal(manager, db, teks_perintah, *, chat_id='', is_g
                 return {'ok': True, 'teks': dec['ringkasan'], 'decision': dec}
 
             if jenis in ('bj', 'blackjack'):
-                # Pisahkan opsi kv (grup=..., bot=..., double=false) dari ekspresi kartu
                 teks_kartu = re.sub(r'\b(?:grup|chat|bot|double)\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '', arg_j, flags=re.IGNORECASE).strip()
                 p_tot, is_soft, num_c, d_up = parse_input_manual_bj(teks_kartu)
-                cid_t, _ = _pilih_cid(kv.get('grup') or kv.get('chat') or '')
+                cid_t = ''
+                if kv.get('grup') or kv.get('chat'):
+                    cid_t, _ = _pilih_cid(kv.get('grup') or kv.get('chat'))
+                elif is_group:
+                    cid_t = chat_id
+                else:
+                    semua = db.daftar_chat_tersimpan(limit=20)
+                    grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
+                    if len(grup_list) == 1:
+                        cid_t = grup_list[0]['chat_id']
                 can_dbl = kv.get('double', 'true').lower() not in ('0', 'false', 'no', 'off')
                 dec = keputusan_blackjack(
                     p_tot,
@@ -1578,22 +1702,8 @@ def jalankan_perintah_game_lokal(manager, db, teks_perintah, *, chat_id='', is_g
         jenis = sp[0].lower()
         kv, _ = _parse_kv_tokens(sp[1] if len(sp) > 1 else '')
         try:
-            target_cid = chat_id
-            target_name = ''
-            if not is_group:
-                q_grup = kv.get('grup') or kv.get('chat') or ''
-                if q_grup:
-                    cid_r, nm_r = db.resolusi_chat_id(q_grup)
-                    if not cid_r:
-                        raise ValueError(f'Grup "{q_grup}" tidak ditemukan di arsip.')
-                    target_cid, target_name = cid_r, nm_r
-                else:
-                    semua = db.daftar_chat_tersimpan(limit=20)
-                    live_g = [c for c in semua if str(c['chat_id']).endswith('@g.us')]
-                    if len(live_g) == 1:
-                        target_cid, target_name = live_g[0]['chat_id'], live_g[0].get('chat_name') or ''
-                    else:
-                        raise ValueError('Sebutkan `grup="<nama grup>"` (atau jalankan langsung di grup target).')
+            q_grup = kv.get('grup') or kv.get('chat') or ''
+            target_cid, target_name = _pilih_cid(q_grup, wajib_live=True)
             sumber_cid = ''
             if kv.get('sumber'):
                 s_cid, _ = db.resolusi_chat_id(kv['sumber'])

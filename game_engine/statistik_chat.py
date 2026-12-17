@@ -790,8 +790,8 @@ def _pesan_diagnostik_kosong(game, label_chat, pesan):
     return (
         f'Tidak ditemukan ronde *{game}* yang cocok dari {len(pesan):,} pesan yang dipindai pada {label_chat}.\n'
         f'- Top pengirim di chat ini: {daftar_p}\n'
-        f'- Tips: panggil `arsip_chat(aksi="cari", pengirim="<nama_bot_teman>")` untuk melihat format teks mentah bot tersebut, '
-        f'lalu jalankan ulang dengan `custom_regex` atau `arsip_chat(aksi="hitung_pola", extract_regex=...)`.'
+        f'- Tips: jalankan `/game cari bot="<nama_bot_teman>"` untuk melihat format teks mentah bot tersebut, '
+        f'lalu jalankan ulang dengan `/game stats {game} regex="..."` atau `/game pola regex="..."`.'
     )
 
 

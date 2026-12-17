@@ -1,4 +1,4 @@
-"""Penyimpanan memori grup, peserta mention, jejak pesan AI, dan antrean approval di SQLite."""
+"""Penyimpanan arsip puluhan ribu pesan WhatsApp & metadata grup di SQLite (dengan indeks FTS5)."""
 import hashlib
 import json
 import os
@@ -18,7 +18,11 @@ _POLA_BARIS_EXPORT_WA = re.compile(
 
 
 def _baca_maks_arsip_env(override=None):
-    raw = override if override is not None else os.environ.get('ASK_MAX_HISTORY_PER_CHAT', MAKS_ARSIP_DEFAULT)
+    raw = (
+        override
+        if override is not None
+        else (os.environ.get('MAX_HISTORY_PER_CHAT') or os.environ.get('ASK_MAX_HISTORY_PER_CHAT') or MAKS_ARSIP_DEFAULT)
+    )
     try:
         val = int(str(raw).strip())
     except (TypeError, ValueError):
