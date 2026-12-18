@@ -958,6 +958,8 @@ def ekstrak_intel_grup(
             'net_koin': 0,
             'streak_aktif': 0,
             'max_win_streak': 0,
+            'lose_streak_aktif': 0,
+            'max_lose_streak': 0,
             'terakhir_ts': '',
         }
     )
@@ -985,11 +987,15 @@ def ekstrak_intel_grup(
             if outcome == 'blackjack':
                 st['blackjack'] += 1
             st['streak_aktif'] += 1
+            st['lose_streak_aktif'] = 0
             if st['streak_aktif'] > st['max_win_streak']:
                 st['max_win_streak'] = st['streak_aktif']
         elif outcome == 'kalah':
             st['kalah'] += 1
             st['streak_aktif'] = 0
+            st['lose_streak_aktif'] += 1
+            if st['lose_streak_aktif'] > st['max_lose_streak']:
+                st['max_lose_streak'] = st['lose_streak_aktif']
         else:
             st['seri'] += 1
         if delta is not None:
@@ -1400,6 +1406,24 @@ def ekstrak_intel_grup(
         top_wr = [p for p in leaderboard if (p['menang'] + p['kalah']) >= 1]
     top_wr.sort(key=lambda x: (-x['wr'], -x['menang'], -(x['menang'] + x['kalah']), -x['net_koin'], x['nama'].lower()))
 
+    # Susun Rekor Win Streak, Rekor Lose Streak, & Streak Saat Ini (Aktif)
+    top_win_streak = [p for p in leaderboard if p.get('max_win_streak', 0) >= 1]
+    top_win_streak.sort(key=lambda x: (-x['max_win_streak'], -x['streak_aktif'], -x['menang'], x['nama'].lower()))
+
+    top_lose_streak = [p for p in leaderboard if p.get('max_lose_streak', 0) >= 1]
+    top_lose_streak.sort(key=lambda x: (-x['max_lose_streak'], -x['lose_streak_aktif'], -x['kalah'], x['nama'].lower()))
+
+    streak_aktif_teratas = [
+        p for p in leaderboard if p.get('streak_aktif', 0) >= 2 or p.get('lose_streak_aktif', 0) >= 2
+    ]
+    if not streak_aktif_teratas:
+        streak_aktif_teratas = [
+            p for p in leaderboard if p.get('streak_aktif', 0) >= 1 or p.get('lose_streak_aktif', 0) >= 1
+        ]
+    streak_aktif_teratas.sort(
+        key=lambda x: (-max(x.get('streak_aktif', 0), x.get('lose_streak_aktif', 0)), -x.get('streak_aktif', 0), x['nama'].lower())
+    )
+
     # Susun Top Rekor Saldo Tertinggi (All-Time High) semua member di grup
     top_rekor_saldo = []
     for nm, ath in rekor_saldo_per_pemain.items():
@@ -1430,6 +1454,9 @@ def ekstrak_intel_grup(
         'leaderboard': leaderboard,
         'top_wr': top_wr,
         'min_ronde_wr': min_ronde_wr,
+        'top_win_streak': top_win_streak,
+        'top_lose_streak': top_lose_streak,
+        'streak_aktif_teratas': streak_aktif_teratas,
         'riwayat_terbaru': riwayat[-20:],
         'kemenangan_terbesar': big_wins[:5],
         'total_ronde_roulette': tot_rl,
@@ -1575,6 +1602,86 @@ def format_wr_grup(intel, label_chat, limit=15, filter_nama='', min_ronde=None):
     return '\n'.join(baris)
 
 
+def _label_streak_aktif(p):
+    ws = int(p.get('streak_aktif') or 0)
+    ls = int(p.get('lose_streak_aktif') or 0)
+    if ws >= 1:
+        return f'🔥 W:{ws}x'
+    if ls >= 1:
+        return f'💀 L:{ls}x'
+    return 'netral'
+
+
+def format_streak_grup(intel, label_chat, limit=10, filter_nama=''):
+    """Format laporan `/gm streak [n|nama]` — Rekor Win Streak, Rekor Lose Streak, & Streak Saat Ini."""
+    lb = list(intel.get('leaderboard') or [])
+    if not lb:
+        return (
+            f'🔥 *Rekor & Streak Saat Ini — {label_chat}*\n'
+            f'Belum ada catatan ronde menang/kalah dari {intel.get("total_pesan", 0):,} pesan.'
+        )
+
+    q = str(filter_nama or '').strip().lower()
+    if q:
+        cocok = [p for p in lb if q in p['nama'].lower()]
+        if not cocok:
+            return f'ℹ️ Tidak ditemukan data streak untuk pemain "{filter_nama}" di {label_chat}.'
+        baris = [f'🔥 *Rekor & Streak Pemain — {label_chat}*']
+        for p in cocok[:10]:
+            baris.append(
+                f'• *{p["nama"]}* — Saat ini: *{_label_streak_aktif(p)}* | '
+                f'Rekor Win: *🔥{p.get("max_win_streak", 0)}x* · Rekor Lose: *💀{p.get("max_lose_streak", 0)}x* '
+                f'_(W:{p["menang"]} L:{p["kalah"]})_'
+            )
+        return '\n'.join(baris)
+
+    n_tampil = max(1, min(20, int(limit or 10)))
+    medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+    baris = [
+        f'🔥 *Rekor Win/Lose Streak & Streak Saat Ini — {label_chat}*',
+        f'_Ronde terdeteksi: {_ringkas_hitungan_ronde(intel)}_',
+    ]
+
+    aktif = intel.get('streak_aktif_teratas') or []
+    if aktif:
+        baris.append('')
+        baris.append('⚡ *Streak Saat Ini (Aktif):*')
+        for p in aktif[:min(8, n_tampil)]:
+            ws = int(p.get('streak_aktif') or 0)
+            ls = int(p.get('lose_streak_aktif') or 0)
+            if ws >= 1:
+                tag_a = f'🔥 *Win Streak {ws}x*'
+            else:
+                tag_a = f'💀 *Lose Streak {ls}x*'
+            baris.append(
+                f'• *{p["nama"]}* — {tag_a} _(Rekor W:{p.get("max_win_streak", 0)}x · L:{p.get("max_lose_streak", 0)}x)_'
+            )
+
+    top_ws = intel.get('top_win_streak') or []
+    if top_ws:
+        baris.append('')
+        baris.append('🔥 *Rekor Win Streak Terpanjang:*')
+        for idx, p in enumerate(top_ws[:n_tampil], 1):
+            rk = medali.get(idx, f'{idx}.')
+            baris.append(
+                f'{rk} *{p["nama"]}* — *{p["max_win_streak"]}x* menang beruntun '
+                f'_(Saat ini: {_label_streak_aktif(p)} · W:{p["menang"]} L:{p["kalah"]})_'
+            )
+
+    top_ls = intel.get('top_lose_streak') or []
+    if top_ls:
+        baris.append('')
+        baris.append('💀 *Rekor Lose Streak Terpanjang:*')
+        for idx, p in enumerate(top_ls[:n_tampil], 1):
+            rk = medali.get(idx, f'{idx}.')
+            baris.append(
+                f'{rk} *{p["nama"]}* — *{p["max_lose_streak"]}x* kalah beruntun '
+                f'_(Saat ini: {_label_streak_aktif(p)} · W:{p["menang"]} L:{p["kalah"]})_'
+            )
+
+    return '\n'.join(baris)
+
+
 def _ringkas_hitungan_ronde(intel):
     bag = [
         f'Roulette {intel.get("total_ronde_roulette", 0):,}',
@@ -1594,7 +1701,7 @@ def _ringkas_hitungan_ronde(intel):
 
 
 def format_pemenang_grup(intel, label_chat, limit=10):
-    """Format laporan `/gm menang [n]` (leaderboard pemenang + WR tertinggi + hasil terbaru + big win)."""
+    """Format laporan `/gm menang [n]` (leaderboard pemenang + WR tertinggi + rekor streak + hasil terbaru + big win)."""
     lb = intel.get('leaderboard') or []
     riw = intel.get('riwayat_terbaru') or []
     if not lb and not riw:
@@ -1613,7 +1720,12 @@ def format_pemenang_grup(intel, label_chat, limit=10):
         for idx, p in enumerate(lb[:8], 1):
             net_s = f' | Net {p["net_koin"]:+,}' if p['net_koin'] != 0 else ''
             sal_s = f' | Saldo {p["saldo"]:,}' if p['saldo'] is not None else ''
-            st_s = f' | 🔥{p["streak_aktif"]}x' if p['streak_aktif'] >= 2 else ''
+            if p.get('streak_aktif', 0) >= 2:
+                st_s = f' | 🔥{p["streak_aktif"]}x'
+            elif p.get('lose_streak_aktif', 0) >= 2:
+                st_s = f' | 💀{p["lose_streak_aktif"]}x'
+            else:
+                st_s = ''
             baris.append(
                 f'{idx}. *{p["nama"]}* — W:{p["menang"]} L:{p["kalah"]}'
                 + (f' D:{p["seri"]}' if p['seri'] else '')
@@ -1631,6 +1743,18 @@ def format_pemenang_grup(intel, label_chat, limit=10):
             rk = medali.get(idx, f'{idx}.')
             net_s = f' | Net {p["net_koin"]:+,}' if p['net_koin'] != 0 else ''
             baris.append(f'{rk} *{p["nama"]}* — *{p["wr"]:.1f}%* (W:{p["menang"]} L:{p["kalah"]}{net_s})')
+
+    top_ws = intel.get('top_win_streak') or []
+    top_ls = intel.get('top_lose_streak') or []
+    if top_ws or top_ls:
+        baris.append('')
+        baris.append('🔥 *Rekor Streak:*')
+        if top_ws:
+            w0 = top_ws[0]
+            baris.append(f'• Win Streak Terpanjang: *{w0["nama"]}* ({w0["max_win_streak"]}x · kini {_label_streak_aktif(w0)})')
+        if top_ls:
+            l0 = top_ls[0]
+            baris.append(f'• Lose Streak Terpanjang: *{l0["nama"]}* ({l0["max_lose_streak"]}x · kini {_label_streak_aktif(l0)})')
 
     bw = intel.get('kemenangan_terbesar') or []
     if bw:
@@ -1656,7 +1780,7 @@ def format_pemenang_grup(intel, label_chat, limit=10):
 
 
 def format_info_grup(intel, label_chat):
-    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, rekor ATH, WR tertinggi, top pemenang, & 5 hasil terbaru)."""
+    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, rekor ATH, WR tertinggi, rekor/streak aktif, top pemenang, & 5 hasil terbaru)."""
     bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
     pref = intel.get('prefix_info', {})
     p_sym = pref.get('prefix', '/')
@@ -1705,6 +1829,22 @@ def format_info_grup(intel, label_chat):
             net_s = f' ({p["net_koin"]:+,})' if p['net_koin'] != 0 else ''
             baris.append(f'{rk} *{p["nama"]}*: *{p["wr"]:.1f}%* — W:{p["menang"]} L:{p["kalah"]}{net_s}')
 
+    top_ws = intel.get('top_win_streak') or []
+    top_ls = intel.get('top_lose_streak') or []
+    aktif_st = intel.get('streak_aktif_teratas') or []
+    if top_ws or top_ls or aktif_st:
+        baris.append('')
+        baris.append('🔥 *Rekor & Streak Saat Ini:*')
+        if top_ws:
+            w0 = top_ws[0]
+            baris.append(f'• Rekor Win Streak: *{w0["nama"]}* (*{w0["max_win_streak"]}x*)')
+        if top_ls:
+            l0 = top_ls[0]
+            baris.append(f'• Rekor Lose Streak: *{l0["nama"]}* (*{l0["max_lose_streak"]}x*)')
+        if aktif_st:
+            ringkas_a = ', '.join(f'*{p["nama"]}* ({_label_streak_aktif(p)})' for p in aktif_st[:3])
+            baris.append(f'• Saat ini: {ringkas_a}')
+
     lb = intel.get('leaderboard') or []
     if lb:
         baris.append('')
@@ -1728,7 +1868,7 @@ def format_info_grup(intel, label_chat):
         baris.append('_Belum ada ronde game atau info saldo yang terekam di grup ini._')
     else:
         baris.append('')
-        baris.append('_Ketik `/gm wr` (WR tertinggi) · `/gm rekor` (ATH) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel frenzy`._')
+        baris.append('_Ketik `/gm streak` (win/lose streak) · `/gm wr` (WR tertinggi) · `/gm rekor` (ATH) · `/gm rl` / `/gm frenzy` / `/gm bj`._')
 
     return '\n'.join(baris)
 

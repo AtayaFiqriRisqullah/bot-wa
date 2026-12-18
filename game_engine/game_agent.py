@@ -39,6 +39,7 @@ from game_engine.ekstraktor_grup import (
     format_pemenang_grup,
     format_rekor_saldo_grup,
     format_saldo_grup,
+    format_streak_grup,
     format_wr_grup,
     kalibrasi_grup,
     parse_nominal_koin,
@@ -2594,7 +2595,8 @@ def jalankan_perintah_game_lokal(
                 '• `/gm saldo [nama]` — cek sisa saldo member (diambil khusus dari `/top` bila tersedia)\n'
                 '• `/gm rekor [n|nama]` (alias `/gm ath`, `/gm puncak`) — *Top Rekor Saldo Tertinggi (ATH)* semua member\n'
                 '• `/gm wr [n|nama]` (alias `/gm winrate`, `/gm hoki`) — *Top Winrate (WR) Tertinggi* member grup _(bisa `min=1`)_\n'
-                '• `/gm menang [n]` (alias `/gm lb`) — leaderboard pemenang, WR tertinggi, win streak, & hasil terakhir\n'
+                '• `/gm streak [n|nama]` (alias `/gm ws`, `/gm ls`) — *Rekor Win/Lose Streak & Streak Saat Ini*\n'
+                '• `/gm menang [n]` (alias `/gm lb`) — leaderboard pemenang, WR tertinggi, rekor streak, & hasil terakhir\n'
                 '• `/gm scan` — kalibrasi format bot game teman otomatis _(AI parser: ' + ai_stat + ')_\n\n'
                 '📊 *Statistik, Saran & Utilitas:*\n'
                 '• `/gm stats [rl|bj|togel|umum|chat]` — distribusi, digit posisi, streak, Markov, & uji RNG\n'
@@ -2791,6 +2793,35 @@ def jalankan_perintah_game_lokal(
             return {
                 'ok': True,
                 'teks': format_wr_grup(intel, nm_t or cid_t, limit=limit_n, filter_nama=filter_nm, min_ronde=min_r_opt),
+            }
+        except ValueError as e:
+            return {'ok': False, 'teks': f'⚠️ {e}'}
+
+    if sub in ('streak', 'streaks', 'ws', 'ls', 'winstreak', 'losestreak', 'win_streak', 'lose_streak'):
+        kv, pos = _parse_kv_tokens(rest)
+        target_g = kv.get('grup') or kv.get('chat') or ''
+        limit_n = int(kv.get('n') or kv.get('limit') or 10)
+        filter_nm = kv.get('nama') or kv.get('pemain') or ''
+        if pos:
+            if pos[0].isdigit():
+                limit_n = int(pos[0])
+                if len(pos) > 1 and not filter_nm:
+                    filter_nm = ' '.join(pos[1:]).strip()
+            elif not filter_nm:
+                filter_nm = ' '.join(pos).strip()
+        try:
+            cid_t, nm_t = _pilih_cid(target_g)
+            intel = ekstrak_intel_grup(
+                db,
+                cid_t,
+                bot_sender=kv.get('bot') or '',
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                batas=50000,
+            )
+            return {
+                'ok': True,
+                'teks': format_streak_grup(intel, nm_t or cid_t, limit=limit_n, filter_nama=filter_nm),
             }
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}

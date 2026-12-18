@@ -2358,15 +2358,52 @@ class TestBotWA(unittest.TestCase):
             self.assertTrue(r_wr_all['ok'])
             self.assertIn('🥇 *Puffy* — *100.0%*', r_wr_all['teks'])
 
-            # Pastikan `/gm info` & `/gm menang` juga menampilkan bagian WR Tertinggi
+            # Pastikan `/gm info` & `/gm menang` juga menampilkan bagian WR Tertinggi & Rekor Streak
             r_info_s = api_lokal.game_control(
                 api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm info')
             )
             self.assertIn('WR Tertinggi', r_info_s['teks'])
+            self.assertIn('Rekor & Streak Saat Ini', r_info_s['teks'])
+            self.assertIn('Rekor Lose Streak: *Ataya* (*3x*)', r_info_s['teks'])
+
             r_menang_s = api_lokal.game_control(
                 api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm menang')
             )
             self.assertIn('WR Tertinggi', r_menang_s['teks'])
+            self.assertIn('Rekor Streak', r_menang_s['teks'])
+
+            # 5. Uji `/gm streak` & `/gm streak <nama>` (Rekor Win Streak, Rekor Lose Streak, & Streak Saat Ini)
+            db.rekam_pesan_batch(
+                cid,
+                [
+                    {
+                        'msg_id': 'wr_puffy_2',
+                        'sender_jid': 'sun@s.whatsapp.net',
+                        'sender_name': 'Sunday',
+                        'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🔴 *7 MERAH*\n\n@Puffy: merah ✅\n   +200  •  Saldo: *11.128*',
+                        'ts': '2026-12-18T20:21:00+07:00',
+                    },
+                ],
+                chat_name='olduj',
+            )
+            r_st = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm streak')
+            )
+            self.assertTrue(r_st['ok'])
+            self.assertIn('Streak Saat Ini (Aktif)', r_st['teks'])
+            self.assertIn('Win Streak 2x', r_st['teks'])
+            self.assertIn('Rekor Win Streak Terpanjang', r_st['teks'])
+            self.assertIn('🥇 *Puffy* — *2x*', r_st['teks'])
+            self.assertIn('Rekor Lose Streak Terpanjang', r_st['teks'])
+            self.assertIn('🥇 *Ataya* — *3x*', r_st['teks'])
+
+            r_st_a = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm streak ataya')
+            )
+            self.assertTrue(r_st_a['ok'])
+            self.assertIn('Saat ini: *🔥 W:1x*', r_st_a['teks'])
+            self.assertIn('Rekor Win: *🔥1x*', r_st_a['teks'])
+            self.assertIn('Rekor Lose: *💀3x*', r_st_a['teks'])
 
 
 if __name__ == '__main__':
