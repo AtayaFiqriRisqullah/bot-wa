@@ -2405,6 +2405,32 @@ class TestBotWA(unittest.TestCase):
             self.assertIn('Rekor Win: *🔥1x*', r_st_a['teks'])
             self.assertIn('Rekor Lose: *💀3x*', r_st_a['teks'])
 
+            # 6. Anti pemain palsu "Pemain" & dukungan nama 1 huruf `@K:`
+            db.rekam_pesan_batch(
+                cid,
+                [
+                    {
+                        'msg_id': 'no_player_rl',
+                        'sender_jid': 'sun@s.whatsapp.net',
+                        'sender_name': 'Sunday',
+                        'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n⚫ *15 HITAM*\n\nKamu kalah -100 kredit',
+                        'ts': '2026-12-18T21:30:00+07:00',
+                    },
+                    {
+                        'msg_id': 'k_one_char_rl',
+                        'sender_jid': 'sun@s.whatsapp.net',
+                        'sender_name': 'Sunday',
+                        'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🔴 *18 MERAH*\n\n@K: merah ✅\n   +300  •  Saldo: *6.818*',
+                        'ts': '2026-12-18T21:31:00+07:00',
+                    },
+                ],
+                chat_name='olduj',
+            )
+            intel_clean = ekstraktor_grup.ekstrak_intel_grup(db, cid, izinkan_ai_fallback=False)
+            lb_names = {p['nama'] for p in intel_clean['leaderboard']}
+            self.assertNotIn('Pemain', lb_names)
+            self.assertIn('K', lb_names)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

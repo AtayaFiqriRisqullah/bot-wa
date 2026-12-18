@@ -104,7 +104,7 @@ _POLA_LABEL_PEMAIN = re.compile(
 )
 
 _POLA_MENTION_INLINE = re.compile(
-    r'(?:^|[\s(\[*_])@([0-9A-Za-z_.-]{2,35})(?=$|[\s,.:;!?)\]*_])'
+    r'(?:^|[\s(\[*_])@([0-9A-Za-z_.-]{1,35})(?=$|[\s,.:;!?)\]*_])'
 )
 
 _POLA_PROMPT_BJ = re.compile(
@@ -133,9 +133,9 @@ _POLA_BARIS_TOP_SALDO = re.compile(
     re.IGNORECASE,
 )
 
-# Baris pemain gaya bot Sunday: `@Ataya: hitam ❌` diikuti baris berikutnya `   -5.700  •  Saldo: *0*`
+# Baris pemain gaya bot Sunday: `@Ataya: hitam ❌` atau `@K: hitam ❌` diikuti baris berikutnya `   -5.700  •  Saldo: *0*`
 _POLA_BARIS_AT_SUNDAY = re.compile(
-    r'^\s*@([0-9A-Za-z_.-]{1,35})\s*:\s*(.*)$'
+    r'^\s*@([^\n:]{1,40}?)\s*:\s*(.*)$'
 )
 
 # Detektor game tambahan bot Sunday (Slot, Mines, Plinko)
@@ -975,9 +975,11 @@ def ekstrak_intel_grup(
     tot_plinko = 0
     tot_lain = 0
 
+    _NAMA_PLACEHOLDER = frozenset({'pemain', 'player', 'user', 'pengguna', 'anggota', 'unknown', 'anon', 'anonim', 'bot'})
+
     def _catat_hasil_pemain(nm_p, game_jenis, outcome, detail, delta, saldo_v, ts_str):
         nm_k = _kanonik_nama(nm_p)
-        if not nm_k or not game_jenis or not outcome:
+        if not nm_k or nm_k.lower() in _NAMA_PLACEHOLDER or not game_jenis or not outcome:
             return
         st = pemain_stats[nm_k]
         st['ronde'] += 1
@@ -1041,11 +1043,13 @@ def ekstrak_intel_grup(
                 or (bot_p_norm and sj_dig == bot_p_norm)
                 or (bot_l_norm and sj_base == bot_l_norm)
             )
-            nm_pelaku = 'BotKita' if is_kita else (_kanonik_nama(sn) or sj_base or 'Pemain')
+            nm_pelaku = 'BotKita' if is_kita else (_kanonik_nama(sn) or sj_base)
 
             if cmd_w in ('top', 'leaderboard', 'lb'):
                 last_cmd_top_ts = ts_sec
                 ada_cmd_top = True
+            elif not nm_pelaku or nm_pelaku.lower() in _NAMA_PLACEHOLDER:
+                continue
             elif cmd_w in ('roulette', 'rolet', 'rl'):
                 perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'roulette'})
                 del perintah_taruhan[:-12]
@@ -1347,11 +1351,10 @@ def ekstrak_intel_grup(
         if saldo_val is not None and pemain_eks:
             _catat_saldo_pemain(pemain_eks, saldo_val, ts, game_jenis or 'Cek Saldo')
 
-        # Catat statistik pemenang/kalah & riwayat (HANYA jika pemain teridentifikasi atau game utama jelas)
-        if game_jenis and outcome:
+        # Catat statistik pemenang/kalah & riwayat HANYA jika pemain asli teridentifikasi (jangan pernah buat pemain palsu "Pemain"!)
+        if game_jenis and outcome and pemain_eks:
             delta = ekstrak_delta_koin(teks, outcome=outcome)
-            nm_p = pemain_eks or 'Pemain'
-            _catat_hasil_pemain(nm_p, game_jenis, outcome, detail, delta, saldo_val, ts)
+            _catat_hasil_pemain(pemain_eks, game_jenis, outcome, detail, delta, saldo_val, ts)
 
     if saldo_bot_kita is None and saldo_bot_kita_cadangan is not None:
         saldo_bot_kita = saldo_bot_kita_cadangan

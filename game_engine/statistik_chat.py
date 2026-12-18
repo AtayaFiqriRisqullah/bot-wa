@@ -155,7 +155,7 @@ _POLA_BJ_BARIS_PLAYER = re.compile(
     re.IGNORECASE,
 )
 _POLA_BJ_BARIS_MENTION_KARTU = re.compile(
-    r'^\s*@([0-9A-Za-z_.-]{1,35})\s*:\s*.*?(?:[♠♥♦♣♤♡♢♧]|\(\s*[1-2]?\d\s*\))',
+    r'^\s*@([^\n:]{1,40}?)\s*:\s*.*?(?:[♠♥♦♣♤♡♢♧]|\(\s*[1-2]?\d\s*\))',
 )
 _POLA_BJ_BARIS_DEALER = re.compile(
     r'\b(?:dealer|bandar|bot|hand\s*(?:dealer|bandar)|kartu\s*(?:dealer|bandar))\b',
@@ -167,7 +167,7 @@ _POLA_BJ_TOTAL_EKSPLISIT = re.compile(
 )
 _POLA_BJ_ANGKA_SETELAH_LABEL = re.compile(r'[:=]\s*([1-2]?\d|30)\b')
 _POLA_PEMAIN_DALAM_PESAN = re.compile(
-    r'(?:\b(?:player|pemain|user)\s*[:=]\s*(@?[A-Za-z0-9_.-]{2,32})|@([A-Za-z0-9_]{2,24}))',
+    r'(?:\b(?:player|pemain|user)\s*[:=]\s*(@?[A-Za-z0-9_.-]{1,32})|@([A-Za-z0-9_.-]{1,24})(?=$|[\s,.:;!?)\]*_]))',
     re.IGNORECASE,
 )
 
