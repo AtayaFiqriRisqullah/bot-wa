@@ -1768,6 +1768,240 @@ class TestBotWA(unittest.TestCase):
                 self.assertFalse(ai_parser.ai_parser_tersedia())
                 self.assertIsNone(ai_parser.parse_event_game_ai('tes'))
 
+    def test_frenzy_anti_hijau_anti_profit_hantu_dan_togel(self):
+        """Uji perbaikan bug Hijau/0, profit hantu non-pemain, Roulette Frenzy (/spin instan), dan algoritma Togel."""
+        import api_lokal
+        from game_engine import arsip_db, ekstraktor_grup, game_agent, statistik_chat, togel_engine
+
+        # 1. Pesan lobby 20 detik, 0 pemenang, & leaderboard TIDAK BOLEH diparse sebagai hasil spin Roulette!
+        lobby_txt = '🟢 Taruhan berhasil dipasang!\nMenunggu pemain lain 20 detik atau ketik /spin untuk memutar roda.'
+        self.assertTrue(statistik_chat.deteksi_lobby_roulette(lobby_txt))
+        self.assertIsNone(statistik_chat._ekstrak_ronde_roulette(lobby_txt))
+        self.assertIsNone(statistik_chat._ekstrak_ronde_roulette('🎡 Putaran dimulai dalam 20 detik!'))
+        self.assertIsNone(statistik_chat._ekstrak_ronde_roulette('🎡 Roulette selesai! Hasil: 0 orang menang.'))
+        self.assertIsNone(statistik_chat._ekstrak_ronde_roulette('🏆 TOP SALDO / LEADERBOARD\n1. @TemanNol - 50.000 koin'))
+
+        # Anti nomor HP & anti bullet dash pada ekstrak_delta_koin
+        self.assertIsNone(ekstraktor_grup.ekstrak_delta_koin('Hubungi +628123456789 untuk info'))
+        self.assertIsNone(ekstraktor_grup.ekstrak_delta_koin('1. @TemanNol - 50.000 koin'))
+        self.assertIsNone(ekstraktor_grup.ekstrak_delta_koin('Jackpot pool hadiah hingga 50.000 koin!'))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'frenzy_togel.db'))
+            mgr = game_agent.GameAutoManager(db)
+            api_lokal.set_game_engine(db, mgr)
+
+            # 2. Anti-Hijau/0 pada keputusan_roulette: bahkan dengan 12x angka 0 dari 220 spin, JANGAN pilih 0/Hijau!
+            cid_h0 = 'grup_no_hijau@g.us'
+            spins_h0 = []
+            for i in range(220):
+                if i % 18 == 0:
+                    num, em = 0, '🟢'
+                elif i % 2 == 0:
+                    num, em = 7, '🔴'
+                else:
+                    num, em = 8, '⚫'
+                spins_h0.append({
+                    'msg_id': f'h0_{i}',
+                    'sender_name': 'BotGame',
+                    'text': f'🎡 Roulette Hasil: {em} {num}',
+                    'ts': '2026-12-18T10:00:00+07:00',
+                })
+            db.rekam_pesan_batch(cid_h0, spins_h0, chat_name='Grup Anti Hijau')
+            dec_h0 = game_agent.keputusan_roulette(db, cid_h0, saldo=10000, min_bet=100, max_bet=500)
+            self.assertIn(dec_h0['choice'], ('merah', 'hitam', 'ganjil', 'genap', 'd1', 'd2', 'd3'))
+            self.assertNotIn(dec_h0['choice'], ('0', '00', 'hijau'))
+
+            # 3. Anti profit hantu: TemanNol (saldo 0, tidak pernah taruhan) cek /saldo + /daily + masuk leaderboard
+            cid_mp = 'grup_mp@g.us'
+            api_lokal.game_sync_participants(
+                api_lokal.GameSyncParticipantsBody(
+                    chat_id=cid_mp,
+                    participants=[
+                        {'jid': '628111@s.whatsapp.net', 'phone': '628111', 'display_name': 'Andi'},
+                        {'jid': '628222@s.whatsapp.net', 'phone': '628222', 'display_name': 'Budi'},
+                        {'jid': '628333@s.whatsapp.net', 'phone': '628333', 'display_name': 'TemanNol'},
+                    ],
+                )
+            )
+            db.rekam_pesan_batch(
+                cid_mp,
+                [
+                    {'msg_id': 'm1', 'sender_jid': '628333@s.whatsapp.net', 'sender_name': 'TemanNol', 'text': '/saldo', 'ts': '2026-12-18T11:00:00+07:00'},
+                    {'msg_id': 'm2', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '💰 Saldo kamu sekarang: 0 koin', 'ts': '2026-12-18T11:00:01+07:00'},
+                    {'msg_id': 'm3', 'sender_jid': '628333@s.whatsapp.net', 'sender_name': 'TemanNol', 'text': '/daily', 'ts': '2026-12-18T11:00:05+07:00'},
+                    {'msg_id': 'm4', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '🎁 Bonus daily +50.000 koin berhasil diklaim!', 'ts': '2026-12-18T11:00:06+07:00'},
+                    {'msg_id': 'm5', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': '🏆 TOP SALDO / LEADERBOARD\n1. @628333 - 50.000 koin\n2. @628111 - 15.000 koin', 'ts': '2026-12-18T11:00:10+07:00'},
+                    {'msg_id': 'm6', 'sender_jid': '628111@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/roulette 500 merah', 'ts': '2026-12-18T11:00:15+07:00'},
+                    {'msg_id': 'm7', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'BotTeman', 'text': lobby_txt, 'ts': '2026-12-18T11:00:16+07:00'},
+                    {'msg_id': 'm8', 'sender_jid': '628222@s.whatsapp.net', 'sender_name': 'Budi', 'text': '/roulette 200 hitam', 'ts': '2026-12-18T11:00:18+07:00'},
+                    {'msg_id': 'm9', 'sender_jid': '628111@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/spin', 'ts': '2026-12-18T11:00:20+07:00'},
+                    {
+                        'msg_id': 'm10',
+                        'sender_jid': 'bot@s.whatsapp.net',
+                        'sender_name': 'BotTeman',
+                        'text': '🎡 ROULETTE SPIN\nHasil: 🔴 19 (Merah)\n• @628111 menang +500 (Saldo: 15.500)\n• @628222 kalah -200 (Saldo: 9.800)',
+                        'ts': '2026-12-18T11:00:22+07:00',
+                    },
+                ],
+                chat_name='Grup Multiplayer',
+            )
+            intel_mp = ekstraktor_grup.ekstrak_intel_grup(db, cid_mp, izinkan_ai_fallback=False)
+            self.assertEqual(intel_mp['bot_terdeteksi'], 'BotTeman')
+            self.assertEqual(intel_mp['total_ronde_roulette'], 1)
+            lb_map = {p['nama']: p for p in intel_mp['leaderboard']}
+            self.assertNotIn('TemanNol', lb_map)
+            self.assertEqual(lb_map['Andi']['menang'], 1)
+            self.assertEqual(lb_map['Andi']['net_koin'], 500)
+            self.assertEqual(lb_map['Budi']['kalah'], 1)
+            self.assertEqual(lb_map['Budi']['net_koin'], -200)
+            self.assertEqual(intel_mp['saldo_per_pemain']['TemanNol']['saldo'], 0)
+
+            # 4. Roulette Frenzy Mode: langsung kirim /spin begitu bot teman membalas konfirmasi bet!
+            t0 = 7000.0
+            r_fz = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_mp, is_group=True, is_owner=True, teks='/gm frenzy 200 10x modal 5000', bot_phone='628999')
+            )
+            self.assertTrue(r_fz['ok'])
+            self.assertIn('⚡FRENZY', r_fz['teks'])
+            mgr._sesi[cid_mp]['pending_action']['execute_after'] = t0 + 1.0
+            p_bet = mgr.poll_aksi(sekarang_mono=t0 + 1.1)
+            self.assertEqual(len(p_bet['actions']), 1)
+            self.assertTrue(p_bet['actions'][0]['text'].startswith('/roulette 200 '))
+            pilihan_kita = mgr._sesi[cid_mp]['current_choice']
+            self.assertEqual(mgr._sesi[cid_mp]['state'], 'WAITING_BET_CONFIRM')
+
+            # Bot teman membalas konfirmasi taruhan -> Frenzy LANGSUNG antrekan `/spin`!
+            ev_cf = mgr.proses_event_grup(
+                chat_id=cid_mp,
+                msg_id='cf_1',
+                sender_name='BotTeman',
+                text=lobby_txt,
+                bot_phone='628999',
+                sekarang_mono=t0 + 2.0,
+            )
+            self.assertTrue(ev_cf['handled'])
+            self.assertEqual(ev_cf['decision'], '/spin')
+            self.assertGreater(ev_cf.get('trigger_poll_ms', 0), 0)
+            self.assertEqual(mgr._sesi[cid_mp]['state'], 'QUEUED_SPIN')
+
+            p_sp = mgr.poll_aksi(sekarang_mono=t0 + 3.0)
+            self.assertEqual(p_sp['actions'][0]['text'], '/spin')
+            self.assertEqual(mgr._sesi[cid_mp]['state'], 'WAITING_SPIN_RESULT')
+
+            # Bot teman kirim hasil spin multiplayer yang HANYA me-mention pemenang lain (bukan BotKita)
+            angka_lawan = '0' if pilihan_kita != '0' else '7'
+            ev_res = mgr.proses_event_grup(
+                chat_id=cid_mp,
+                msg_id='sp_res_1',
+                sender_name='BotTeman',
+                text=f'🎡 ROULETTE SPIN\nHasil: 🟢 {angka_lawan}\nPemenang: @628111 menang +500',
+                mentioned_jids=['628111@s.whatsapp.net'],
+                bot_phone='628999',
+                sekarang_mono=t0 + 4.0,
+            )
+            self.assertTrue(ev_res['handled'])
+            # BotKita harus memproses broadcast & mengurangi saldo sendiri (-200), BUKAN menyalin +500 milik Andi!
+            self.assertEqual(mgr._sesi[cid_mp]['ronde_selesai'], 1)
+            self.assertEqual(mgr._sesi[cid_mp]['saldo'], 4800)
+            # Jeda ke ronde 2 cepat (mode Frenzy <= 2.6 dtk)
+            self.assertLessEqual(mgr._sesi[cid_mp]['pending_action']['execute_after'] - (t0 + 4.0), 2.6)
+            mgr.hentikan_sesi(cid_mp)
+
+            # 4b. Normal 20s Lobby Mode: menunggu lobby & membatalkan /spin cadangan jika hasil datang lebih dulu
+            mgr.mulai_sesi(cid_mp, game='roulette', modal_awal=5000, min_bet=200, frenzy=False, sekarang_mono=t0 + 20.0)
+            mgr.poll_aksi(sekarang_mono=t0 + 22.0)
+            ev_lb = mgr.proses_event_grup(
+                chat_id=cid_mp,
+                msg_id='lb_norm_1',
+                sender_name='BotTeman',
+                text=lobby_txt,
+                bot_phone='628999',
+                sekarang_mono=t0 + 23.0,
+            )
+            self.assertTrue(ev_lb['handled'])
+            self.assertEqual(mgr._sesi[cid_mp]['state'], 'WAITING_SPIN_RESULT')
+            self.assertIsNotNone(mgr._sesi[cid_mp]['pending_action'])
+            self.assertEqual(mgr._sesi[cid_mp]['pending_action']['text'], '/spin')
+            self.assertGreaterEqual(mgr._sesi[cid_mp]['pending_action']['execute_after'] - (t0 + 23.0), 20.0)
+            # Hasil datang di detik ke-12 sebelum /spin cadangan terpicu -> cadangan dibatalkan & ronde selesai!
+            ev_early = mgr.proses_event_grup(
+                chat_id=cid_mp,
+                msg_id='sp_early_1',
+                sender_name='BotTeman',
+                text='🎡 ROULETTE\nHasil: 🔴 19 (Merah)',
+                bot_phone='628999',
+                sekarang_mono=t0 + 35.0,
+            )
+            self.assertTrue(ev_early['handled'])
+            self.assertEqual(mgr._sesi[cid_mp]['ronde_selesai'], 1)
+            mgr.hentikan_sesi(cid_mp)
+
+            # 5. Togel / Tebak Angka: parser leading-zero, stats, saran, bias digit, & Auto-Play!
+            self.assertEqual(togel_engine._ekstrak_ronde_togel('🎯 TOGEL 2D\nAngka Keluar: 07')['angka_str'], '07')
+            self.assertEqual(togel_engine._ekstrak_ronde_togel('🎱 KELUARAN 4D\nHasil: 0429')['angka_str'], '0429')
+            self.assertIsNone(togel_engine._ekstrak_ronde_togel('🎡 Roulette Hasil: 🔴 17 Merah'))
+
+            cid_tg = 'grup_togel@g.us'
+            pesan_tg = [
+                {'msg_id': 'tcmd_0', 'sender_name': 'Andi', 'text': '/togel 100 47', 'ts': '2026-12-18T12:00:00+07:00'},
+            ]
+            for i in range(60):
+                # Bias kuat pada angka 47 (Kepala=4, Ekor=7)
+                angka_s = '47' if i < 24 else f'{(i * 7) % 100:02d}'
+                pesan_tg.append({
+                    'msg_id': f'tg_{i}',
+                    'sender_name': 'BotTogel',
+                    'text': f'🎯 TOGEL 2D\nAngka Keluar: {angka_s}\nKamu kalah!',
+                    'ts': f'2026-12-18T12:{i % 60:02d}:05+07:00',
+                })
+            db.rekam_pesan_batch(cid_tg, pesan_tg, chat_name='Grup Togel')
+
+            r_st_tg = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_tg, is_group=True, is_owner=True, teks='/gm stats togel')
+            )
+            self.assertTrue(r_st_tg['ok'])
+            self.assertIn('2D', r_st_tg['teks'])
+            self.assertIn('Kepala', r_st_tg['teks'])
+            self.assertIn('47', r_st_tg['teks'])
+
+            r_sr_tg = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_tg, is_group=True, is_owner=True, teks='/gm saran togel')
+            )
+            self.assertTrue(r_sr_tg['ok'])
+            self.assertEqual(r_sr_tg['decision']['angka'], '47')
+            self.assertIn('/togel ', r_sr_tg['decision']['command'])
+
+            # Uji mode range kustom 1-10
+            r_sr_10 = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_tg, is_group=True, is_owner=True, teks='/gm saran togel 1-10')
+            )
+            self.assertTrue(r_sr_10['ok'])
+            self.assertEqual(r_sr_10['decision']['togel_mode'], '1-10')
+            self.assertTrue(1 <= int(r_sr_10['decision']['angka']) <= 10)
+
+            # Uji Auto-Play Togel LIVE end-to-end
+            r_ap_tg = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_tg, is_group=True, is_owner=True, teks='/gm togel 100 5x modal 10000')
+            )
+            self.assertTrue(r_ap_tg['ok'])
+            mgr._sesi[cid_tg]['pending_action']['execute_after'] = t0 + 100.0
+            p_tg = mgr.poll_aksi(sekarang_mono=t0 + 101.0)
+            self.assertEqual(p_tg['actions'][0]['text'], '/togel 200 47')
+            self.assertEqual(mgr._sesi[cid_tg]['state'], 'WAITING_TOGEL_RESULT')
+
+            ev_tg = mgr.proses_event_grup(
+                chat_id=cid_tg,
+                msg_id='tg_win_1',
+                sender_name='BotTogel',
+                text='🎯 TOGEL 2D\nAngka Keluar: 47\nSelamat kamu menang +7.000!\nSaldo: 17.000',
+                sekarang_mono=t0 + 103.0,
+            )
+            self.assertTrue(ev_tg['handled'])
+            self.assertEqual(mgr._sesi[cid_tg]['menang'], 1)
+            self.assertEqual(mgr._sesi[cid_tg]['saldo'], 17000)
+            mgr.hentikan_sesi(cid_tg)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

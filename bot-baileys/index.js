@@ -635,7 +635,7 @@ function mulaiLoopGame(sock) {
     if (timerGamePoll) return;
     timerGamePoll = setInterval(() => {
         eksekusiPollGame(sock).catch(() => {});
-    }, 2000);
+    }, 1000);
 }
 
 let utamakanWaWeb = false;
@@ -959,6 +959,12 @@ async function connectToWhatsApp() {
                                     await kirimLaporanGameOwner(sock, resEvt.owner_dm);
                                 }
                                 sinkronGrupGameAktif(sock, resEvt?.active_groups, Boolean(resEvt?.game_session_active));
+                                if (resEvt?.trigger_poll_ms && Number(resEvt.trigger_poll_ms) > 0) {
+                                    const jedaP = Math.max(150, Math.min(3500, Number(resEvt.trigger_poll_ms)));
+                                    setTimeout(() => {
+                                        eksekusiPollGame(sock).catch(() => {});
+                                    }, jedaP);
+                                }
                             })
                             .catch((errEvt) => {
                                 console.warn('[AutoGame Event]', errEvt.message);

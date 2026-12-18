@@ -2400,11 +2400,11 @@ def perintah_bantuan(argumen='', is_owner=True):
     return (
         '📚 *Panduan Bot WA — Auto-Play Game & Asisten Lokal*\n\n'
         '🎮 *Auto-Play & Intel Grup (Ringkas tanpa `grup=` / `modal=` / `bot=`):*\n'
-        '• `/gm rl` atau `/gm bj` — langsung main LIVE *Roulette* / *Blackjack* *(opsi bebas: `dry`, `bias`, `reply`, `20x`, `100-500`, `10rb`, `-2rb`, `+5rb`)*\n'
+        '• `/gm rl`, `/gm frenzy` (⚡ instan `/spin`), `/gm bj`, `/gm togel` — langsung main LIVE *(opsi: `dry`, `bias`, `reply`, `20x`, `100-500`, `10rb`, `-2rb`, `+5rb`, `2d`/`4d`/`1-10`)*\n'
         '• `/gm status` · `/gm stop` (atau `/stopgame`) — pantau & hentikan seketika\n'
         '• `/gm info` · `/gm saldo [nama]` · `/gm menang` — auto-ekstrak bot game, saldo pemain/bot, & pemenang di grup\n'
         '• `/gm scan` — kalibrasi otomatis format bot teman *(regex lokal + AI parser ringan)*\n'
-        '• `/gm stats [rl|bj]` · `/gm saran` · `/gm bj A 6 vs 6` · `/gm set`\n'
+        '• `/gm stats [rl|bj|togel]` · `/gm saran [rl|togel 2d]` · `/gm bj A 6 vs 6` · `/gm set`\n'
         '• `/gm` (atau `/game`) — panduan lengkap · Kirim `.txt` Export Chat WA ke DM untuk impor 50.000+ pesan\n\n'
         '💬 *Kontrol Bot Langsung Lewat Grup:*\n'
         '• Langsung jalan di grup mana pun: `/gm ...`, `/stopgame`, `/cuaca`, `/play`–`/lagu`, `/bantuan`\n'

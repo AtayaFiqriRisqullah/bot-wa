@@ -255,21 +255,24 @@ def panggil_ai_json(system_prompt, user_prompt, timeout=10):
 # 1. Auto-Kalibrasi Format Bot Game Grup (`/gm scan`)
 # ---------------------------------------------------------------------------
 _SYS_KALIBRASI = (
-    'Kamu adalah analis format bot game WhatsApp (Roulette, Blackjack, dan sistem koin/saldo). '
+    'Kamu adalah analis format bot game WhatsApp (Roulette, Blackjack, Togel/Tebak Angka, dan sistem koin/saldo). '
     'Diberikan sampel chat grup WhatsApp, kenali bot game teman dan format pesannya. '
     'Jawab HANYA JSON valid dengan skema persis berikut:\n'
     '{\n'
     '  "bot_sender": "nama pengirim bot game persis seperti di sampel (kosong jika tidak ada)",\n'
     '  "prefix": "/" atau "." atau "!",\n'
     '  "cmd_roulette": "roulette",\n'
+    '  "cmd_spin": "spin",\n'
     '  "cmd_bj": "bj",\n'
     '  "cmd_hit": "hit",\n'
     '  "cmd_stand": "stand",\n'
     '  "cmd_double": "double",\n'
+    '  "cmd_togel": "togel atau tebak (kosong jika tidak ada)",\n'
     '  "cmd_saldo": "perintah cek saldo bot game (mis. saldo/bal/koin/uang, kosong jika tidak terlihat)",\n'
     '  "reply_to_bot": false,\n'
     '  "regex_roulette": "regex Python opsional dengan 1 capture group untuk angka 0-36 atau warna Merah/Hitam/Hijau/Red/Black/Green (kosong jika format standar)",\n'
     '  "regex_bj": "regex Python opsional dengan 1 capture group untuk hasil menang/kalah/seri/blackjack (kosong jika format standar)",\n'
+    '  "regex_togel": "regex Python opsional dengan 1 capture group untuk angka keluaran togel/tebak angka (kosong jika format standar)",\n'
     '  "regex_saldo": "regex Python opsional dengan 1 capture group untuk angka saldo (kosong jika format standar)",\n'
     '  "catatan": "penjelasan singkat 1 kalimat"\n'
     '}\n'
@@ -328,14 +331,17 @@ def kalibrasi_profil_grup_ai(pesan_sampel, timeout=14):
         'bot_sender': str(d.get('bot_sender') or '').strip()[:60],
         'prefix': pref,
         'cmd_roulette': _clean_cmd('cmd_roulette', 'roulette'),
+        'cmd_spin': _clean_cmd('cmd_spin', 'spin'),
         'cmd_bj': _clean_cmd('cmd_bj', 'bj'),
         'cmd_hit': _clean_cmd('cmd_hit', 'hit'),
         'cmd_stand': _clean_cmd('cmd_stand', 'stand'),
         'cmd_double': _clean_cmd('cmd_double', 'double'),
+        'cmd_togel': _clean_cmd('cmd_togel', ''),
         'cmd_saldo': _clean_cmd('cmd_saldo', ''),
         'reply_to_bot': bool(d.get('reply_to_bot', False)),
         'regex_roulette': _validasi_regex_opsional(d.get('regex_roulette'), teks_list),
         'regex_bj': _validasi_regex_opsional(d.get('regex_bj'), teks_list),
+        'regex_togel': _validasi_regex_opsional(d.get('regex_togel'), teks_list),
         'regex_saldo': _validasi_regex_opsional(d.get('regex_saldo'), teks_list),
         'catatan': str(d.get('catatan') or '').strip()[:200],
         'ai_provider': f'{res["provider"]}:{res["model"]}',
@@ -347,15 +353,16 @@ def kalibrasi_profil_grup_ai(pesan_sampel, timeout=14):
 # 2. Fallback Live Auto-Play Event Parser (< 1 detik saat regex lokal gagal)
 # ---------------------------------------------------------------------------
 _SYS_EVENT_LIVE = (
-    'Kamu parser event live bot game WhatsApp (Roulette, Blackjack, & Saldo). '
+    'Kamu parser event live bot game WhatsApp (Roulette, Blackjack, Togel/Tebak Angka, & Saldo). '
     'Ekstrak data faktual dari 1 pesan bot menjadi JSON SAJA:\n'
     '{\n'
-    '  "event_type": "roulette_result" | "bj_hand" | "bj_result" | "balance" | "cooldown" | "insufficient_balance" | "other",\n'
+    '  "event_type": "roulette_lobby" | "roulette_result" | "bj_hand" | "bj_result" | "togel_result" | "balance" | "cooldown" | "insufficient_balance" | "other",\n'
     '  "player": "nama/nomor pemain jika disebut, atau kosong",\n'
     '  "saldo": integer sisa saldo terbaru atau null,\n'
     '  "delta_koin": integer perubahan koin (+ menang / - kalah) atau null,\n'
     '  "roulette_number": string "0"-"36" atau "00" atau null,\n'
     '  "roulette_color": "Merah" | "Hitam" | "Hijau" | null,\n'
+    '  "togel_number": string angka keluaran togel/tebak angka ("7", "07", "4829") atau null,\n'
     '  "outcome": "menang" | "kalah" | "seri" | "blackjack" | null,\n'
     '  "player_total": integer 4-21 jika bj_hand atau null,\n'
     '  "is_soft": boolean (true jika player punya As bernilai 11 di bj_hand),\n'
@@ -363,7 +370,7 @@ _SYS_EVENT_LIVE = (
     '  "dealer_upcard": integer 2-11 (As=11, J/Q/K=10) jika bj_hand atau null,\n'
     '  "cooldown_seconds": integer detik tunggu jika cooldown atau null\n'
     '}\n'
-    'Aturan ketat: jangan menebak angka jika tidak ada di pesan; isi null jika tidak jelas.'
+    'Aturan ketat: bedakan roulette_lobby (taruhan diterima / menunggu /spin) dari roulette_result (hasil akhir roda); jangan menebak angka jika tidak ada di pesan.'
 )
 
 
@@ -392,13 +399,21 @@ def parse_event_game_ai(teks, game_aktif='', timeout=8):
         return None
     d = res['data']
     etype = str(d.get('event_type') or 'other').strip().lower()
-    if etype not in ('roulette_result', 'bj_hand', 'bj_result', 'balance', 'cooldown', 'insufficient_balance', 'other'):
+    if etype not in (
+        'roulette_lobby', 'roulette_result', 'bj_hand', 'bj_result',
+        'togel_result', 'balance', 'cooldown', 'insufficient_balance', 'other',
+    ):
         return None
 
     r_num = d.get('roulette_number')
     r_num_s = str(r_num).strip() if r_num is not None else None
     if r_num_s is not None and not re.fullmatch(r'(?:00|[1-2]?\d|3[0-6])', r_num_s):
         r_num_s = None
+
+    t_num = d.get('togel_number')
+    t_num_s = str(t_num).strip() if t_num is not None else None
+    if t_num_s is not None and not re.fullmatch(r'\d{1,4}', t_num_s):
+        t_num_s = None
 
     r_col_raw = str(d.get('roulette_color') or '').strip().lower()
     peta_col = {'merah': 'Merah', 'red': 'Merah', 'hitam': 'Hitam', 'black': 'Hitam', 'hijau': 'Hijau', 'green': 'Hijau'}
@@ -420,6 +435,7 @@ def parse_event_game_ai(teks, game_aktif='', timeout=8):
         'delta_koin': _int_aman(d.get('delta_koin'), lo=-10**12, hi=10**12),
         'roulette_number': r_num_s,
         'roulette_color': r_col,
+        'togel_number': t_num_s,
         'outcome': outcome,
         'player_total': _int_aman(d.get('player_total'), lo=4, hi=21),
         'is_soft': bool(d.get('is_soft', False)),

@@ -28,35 +28,65 @@ _POLA_REDOS_BERBAHAYA = re.compile(r'(\([^)]*[+*][^)]*\)[+*?]|\(\?<=|\(\?<!|\\[1
 # Deteksi baris command user (bukan output hasil bot)
 _POLA_COMMAND_USER = re.compile(r'^[/.!#][a-zA-Z0-9_]+(?:\s|$)')
 
+# --- Pola Pesan Non-Hasil (Leaderboard / Menu / Bantuan) & Lobby Roulette ---
+_POLA_PESAN_NON_HASIL = re.compile(
+    r'\b(?:leaderboard|top\s+(?:saldo|koin|pemain|player|kaya|rich|win|menang)|'
+    r'peringkat|ranking|daftar\s+perintah|cara\s+(?:main|bermain)|aturan\s+main|'
+    r'command\s+list|help\s+menu|panduan\s+game)\b',
+    re.IGNORECASE,
+)
+_POLA_ROULETTE_LOBBY = re.compile(
+    r'(?:taruhan\s*(?:berhasil|diterima|terpasang|dipasang|dicatat)|'
+    r'berhasil\s+(?:memasang|pasang|bet|bertaruh)|'
+    r'bet\s*(?:accepted|placed|confirmed|registered)|'
+    r'ketik\s*[/.!#]?spin\b|type\s*[/.!#]?spin\b|'
+    r'menunggu\s*(?:pemain|player|taruhan|bet|\d+\s*detik)|'
+    r'waiting\s+for\s+(?:other\s+)?players?|'
+    r'sesi\s+(?:roulette|rolet|taruhan)\s+(?:dibuka|dimulai)|'
+    r'(?:akan\s+)?diputar\s+(?:dalam|otomatis)|'
+    r'putar(?:an)?\s+dimulai\s+dalam)',
+    re.IGNORECASE,
+)
+_POLA_HASIL_ROULETTE_TEGAS = re.compile(
+    r'(?:hasil\s*(?:roulette|rolet|spin|putaran)?\s*[:=\-]|'
+    r'bola\s*(?:berhenti|jatuh|mendarat)|roda\s+berhenti|'
+    r'landed\s+on|winning\s*num(?:ber)?|angka\s*keluar|spin\s*result)',
+    re.IGNORECASE,
+)
+
+# Unit bukan angka roulette (detik, koin, orang, kali, persen)
+_BUKAN_UNIT_ROULETTE = r'(?!\s*(?:detik|dtk|menit|mnt|jam|hari|s\b|sec|orang|pemain|player|koin|coin|chips?|rb|ribu|k\b|jt|juta|%|x\b|kali))'
+
 # --- Pola Roulette ---
 _POLA_KONTEKS_ROULETTE = re.compile(
     r'(?:\b(?:roulette|rolet|roul|spin|putaran|wheel|roda|bola|ball|landed|merah|hitam|hijau|red|black|green)\b'
     r'|🔴|⚫|🟢|🟥|⬛|🟩|🎡|🎰)',
     re.IGNORECASE,
 )
-_POLA_NON_ROULETTE = re.compile(r'\b(?:blackjack|dealer|bandar|kartu|hit\s*/\s*stand)\b', re.IGNORECASE)
+_POLA_NON_ROULETTE = re.compile(r'\b(?:blackjack|dealer|bandar|kartu|hit\s*/\s*stand|togel|tebak\s*angka)\b', re.IGNORECASE)
 _POLA_HASIL_ROULETTE_ANGKA = re.compile(
-    r'(?:hasil|result|landed(?:\s+on)?|jatuh(?:\s+di|\s+pada)?|keluar|bola(?:\s+berhenti)?(?:\s+di)?|'
-    r'angka(?:\s+keluar)?|number|winning\s*num(?:ber)?|spin(?:\s+result)?|rolled|putaran)\s*'
-    r'[:=\-#>]?\s*(?:[🔴⚫🟢🟥⬛🟩⚪*_\s]{0,6})\b(00|[1-2]?\d|3[0-6])\b',
+    r'(?:hasil(?:\s+(?:roulette|rolet|spin|putaran))?|result|landed(?:\s+on)?|jatuh(?:\s+di|\s+pada)?|keluar|'
+    r'bola(?:\s+berhenti)?(?:\s+di)?|angka(?:\s+keluar)?|number|winning\s*num(?:ber)?|spin\s*(?:result|hasil)|rolled)\s*'
+    r'[:=\-#>]?\s*(?:[🔴⚫🟢🟥⬛🟩⚪*_\s]{0,6})\b(00|[1-2]?\d|3[0-6])\b'
+    + _BUKAN_UNIT_ROULETTE,
     re.IGNORECASE,
 )
 _POLA_EMOJI_ANGKA_ROULETTE = re.compile(
-    r'(🔴|⚫|🟢|🟥|⬛|🟩)\s*[*_\[(]{0,3}\b(00|[1-2]?\d|3[0-6])\b'
-    r'|\b(00|[1-2]?\d|3[0-6])\b[*_\])]{0,3}\s*(🔴|⚫|🟢|🟥|⬛|🟩)'
+    r'(🔴|⚫|🟢|🟥|⬛|🟩)\s*[*_\[(]{0,3}\b(00|[1-2]?\d|3[0-6])\b' + _BUKAN_UNIT_ROULETTE
+    + r'|\b(00|[1-2]?\d|3[0-6])\b' + _BUKAN_UNIT_ROULETTE + r'[*_\])]{0,3}\s*(🔴|⚫|🟢|🟥|⬛|🟩)'
 )
 _POLA_WARNA_ANGKA_ROULETTE = re.compile(
-    r'\b(merah|hitam|hijau|red|black|green)\b\s*[*_\(\[:\-]{0,3}\s*\b(00|[1-2]?\d|3[0-6])\b'
-    r'|\b(00|[1-2]?\d|3[0-6])\b\s*[*_\(\[:\-]{0,3}\s*\b(merah|hitam|hijau|red|black|green)\b',
+    r'\b(merah|hitam|hijau|red|black|green)\b\s*[*_\(\[:\-]{0,3}\s*\b(00|[1-2]?\d|3[0-6])\b' + _BUKAN_UNIT_ROULETTE
+    + r'|\b(00|[1-2]?\d|3[0-6])\b' + _BUKAN_UNIT_ROULETTE + r'\s*[*_\(\[:\-]{0,3}\s*\b(merah|hitam|hijau|red|black|green)\b',
     re.IGNORECASE,
 )
 _POLA_HASIL_ROULETTE_WARNA = re.compile(
-    r'(?:hasil|result|warna|color|landed(?:\s+on)?|jatuh(?:\s+di|\s+pada)?|keluar|putaran|spin)'
+    r'(?:hasil|result|warna|color|landed(?:\s+on)?|jatuh(?:\s+di|\s+pada)?|keluar|bola(?:\s+berhenti)?)'
     r'[^\n]{0,40}(🔴|🟥|\bmerah\b|\bred\b|⚫|⬛|\bhitam\b|\bblack\b|🟢|🟩|\bhijau\b|\bgreen\b)',
     re.IGNORECASE,
 )
 _POLA_PREFIX_TARUHAN = re.compile(
-    r'(?:bet|taruhan|pasang|saldo|balance|koin|coin|uang|money|hadiah|reward|rp|\$)\s*[:=]?\s*$',
+    r'(?:bet|taruhan|pasang|saldo|balance|koin|coin|uang|money|hadiah|reward|rp|\$|putaran\s*ke|ronde\s*ke|#)\s*[:=\-]?\s*$',
     re.IGNORECASE,
 )
 
@@ -617,6 +647,20 @@ def hitung_pola_arsip(
 # ---------------------------------------------------------------------------
 # 2. Parser & Analyzer Game Khusus (`analisis_game`: Roulette, Blackjack, Umum)
 # ---------------------------------------------------------------------------
+def deteksi_lobby_roulette(teks):
+    """Deteksi apakah pesan bot teman adalah konfirmasi bet / lobby menunggu /spin (BUKAN hasil akhir spin)."""
+    s = _bersihkan_format_wa(teks or '').strip()
+    if not s:
+        return False
+    if _POLA_COMMAND_USER.match(s) and '\n' not in s and len(s) < 90:
+        return False
+    if _POLA_PESAN_NON_HASIL.search(s):
+        return False
+    if _POLA_HASIL_ROULETTE_TEGAS.search(s):
+        return False
+    return bool(_POLA_ROULETTE_LOBBY.search(s))
+
+
 def _ekstrak_ronde_roulette(teks, custom_re=None):
     """Parse satu pesan hasil roulette menjadi dict {'angka': str|None, 'warna': str, 'menang': bool|None}."""
     s_raw = str(teks or '').strip()
@@ -643,6 +687,12 @@ def _ekstrak_ronde_roulette(teks, custom_re=None):
         if not re.search(r'(?:hasil|result|landed|jatuh|keluar|menang|kalah|win|lose|🔴|⚫|🟢)', s, re.IGNORECASE):
             return None
 
+    # Abaikan pesan leaderboard / bantuan / menu serta pesan konfirmasi bet / lobby menunggu /spin!
+    if _POLA_PESAN_NON_HASIL.search(s):
+        return None
+    if _POLA_ROULETTE_LOBBY.search(s) and not _POLA_HASIL_ROULETTE_TEGAS.search(s):
+        return None
+
     if not _POLA_KONTEKS_ROULETTE.search(s):
         return None
     if _POLA_NON_ROULETTE.search(s) and not re.search(r'\b(?:roulette|rolet)\b', s, re.IGNORECASE):
@@ -661,12 +711,14 @@ def _ekstrak_ronde_roulette(teks, custom_re=None):
     if angka is None:
         m2 = _POLA_EMOJI_ANGKA_ROULETTE.search(s)
         if m2:
-            if m2.group(2) is not None:
-                angka = m2.group(2)
-                warna = _normalisasi_warna_token(m2.group(1)) or _warna_dari_angka_roulette(angka)
-            else:
-                angka = m2.group(3)
-                warna = _normalisasi_warna_token(m2.group(4)) or _warna_dari_angka_roulette(angka)
+            sebelum_m2 = s[max(0, m2.start() - 24): m2.start()]
+            if not _POLA_PREFIX_TARUHAN.search(sebelum_m2):
+                if m2.group(2) is not None:
+                    angka = m2.group(2)
+                    warna = _normalisasi_warna_token(m2.group(1)) or _warna_dari_angka_roulette(angka)
+                else:
+                    angka = m2.group(3)
+                    warna = _normalisasi_warna_token(m2.group(4)) or _warna_dari_angka_roulette(angka)
 
     # 3. Pola kata warna berdampingan dengan angka (cegah ketukar bet "merah 15" pada chat non-hasil)
     if angka is None and re.search(r'(?:roulette|rolet|hasil|result|spin|putaran|bola|ball|landed|jatuh|keluar|menang|kalah|win|lose)', s, re.IGNORECASE):
@@ -684,12 +736,15 @@ def _ekstrak_ronde_roulette(teks, custom_re=None):
                 warna = col_norm
                 break
 
-    # 4. Bot roulette tanpa angka (hanya mengumumkan warna hasil)
+    # 4. Bot roulette tanpa angka (hanya mengumumkan warna hasil — wajib ada konteks hasil tegas agar 🟢 status tidak jadi Hijau!)
     if not warna:
         m4 = _POLA_HASIL_ROULETTE_WARNA.search(s)
         if m4:
             warna = _normalisasi_warna_token(m4.group(1))
-        elif re.search(r'(?:roulette|rolet|spin|putaran|bola)', s, re.IGNORECASE):
+        elif (
+            re.search(r'(?:roulette|rolet|roda|bola)', s, re.IGNORECASE)
+            and re.search(r'(?:hasil|result|keluar|berhenti|landed|jatuh|menang|kalah|win|lose)', s, re.IGNORECASE)
+        ):
             emojis = set()
             if '🔴' in s or '🟥' in s:
                 emojis.add('Merah')
@@ -723,6 +778,8 @@ def _ekstrak_ronde_blackjack(teks, custom_re=None):
         return None
     s = _bersihkan_format_wa(s_raw).strip()
     if _POLA_COMMAND_USER.match(s) and '\n' not in s and len(s) < 80:
+        return None
+    if _POLA_PESAN_NON_HASIL.search(s):
         return None
 
     if custom_re is not None:
@@ -1105,10 +1162,12 @@ def analisis_game_arsip(
     batas_ronde=50000,
     custom_regex='',
 ):
-    """Entry point utama tool `analisis_game` untuk Roulette, Blackjack, dan game peluang umum."""
+    """Entry point utama tool `analisis_game` untuk Roulette, Blackjack, Togel/Tebak Angka, dan game umum."""
     jenis = str(game or 'roulette').strip().lower()
-    if jenis not in ('roulette', 'blackjack', 'umum'):
-        raise ValueError(f'Jenis game tidak dikenal: {jenis}. Pilih roulette, blackjack, atau umum.')
+    if jenis in ('tebak', 'tebakangka', 'tg', 'angka', 'lotre', 'lottery'):
+        jenis = 'togel'
+    if jenis not in ('roulette', 'blackjack', 'togel', 'umum'):
+        raise ValueError(f'Jenis game tidak dikenal: {jenis}. Pilih roulette, blackjack, togel, atau umum.')
 
     custom_re = kompilasi_regex_aman(custom_regex) if custom_regex else None
     batas = max(10, min(100000, int(batas_ronde or 50000)))
@@ -1128,4 +1187,7 @@ def analisis_game_arsip(
         return _analisis_roulette(pesan, label_chat, custom_re=custom_re)
     if jenis == 'blackjack':
         return _analisis_blackjack(pesan, label_chat, custom_re=custom_re)
+    if jenis == 'togel':
+        from game_engine.togel_engine import analisis_togel
+        return analisis_togel(pesan, label_chat, custom_re=custom_re)
     return _analisis_game_umum(pesan, label_chat, custom_re=custom_re)

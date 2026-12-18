@@ -30,6 +30,7 @@ from game_engine.ai_parser import (
     parse_event_game_ai,
 )
 from game_engine.ekstraktor_grup import (
+    _ekstrak_baris_multiplayer,
     ekstrak_delta_koin,
     ekstrak_intel_grup,
     ekstrak_saldo_teks,
@@ -49,10 +50,15 @@ from game_engine.statistik_chat import (
     binomial_z_p_value,
     cari_sampel_arsip,
     chi2_p_value,
+    deteksi_lobby_roulette,
     format_daftar_chat,
     hitung_pola_arsip,
     kompilasi_regex_aman,
     ringkas_statistik_arsip,
+)
+from game_engine.togel_engine import (
+    _ekstrak_ronde_togel,
+    keputusan_togel,
 )
 
 # ---------------------------------------------------------------------------
@@ -659,19 +665,32 @@ def keputusan_roulette(
     spin_tambahan=None,
     sumber_chat_id='',
     pilihan_diizinkan=None,
+    izinkan_angka=False,
     prefix_cmd='/',
     cmd_roulette='roulette',
     alias_pilihan=None,
+    custom_re=None,
     batas_scan=50000,
 ):
-    """Hitung keputusan lokal terbaik Roulette (Adaptive EV + Bayesian + Markov + Quarter-Kelly)."""
+    """Hitung keputusan lokal terbaik Roulette (Adaptive EV + Bayesian + Markov + Streak + Quarter-Kelly).
+
+    Secara bawaan HANYA mengevaluasi taruhan probabilitas tinggi (merah, hitam, ganjil, genap, d1, d2, d3)
+    agar tidak pernah memilih Hijau/0 (peluang 2.7%) akibat noise atau multiple-testing bias.
+    """
     ronde = []
     dilihat_id = set()
     cid_data = sumber_chat_id or chat_id
+    cre_rl = custom_re
     if db and cid_data:
+        if cre_rl is None and hasattr(db, 'baca_pref_game'):
+            pref_rl = db.baca_pref_game(cid_data)
+            cre_rl = _kompilasi_regex_opsional(pref_rl.get('regex_roulette'))
         pesan = db.ambil_pesan_arsip(cid_data, pengirim=pengirim, batas=batas_scan, urut='asc')
         for m in pesan:
-            rec = _ekstrak_ronde_roulette(m.get('text') or '')
+            tx = m.get('text') or ''
+            rec = _ekstrak_ronde_roulette(tx)
+            if rec is None and cre_rl is not None:
+                rec = _ekstrak_ronde_roulette(tx, custom_re=cre_rl)
             if rec:
                 mid = m.get('msg_id') or f'id_{m.get("id")}'
                 if mid not in dilihat_id:
@@ -692,55 +711,106 @@ def keputusan_roulette(
     ada_00 = any(r.get('angka') == '00' for r in berangka)
     total_slot = 38.0 if ada_00 else 37.0
 
-    # Daftar kandidat yang dievaluasi
+    # Daftar kandidat aman bawaan: HANYA even-money (48.6%) & dozen (32.4%), TIDAK PERNAH 0/Hijau kecuali diminta eksplisit!
     boleh_set = set(pilihan_diizinkan) if pilihan_diizinkan else {'merah', 'hitam', 'ganjil', 'genap', 'd1', 'd2', 'd3'}
-    # Tambahkan top-3 angka terhangat bila data berangka cukup besar (>= 150)
     kandidat_angka = []
-    if n_angka >= 150:
-        dist_num = Counter(r['angka'] for r in berangka if r['angka'] != '00')
-        for num_s, _ in dist_num.most_common(3):
-            if pilihan_diizinkan is None or num_s in boleh_set:
+    if pilihan_diizinkan is not None:
+        for ch_x in pilihan_diizinkan:
+            if str(ch_x).isdigit() and 0 <= int(ch_x) <= 36:
+                kandidat_angka.append(str(ch_x))
+    elif izinkan_angka and n_angka >= 300:
+        dist_num = Counter(r['angka'] for r in berangka if r['angka'] not in ('0', '00'))
+        for num_s, cnt_n in dist_num.most_common(3):
+            if cnt_n >= 15:
                 kandidat_angka.append(num_s)
 
     last_warna = ronde[-1]['warna'] if ronde else ''
+    streak_warna_len = 0
+    if last_warna:
+        for r in reversed(ronde):
+            if r.get('warna') == last_warna:
+                streak_warna_len += 1
+            else:
+                break
+
     kandidat_evaluasi = []
 
-    def _evaluasi_opsi(choice, p_theory, b_odds, prior_m, min_n_bias, pakai_berangka=False):
+    def _evaluasi_opsi(choice, p_theory, b_odds, prior_m, min_n_bias, pakai_berangka=False, alpha_sig=0.05):
         data_src = berangka if pakai_berangka else ronde
         n_src = len(data_src)
         hits = 0
-        # Hitung juga transisi Markov dari warna terakhir (jika relevan)
+        # 1. Transisi Markov orde-1 (setelah warna terakhir)
         n_after = 0
         hits_after = 0
+        # 2. Pola streak-run orde-2 (setelah 2+ warna sama berturut-turut)
+        n_streak = 0
+        hits_streak = 0
+        # 3. EWMA jendela terbaru (50 spin terakhir) untuk deteksi shift halus & tie-break
+        ewma_hit = 0.0
+        ewma_tot = 0.0
+        jendela_awal = max(0, n_src - 50)
+
         for idx, r in enumerate(data_src):
             ok = _cocok_pilihan_roulette(choice, r.get('angka'), r.get('warna'))
             if ok:
                 hits += 1
+            if idx >= jendela_awal:
+                w_rec = 0.94 ** (n_src - 1 - idx)
+                ewma_tot += w_rec
+                if ok:
+                    ewma_hit += w_rec
             if last_warna and idx > 0 and data_src[idx - 1].get('warna') == last_warna:
                 n_after += 1
                 if ok:
                     hits_after += 1
+                if streak_warna_len >= 2 and idx >= 2 and data_src[idx - 2].get('warna') == last_warna:
+                    n_streak += 1
+                    if ok:
+                        hits_streak += 1
 
         p_emp = (hits / n_src) if n_src > 0 else p_theory
         p_post = (hits + prior_m * p_theory) / (n_src + prior_m)
-        _, p_val = binomial_z_p_value(hits, n_src, p_theory) if n_src >= 20 else (0.0, 1.0)
+        z_m, p_val = binomial_z_p_value(hits, n_src, p_theory) if n_src >= 20 else (0.0, 1.0)
+        # Hanya anggap p-value marginal bermakna jika arahnya positif (di atas teori!)
+        p_val_pos = p_val if z_m > 0 else 1.0
 
         p_final = p_post
         sumber_bias = 'marginal'
-        p_val_terbaik = p_val
-        if last_warna and n_after >= 25:
-            p_cond = (hits_after + 40.0 * p_post) / (n_after + 40.0)
-            _, p_val_m = binomial_z_p_value(hits_after, n_after, p_theory)
-            if p_val_m < 0.05 and p_cond > p_post:
+        p_val_terbaik = p_val_pos
+
+        if last_warna and n_after >= 15:
+            p_cond = (hits_after + 30.0 * p_post) / (n_after + 30.0)
+            z_mk, p_val_m = binomial_z_p_value(hits_after, n_after, p_theory)
+            if z_mk > 0 and p_val_m < alpha_sig and p_cond > p_post:
                 p_final = p_cond
                 sumber_bias = f'markov(setelah {last_warna})'
-                p_val_terbaik = min(p_val, p_val_m)
+                p_val_terbaik = min(p_val_terbaik, p_val_m)
             else:
-                # Bobot ringan 15% untuk sinyal transisi lokal tanpa overfitting
                 p_final = 0.85 * p_post + 0.15 * p_cond
 
+        if streak_warna_len >= 2 and n_streak >= 12:
+            p_st = (hits_streak + 25.0 * p_post) / (n_streak + 25.0)
+            z_st, p_val_st = binomial_z_p_value(hits_streak, n_streak, p_theory)
+            if z_st > 0 and p_val_st < alpha_sig and p_st > p_final:
+                p_final = p_st
+                sumber_bias = f'streak({streak_warna_len}x {last_warna})'
+                p_val_terbaik = min(p_val_terbaik, p_val_st)
+            else:
+                p_final = 0.90 * p_final + 0.10 * p_st
+
+        # Sedikit bobot recency (5%) agar adaptif terhadap perubahan pola terkini tanpa overfit
+        if ewma_tot > 0:
+            p_ewma = ewma_hit / ewma_tot
+            p_skor = 0.95 * p_final + 0.05 * p_ewma
+        else:
+            p_skor = p_final
+
         ev_post = (b_odds + 1.0) * p_final - 1.0
-        bias_valid = bool(n_src >= min_n_bias and ev_post > 0.005 and p_val_terbaik < 0.05)
+        bias_valid = bool(
+            n_src >= min_n_bias
+            and ev_post > 0.008
+            and p_val_terbaik < alpha_sig
+        )
         return {
             'choice': choice,
             'hits': hits,
@@ -748,6 +818,7 @@ def keputusan_roulette(
             'p_emp': p_emp,
             'p_theory': p_theory,
             'p_final': p_final,
+            'p_skor': p_skor,
             'odds': b_odds,
             'ev': ev_post,
             'p_value': p_val_terbaik,
@@ -756,25 +827,29 @@ def keputusan_roulette(
             'variansi_rendah': b_odds <= 1.0,
         }
 
-    # Evaluasi opsi even-money (merah, hitam, ganjil, genap)
+    # Evaluasi opsi even-money (merah, hitam, ganjil, genap) & dozen (d1, d2, d3)
     p_even = 18.0 / total_slot
     for ch in ('merah', 'hitam'):
         if ch in boleh_set:
-            kandidat_evaluasi.append(_evaluasi_opsi(ch, p_even, 1.0, prior_m=60.0, min_n_bias=30, pakai_berangka=False))
+            kandidat_evaluasi.append(_evaluasi_opsi(ch, p_even, 1.0, prior_m=50.0, min_n_bias=25, pakai_berangka=False))
     if n_angka > 0:
         for ch in ('ganjil', 'genap'):
             if ch in boleh_set:
-                kandidat_evaluasi.append(_evaluasi_opsi(ch, p_even, 1.0, prior_m=60.0, min_n_bias=30, pakai_berangka=True))
+                kandidat_evaluasi.append(_evaluasi_opsi(ch, p_even, 1.0, prior_m=50.0, min_n_bias=25, pakai_berangka=True))
         p_doz = 12.0 / total_slot
         for ch in ('d1', 'd2', 'd3'):
             if ch in boleh_set:
-                kandidat_evaluasi.append(_evaluasi_opsi(ch, p_doz, 2.0, prior_m=60.0, min_n_bias=40, pakai_berangka=True))
-        p_num = 1.0 / total_slot
-        for num_s in kandidat_angka:
-            kandidat_evaluasi.append(_evaluasi_opsi(num_s, p_num, 35.0, prior_m=185.0, min_n_bias=185, pakai_berangka=True))
+                kandidat_evaluasi.append(_evaluasi_opsi(ch, p_doz, 2.0, prior_m=55.0, min_n_bias=35, pakai_berangka=True))
+        if kandidat_angka:
+            p_num = 1.0 / total_slot
+            alpha_num = 0.05 / total_slot  # Koreksi Bonferroni ketat (p < 0.00135) agar tidak false-positive!
+            for num_s in kandidat_angka:
+                kandidat_evaluasi.append(
+                    _evaluasi_opsi(num_s, p_num, 35.0, prior_m=220.0, min_n_bias=300, pakai_berangka=True, alpha_sig=alpha_num)
+                )
 
     if not kandidat_evaluasi:
-        kandidat_evaluasi.append(_evaluasi_opsi('merah', p_even, 1.0, prior_m=60.0, min_n_bias=30, pakai_berangka=False))
+        kandidat_evaluasi.append(_evaluasi_opsi('merah', p_even, 1.0, prior_m=50.0, min_n_bias=25, pakai_berangka=False))
 
     kandidat_bias = [k for k in kandidat_evaluasi if k['bias_valid']]
     s_int = max(0, int(saldo))
@@ -788,7 +863,7 @@ def keputusan_roulette(
                 peta_alias[str(k).strip().lower()] = str(v).strip()
 
     if kandidat_bias:
-        terpilih = max(kandidat_bias, key=lambda k: k['ev'])
+        terpilih = max(kandidat_bias, key=lambda k: (k['ev'], k['p_final']))
         f_kelly = min(0.05, 0.25 * (terpilih['ev'] / max(1.0, terpilih['odds'])))
         bet_dipilih = max(mn_bet, min(mx_bet, s_int, int(round(s_int * f_kelly)))) if s_int >= mn_bet else 0
         mode_keputusan = 'bias_ev_positif'
@@ -798,9 +873,9 @@ def keputusan_roulette(
             f'EV posterior {terpilih["ev"] * 100:+.2f}%, p={terpilih["p_value"]:.4f} -> Quarter-Kelly bet {bet_dipilih:,}.'
         )
     else:
-        # Tidak ada bias signifikan -> prioritaskan opsi variansi rendah (even-money) dengan EV posterior terbaik
+        # Tidak ada bias signifikan -> prioritaskan opsi even-money (merah/hitam/ganjil/genap, peluang 48.6%) dengan skor terbaik
         even_list = [k for k in kandidat_evaluasi if k['variansi_rendah']]
-        terpilih = max(even_list or kandidat_evaluasi, key=lambda k: (k['ev'], k['p_final']))
+        terpilih = max(even_list or kandidat_evaluasi, key=lambda k: (k['ev'], k['p_skor'], k['p_final']))
         if hanya_saat_bias:
             return {
                 'aksi': 'skip',
@@ -823,7 +898,7 @@ def keputusan_roulette(
         mode_keputusan = 'konservatif_rng_adil'
         alasan = (
             f'RNG terukur adil/sampel masih netral (n={n_total:,} spin, p={terpilih["p_value"]:.4f}). '
-            f'Main konservatif flat min_bet {bet_dipilih:,} di `{terpilih["choice"]}` (variansi terendah, '
+            f'Main konservatif flat min_bet {bet_dipilih:,} di `{terpilih["choice"]}` (peluang ~48.6%, variansi terendah, '
             f'skor posterior {terpilih["p_final"] * 100:.2f}%).'
         )
 
@@ -889,7 +964,7 @@ def _kompilasi_regex_opsional(pola):
 # 3. State Machine Auto-Play Mandiri & Guardrails (`GameAutoManager`)
 # ---------------------------------------------------------------------------
 class GameAutoManager:
-    """Pengelola sesi Auto-Play mandiri (Roulette & Blackjack) thread-safe dengan guardrails & hybrid AI fallback."""
+    """Pengelola sesi Auto-Play mandiri (Roulette/Frenzy, Blackjack, & Togel) thread-safe dengan guardrails & hybrid AI fallback."""
 
     def __init__(self, db):
         self.db = db
@@ -931,10 +1006,15 @@ class GameAutoManager:
         nama = f'{s["chat_name"]} ({s["chat_id"]})' if s.get('chat_name') else s['chat_id']
         ket_saldo = '' if s.get('saldo_tersinkron', True) else ' _(otomatis sinkron saat balasan pertama)_'
         bot_lbl = s.get('bot_sender') or 'auto-detect'
+        game_lbl = s['game'].upper()
+        if s['game'] == 'roulette' and s.get('frenzy'):
+            game_lbl += f' ⚡FRENZY ({s["prefix_cmd"]}{s["cmd_spin"]} instan)'
+        elif s['game'] == 'togel' and s.get('togel_mode'):
+            game_lbl += f' ({s["togel_mode"].upper()})'
         baris = [
             f'🎮 *{judul}*',
             f'• Grup: {nama} | Bot target: `{bot_lbl}`',
-            f'• Game: {s["game"].upper()} | Mode: {s["mode"]} | State: {s["state"]}',
+            f'• Game: {game_lbl} | Mode: {s["mode"]} | State: {s["state"]}',
             f'• Ronde: {total_r}/{s["max_ronde"]} (Menang: {s["menang"]}, Kalah: {s["kalah"]}, Seri: {s["seri"]} | WR: {wr:.1f}%)',
             f'• Saldo: {s["saldo"]:,} (Modal: {s["modal_awal"]:,} | P/L: {tanda}{profit:,}){ket_saldo}',
             f'• Guardrails: Bet {s["min_bet"]:,}–{s["max_bet"]:,} | SL -{s["stop_loss"]:,} | TP +{s["take_profit"]:,}',
@@ -980,19 +1060,25 @@ class GameAutoManager:
         take_profit=None,
         max_ronde=None,
         hanya_saat_bias=None,
+        frenzy=None,
+        auto_spin_delay=None,
         bot_sender='',
         reply_to_bot=None,
-        delay_min=4.0,
-        delay_max=9.0,
+        delay_min=None,
+        delay_max=None,
         timeout_balasan=35.0,
         mode='auto',
         prefix_cmd='',
         cmd_roulette='',
+        cmd_spin='',
         cmd_bj='',
         cmd_hit='',
         cmd_stand='',
         cmd_double='',
+        cmd_togel='',
         cmd_saldo='',
+        togel_mode='',
+        togel_arg_order='',
         alias_pilihan=None,
         bot_phone='',
         bot_lid='',
@@ -1005,12 +1091,17 @@ class GameAutoManager:
                 '(Arsip `import:...` hanya bisa dipakai sebagai `sumber` analisis, bukan tujuan kirim chat.)'
             )
         g = str(game or 'roulette').strip().lower()
-        if g in ('bj', '21'):
+        if g in ('frenzy', 'rlfrenzy', 'roulette_frenzy'):
+            g = 'roulette'
+            frenzy = True
+        elif g in ('bj', '21'):
             g = 'blackjack'
         elif g in ('rl', 'rolet'):
             g = 'roulette'
-        if g not in ('roulette', 'blackjack'):
-            raise ValueError('Game harus `roulette` (`rl`) atau `blackjack` (`bj`).')
+        elif g in ('tg', 'tebak', 'tebakangka', 'angka', 'lotre', 'lottery'):
+            g = 'togel'
+        if g not in ('roulette', 'blackjack', 'togel'):
+            raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), atau `togel` (`tebak`).')
 
         # Auto-muat profil grup tersimpan & intel cepat dari arsip SQLite (0 ms, tanpa AI)
         pref = self.db.baca_pref_game(cid) if hasattr(self.db, 'baca_pref_game') else {}
@@ -1029,13 +1120,18 @@ class GameAutoManager:
         bot_eff = str(bot_sender or '').strip() or str(pref.get('bot_sender') or '').strip() or intel.get('bot_terdeteksi') or ''
         pref_eff = str(prefix_cmd or '').strip() or str(pref.get('prefix') or '').strip() or pref_info.get('prefix') or '/'
         cmd_rl_eff = str(cmd_roulette or '').strip() or str(pref.get('cmd_roulette') or '').strip() or pref_info.get('cmd_roulette') or 'roulette'
+        cmd_spin_eff = str(cmd_spin or '').strip() or str(pref.get('cmd_spin') or '').strip() or pref_info.get('cmd_spin') or 'spin'
         cmd_bj_eff = str(cmd_bj or '').strip() or str(pref.get('cmd_bj') or '').strip() or pref_info.get('cmd_bj') or 'bj'
         cmd_hit_eff = str(cmd_hit or '').strip() or str(pref.get('cmd_hit') or '').strip() or 'hit'
         cmd_stand_eff = str(cmd_stand or '').strip() or str(pref.get('cmd_stand') or '').strip() or 'stand'
         cmd_double_eff = str(cmd_double or '').strip() or str(pref.get('cmd_double') or '').strip() or 'double'
+        cmd_togel_eff = str(cmd_togel or '').strip() or str(pref.get('cmd_togel') or '').strip() or pref_info.get('cmd_togel') or 'togel'
         cmd_saldo_eff = str(cmd_saldo or '').strip() or str(pref.get('cmd_saldo') or '').strip() or pref_info.get('cmd_saldo') or ''
+        togel_mode_eff = str(togel_mode or '').strip() or str(pref.get('togel_mode') or '').strip()
+        togel_order_eff = str(togel_arg_order or '').strip() or str(pref.get('togel_arg_order') or '').strip()
         reply_eff = bool(pref.get('reply_to_bot', False)) if reply_to_bot is None else bool(reply_to_bot)
         bias_eff = bool(pref.get('hanya_saat_bias', False)) if hanya_saat_bias is None else bool(hanya_saat_bias)
+        frenzy_eff = (bool(pref.get('frenzy', False)) if frenzy is None else bool(frenzy)) if g == 'roulette' else False
         m_mode = 'dry_run' if str(mode or 'auto').strip().lower() in ('dry_run', 'dry', 'simulasi', 'tes') else 'auto'
 
         # Penentuan saldo awal otomatis (explicit > saldo BotKita di chat > cek saldo otomatis > default 10000 + auto-rebase)
@@ -1063,8 +1159,12 @@ class GameAutoManager:
         sl = max(b_min, int(stop_loss if stop_loss is not None else max(b_min * 5, int(m_awal * 0.25))))
         tp = max(b_min, int(take_profit if take_profit is not None else max(b_min * 5, int(m_awal * 0.50))))
         r_max = max(1, min(500, int(max_ronde if max_ronde is not None else (pref.get('max_ronde') or 20))))
-        d_min = max(1.0, min(60.0, float(delay_min)))
-        d_max = max(d_min, min(120.0, float(delay_max)))
+
+        # Mode Frenzy memakai jeda cepat antar ronde (1.5-2.5 dtk), mode normal tetap 4-9 dtk
+        default_dmin = 1.5 if frenzy_eff else 4.0
+        default_dmax = 2.5 if frenzy_eff else 9.0
+        d_min = max(1.0, min(60.0, float(default_dmin if delay_min is None else delay_min)))
+        d_max = max(d_min, min(120.0, float(default_dmax if delay_max is None else delay_max)))
         kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
 
         with self._lock:
@@ -1074,6 +1174,9 @@ class GameAutoManager:
                 'sumber_chat_id': str(sumber_chat_id or '').strip(),
                 'game': g,
                 'mode': m_mode,
+                'frenzy': frenzy_eff,
+                'auto_spin_delay': float(auto_spin_delay) if auto_spin_delay is not None else None,
+                'spin_sent_this_round': False,
                 'aktif': True,
                 'state': 'IDLE',
                 'modal_awal': m_awal,
@@ -1096,13 +1199,19 @@ class GameAutoManager:
                 'timeout_balasan': max(10.0, min(180.0, float(timeout_balasan))),
                 'prefix_cmd': pref_eff,
                 'cmd_roulette': cmd_rl_eff,
+                'cmd_spin': cmd_spin_eff,
                 'cmd_bj': cmd_bj_eff,
                 'cmd_hit': cmd_hit_eff,
                 'cmd_stand': cmd_stand_eff,
                 'cmd_double': cmd_double_eff,
+                'cmd_togel': cmd_togel_eff,
                 'cmd_saldo': cmd_saldo_eff,
+                'togel_mode': togel_mode_eff,
+                'togel_arg_order': togel_order_eff,
+                'togel_payout': 70.0,
                 'regex_roulette': _kompilasi_regex_opsional(pref.get('regex_roulette')),
                 'regex_bj': _kompilasi_regex_opsional(pref.get('regex_bj')),
+                'regex_togel': _kompilasi_regex_opsional(pref.get('regex_togel')),
                 'regex_saldo': _kompilasi_regex_opsional(pref.get('regex_saldo')),
                 'alias_pilihan': dict(alias_pilihan or {}),
                 'ronde_selesai': 0,
@@ -1118,6 +1227,7 @@ class GameAutoManager:
                 'parse_errors': 0,
                 'cooldown_hits': 0,
                 'spin_live': [],
+                'togel_live': [],
                 'pending_action': None,
                 'last_decision_note': '',
                 'alasan_berhenti': '',
@@ -1231,6 +1341,7 @@ class GameAutoManager:
                 prefix_cmd=s['prefix_cmd'],
                 cmd_roulette=s['cmd_roulette'],
                 alias_pilihan=s['alias_pilihan'],
+                custom_re=s.get('regex_roulette'),
             )
             if dec['aksi'] != 'bet' or not dec['command']:
                 self._hentikan_internal(s, dec['ringkasan'].splitlines()[0], sekarang_mono)
@@ -1239,6 +1350,7 @@ class GameAutoManager:
             s['current_choice'] = dec['choice']
             s['last_action'] = 'roulette'
             s['hand_steps'] = 0
+            s['spin_sent_this_round'] = False
             s['last_decision_note'] = f'{dec["command"]} ({dec["mode"]})'
             s['state'] = 'QUEUED_BET'
             s['pending_action'] = {
@@ -1246,7 +1358,45 @@ class GameAutoManager:
                 'text': dec['command'],
                 'reply_msg_key': None,
                 'execute_after': sekarang_mono + jeda,
-                'next_state': 'WAITING_RESULT',
+                'next_state': 'WAITING_BET_CONFIRM' if s.get('frenzy') else 'WAITING_RESULT',
+                'dry_run': s['mode'] == 'dry_run',
+            }
+            return
+
+        if s['game'] == 'togel':
+            dec_tg = keputusan_togel(
+                self.db,
+                s['chat_id'],
+                saldo=s['saldo'],
+                min_bet=s['min_bet'],
+                max_bet=s['max_bet'],
+                pengirim=s['bot_sender'],
+                hanya_saat_bias=s['hanya_saat_bias'],
+                ronde_tambahan=s['togel_live'],
+                sumber_chat_id=s['sumber_chat_id'],
+                mode_override=s['togel_mode'],
+                prefix_cmd=s['prefix_cmd'],
+                cmd_togel=s['cmd_togel'],
+                arg_order=s['togel_arg_order'],
+                custom_re=s.get('regex_togel'),
+            )
+            if dec_tg['aksi'] != 'bet' or not dec_tg['command']:
+                self._hentikan_internal(s, dec_tg['ringkasan'].splitlines()[0], sekarang_mono)
+                return
+            s['current_bet'] = int(dec_tg['bet'])
+            s['current_choice'] = str(dec_tg['angka'])
+            s['togel_mode'] = dec_tg.get('togel_mode') or s['togel_mode']
+            s['togel_payout'] = float(dec_tg.get('payout') or 70.0)
+            s['last_action'] = 'togel'
+            s['hand_steps'] = 0
+            s['last_decision_note'] = f'{dec_tg["command"]} ({dec_tg["mode"]})'
+            s['state'] = 'QUEUED_BET'
+            s['pending_action'] = {
+                'chat_id': s['chat_id'],
+                'text': dec_tg['command'],
+                'reply_msg_key': None,
+                'execute_after': sekarang_mono + jeda,
+                'next_state': 'WAITING_TOGEL_RESULT',
                 'dry_run': s['mode'] == 'dry_run',
             }
             return
@@ -1305,6 +1455,8 @@ class GameAutoManager:
                         s['owner_dm_pending'] = ''
                         continue
                     s['state'] = pa['next_state']
+                    if pa.get('is_spin'):
+                        s['spin_sent_this_round'] = True
                     s['waiting_since'] = kini
                     s['updated_at'] = kini
                     aksi_siap.append({
@@ -1349,16 +1501,40 @@ class GameAutoManager:
                 s['last_sent_msg_ids'].append(str(wa_msg_id))
                 del s['last_sent_msg_ids'][:-6]
 
-    def _pesan_untuk_bot_kita(self, s, *, sender_jid='', sender_name='', sender_phone='', text='',
-                              quoted_stanza_id='', mentioned_jids=(), bot_phone='', bot_lid=''):
-        """Filter pengirim bot teman & cegah salah baca giliran pemain lain di grup ramai."""
+    def _sender_cocok_bot(self, s, *, sender_jid='', sender_name='', sender_phone='', text=''):
+        """Cek cepat apakah pengirim cocok dengan bot_sender dan bukan pesan command singkat pemain."""
         if _POLA_COMMAND_SINGKAT.match(str(text or '').strip()) and '\n' not in str(text or '') and len(str(text or '')) < 80:
             return False
-
         if s['bot_sender']:
             kandidat_s = f'{sender_name} {sender_jid} {sender_phone}'.lower()
             if s['bot_sender'] not in kandidat_s:
                 return False
+        return True
+
+    def _ada_mention_kita(self, mentioned_jids, bot_phone='', bot_lid=''):
+        mentions = [str(j or '') for j in (mentioned_jids or ()) if j]
+        if not mentions:
+            return None  # Tidak ada mention sama sekali
+        if not (bot_phone or bot_lid):
+            return True
+        for j in mentions:
+            base = j.split('@')[0].split(':')[0]
+            digits = re.sub(r'\D', '', base)
+            if (bot_phone and digits == bot_phone) or (bot_lid and base == bot_lid):
+                return True
+        return False
+
+    def _pesan_untuk_bot_kita(self, s, *, sender_jid='', sender_name='', sender_phone='', text='',
+                              quoted_stanza_id='', mentioned_jids=(), bot_phone='', bot_lid=''):
+        """Filter pengirim bot teman & cegah salah baca giliran pemain lain di grup ramai."""
+        if not self._sender_cocok_bot(
+            s,
+            sender_jid=sender_jid,
+            sender_name=sender_name,
+            sender_phone=sender_phone,
+            text=text,
+        ):
+            return False
 
         # Jika pesan me-reply pesan tertentu: pastikan itu pesan kita (bukan pesan pemain lain!)
         q_id = str(quoted_stanza_id or '').strip()
@@ -1367,17 +1543,9 @@ class GameAutoManager:
                 return False
 
         # Jika pesan menyebut @mention tertentu: pastikan bot kita termasuk di dalamnya
-        mentions = [str(j or '') for j in (mentioned_jids or ()) if j]
-        if mentions and (bot_phone or bot_lid):
-            ada_kita = False
-            for j in mentions:
-                base = j.split('@')[0].split(':')[0]
-                digits = re.sub(r'\D', '', base)
-                if (bot_phone and digits == bot_phone) or (bot_lid and base == bot_lid):
-                    ada_kita = True
-                    break
-            if not ada_kita:
-                return False
+        ada_kita = self._ada_mention_kita(mentioned_jids, bot_phone=bot_phone, bot_lid=bot_lid)
+        if ada_kita is False:
+            return False
 
         return True
 
@@ -1394,6 +1562,152 @@ class GameAutoManager:
     def _kunci_bot_sender_jika_kosong(self, s, sender_name):
         if not s['bot_sender'] and sender_name and str(sender_name).strip().lower() != 'botkita':
             s['bot_sender'] = str(sender_name).strip().lower()
+
+    def _ekstrak_saldo_delta_personal(self, s, text, *, outcome, mentioned_jids=(), bot_phone='', bot_lid='', saldo_ai=None, delta_ai=None):
+        """Ekstrak saldo & delta KHUSUS milik BotKita tanpa pernah menyalin angka pemain lain pada pesan multiplayer."""
+        peta_id = self.db.ambil_peta_identitas_chat(s['chat_id']) if hasattr(self.db, 'ambil_peta_identitas_chat') else {}
+        mp = _ekstrak_baris_multiplayer(
+            text,
+            peta_id,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            bot_sender_low=s['bot_sender'],
+        )
+        if mp:
+            for item in mp:
+                if item['pemain'] == 'BotKita':
+                    return item['saldo'], item['delta']
+            # Pesan multiplayer tapi BotKita tidak punya baris khusus (mis. hanya pemenang yang disebut)
+            return None, None
+
+        ada_kita = self._ada_mention_kita(mentioned_jids, bot_phone=bot_phone, bot_lid=bot_lid)
+        if ada_kita is False:
+            # Pesan menyebut pemain lain (bukan kita) -> jangan salin saldo/delta mereka!
+            return None, None
+
+        saldo_teks = _ekstrak_saldo_dari_teks(text, custom_re=s.get('regex_saldo'))
+        if saldo_teks is None:
+            saldo_teks = saldo_ai
+        delta_teks = delta_ai if delta_ai is not None else ekstrak_delta_koin(text, outcome=outcome)
+        return saldo_teks, delta_teks
+
+    def _selesaikan_ronde_roulette(self, s, rec, text, *, msg_id='', sender_name='', mentioned_jids=(),
+                                   bot_phone='', bot_lid='', saldo_ai=None, delta_ai=None, kini=0.0):
+        self._kunci_bot_sender_jika_kosong(s, sender_name)
+        s['cooldown_hits'] = 0
+        s['parse_errors'] = 0
+        s['waiting_since'] = None
+        s['pending_action'] = None
+        s['spin_sent_this_round'] = False
+        rec['msg_id'] = msg_id
+        s['spin_live'].append(rec)
+        del s['spin_live'][:-500]
+
+        peta_id = self.db.ambil_peta_identitas_chat(s['chat_id']) if hasattr(self.db, 'ambil_peta_identitas_chat') else {}
+        mp = _ekstrak_baris_multiplayer(
+            text,
+            peta_id,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            bot_sender_low=s['bot_sender'],
+        )
+        ada_kita = self._ada_mention_kita(mentioned_jids, bot_phone=bot_phone, bot_lid=bot_lid)
+
+        cocok = _cocok_pilihan_roulette(s['current_choice'], rec.get('angka'), rec.get('warna'))
+        if mp:
+            for item_mp in mp:
+                if item_mp['pemain'] == 'BotKita' and item_mp['outcome'] in ('menang', 'kalah'):
+                    cocok = item_mp['outcome'] == 'menang'
+                    break
+        elif ada_kita is not False and rec.get('menang') is not None:
+            # Pesan personal satu pemain dengan pernyataan tegas ("Kamu menang" / "Kamu kalah")
+            cocok = bool(rec['menang'])
+        elif cocok is None:
+            cocok = bool(rec.get('menang'))
+
+        bet_eff = int(s['current_bet'])
+        odds = payout_roulette(s['current_choice'])
+
+        saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+            s,
+            text,
+            outcome='menang' if cocok else 'kalah',
+            mentioned_jids=mentioned_jids,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            saldo_ai=saldo_ai,
+            delta_ai=delta_ai,
+        )
+        delta_est = delta_teks if delta_teks is not None else (int(round(bet_eff * odds)) if cocok else -bet_eff)
+        self._perbarui_saldo_ronde(s, saldo_teks, delta_est)
+
+        if cocok:
+            s['menang'] += 1
+        else:
+            s['kalah'] += 1
+        s['ronde_selesai'] += 1
+        s['updated_at'] = kini
+
+        self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+        owner_dm = s['owner_dm_pending']
+        s['owner_dm_pending'] = ''
+        return {
+            'handled': True,
+            'owner_dm': owner_dm,
+            'active_groups': self.grup_aktif(),
+            'game_session_active': self.ada_sesi_aktif(),
+        }
+
+    def _selesaikan_ronde_togel(self, s, rec_tg, text, *, msg_id='', sender_name='', mentioned_jids=(),
+                                bot_phone='', bot_lid='', saldo_ai=None, delta_ai=None, kini=0.0):
+        self._kunci_bot_sender_jika_kosong(s, sender_name)
+        s['cooldown_hits'] = 0
+        s['parse_errors'] = 0
+        s['waiting_since'] = None
+        s['pending_action'] = None
+        rec_tg['msg_id'] = msg_id
+        s['togel_live'].append(rec_tg)
+        del s['togel_live'][:-500]
+
+        pilihan_s = str(s.get('current_choice') or '').strip()
+        hasil_s = str(rec_tg.get('angka_str') or '').strip()
+        cocok = False
+        if pilihan_s and hasil_s:
+            cocok = (pilihan_s == hasil_s) or (pilihan_s.isdigit() and hasil_s.isdigit() and int(pilihan_s) == int(hasil_s))
+        elif rec_tg.get('menang') is not None:
+            cocok = bool(rec_tg['menang'])
+
+        bet_eff = int(s['current_bet'])
+        payout = float(s.get('togel_payout') or 70.0)
+        saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+            s,
+            text,
+            outcome='menang' if cocok else 'kalah',
+            mentioned_jids=mentioned_jids,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            saldo_ai=saldo_ai,
+            delta_ai=delta_ai,
+        )
+        delta_est = delta_teks if delta_teks is not None else (int(round(bet_eff * payout)) if cocok else -bet_eff)
+        self._perbarui_saldo_ronde(s, saldo_teks, delta_est)
+
+        if cocok:
+            s['menang'] += 1
+        else:
+            s['kalah'] += 1
+        s['ronde_selesai'] += 1
+        s['updated_at'] = kini
+
+        self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+        owner_dm = s['owner_dm_pending']
+        s['owner_dm_pending'] = ''
+        return {
+            'handled': True,
+            'owner_dm': owner_dm,
+            'active_groups': self.grup_aktif(),
+            'game_session_active': self.ada_sesi_aktif(),
+        }
 
     def proses_event_grup(
         self,
@@ -1417,9 +1731,63 @@ class GameAutoManager:
             s = self._sesi.get(chat_id)
             if not s or not s.get('aktif'):
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
-            if s['state'] not in ('CHECKING_BALANCE', 'WAITING_RESULT', 'WAITING_BJ_DEAL', 'IN_BJ_HAND'):
+            if s['state'] not in (
+                'CHECKING_BALANCE',
+                'WAITING_RESULT',
+                'WAITING_BET_CONFIRM',
+                'QUEUED_SPIN',
+                'WAITING_SPIN_RESULT',
+                'WAITING_BJ_DEAL',
+                'IN_BJ_HAND',
+                'WAITING_TOGEL_RESULT',
+            ):
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
+            if not self._sender_cocok_bot(
+                s,
+                sender_jid=sender_jid,
+                sender_name=sender_name,
+                sender_phone=sender_phone,
+                text=text,
+            ):
+                return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+            # Cek apakah ini hasil broadcast meja (Roulette / Togel) yang sah meski hanya me-mention pemenang lain!
+            if s['game'] == 'roulette' and s['state'] in ('WAITING_RESULT', 'WAITING_BET_CONFIRM', 'QUEUED_SPIN', 'WAITING_SPIN_RESULT'):
+                rec_rl_bcast = _ekstrak_ronde_roulette(text)
+                if rec_rl_bcast is None and s.get('regex_roulette') is not None:
+                    rec_rl_bcast = _ekstrak_ronde_roulette(text, custom_re=s['regex_roulette'])
+                if rec_rl_bcast is not None:
+                    return self._selesaikan_ronde_roulette(
+                        s,
+                        rec_rl_bcast,
+                        text,
+                        msg_id=msg_id,
+                        sender_name=sender_name,
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                        kini=kini,
+                    )
+
+            if s['game'] == 'togel' and s['state'] == 'WAITING_TOGEL_RESULT':
+                rec_tg_bcast = _ekstrak_ronde_togel(text)
+                if rec_tg_bcast is None and s.get('regex_togel') is not None:
+                    rec_tg_bcast = _ekstrak_ronde_togel(text, custom_re=s['regex_togel'])
+                if rec_tg_bcast is not None:
+                    return self._selesaikan_ronde_togel(
+                        s,
+                        rec_tg_bcast,
+                        text,
+                        msg_id=msg_id,
+                        sender_name=sender_name,
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                        kini=kini,
+                    )
+
+            # Untuk pesan personal (konfirmasi bet, cek saldo, BJ hand, cooldown, saldo kurang): wajib ditujukan ke kita
             if not self._pesan_untuk_bot_kita(
                 s,
                 sender_jid=sender_jid,
@@ -1503,78 +1871,171 @@ class GameAutoManager:
                     ai_cache = parse_event_game_ai(text, game_aktif=s['game']) if ai_parser_tersedia() else {}
                 return ai_cache or {}
 
-            # 3. Proses balasan Roulette
-            if s['game'] == 'roulette' and s['state'] == 'WAITING_RESULT':
-                rec = _ekstrak_ronde_roulette(text)
-                if rec is None and s.get('regex_roulette') is not None:
-                    rec = _ekstrak_ronde_roulette(text, custom_re=s['regex_roulette'])
-                saldo_ai = None
-                delta_ai = None
-                if rec is None:
-                    ev_ai = _ambil_ai_event()
-                    if ev_ai.get('event_type') == 'insufficient_balance':
-                        rekap = self._hentikan_internal(s, 'Bot teman melaporkan saldo/koin tidak cukup.', kini)
-                        s['owner_dm_pending'] = ''
-                        return {'handled': True, 'owner_dm': rekap, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
-                    if ev_ai.get('event_type') == 'cooldown':
-                        jeda_baru = max(s['delay_max'], min(45.0, float(ev_ai.get('cooldown_seconds') or 8) + 2.0))
-                        s['waiting_since'] = None
-                        self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini, jeda_override=jeda_baru)
-                        return {'handled': True, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
-                    if ev_ai.get('event_type') == 'roulette_result' and (ev_ai.get('roulette_color') or ev_ai.get('roulette_number') is not None):
-                        col_ai = ev_ai.get('roulette_color')
-                        num_ai = ev_ai.get('roulette_number')
-                        if not col_ai and num_ai is not None:
-                            col_ai = 'Hijau' if num_ai in ('0', '00') else ('Merah' if num_ai in ROULETTE_RED else 'Hitam')
-                        rec = {
-                            'angka': num_ai,
-                            'warna': col_ai or 'Merah',
-                            'menang': True if ev_ai.get('outcome') == 'menang' else (False if ev_ai.get('outcome') == 'kalah' else None),
+            # 3. Proses balasan Roulette (konfirmasi bet lobby -> /spin di Frenzy, atau fallback AI untuk hasil unik)
+            if s['game'] == 'roulette' and s['state'] in ('WAITING_RESULT', 'WAITING_BET_CONFIRM', 'QUEUED_SPIN', 'WAITING_SPIN_RESULT'):
+                is_lobby = deteksi_lobby_roulette(text)
+                if (
+                    not is_lobby
+                    and s.get('frenzy')
+                    and s['state'] == 'WAITING_BET_CONFIRM'
+                    and not s.get('spin_sent_this_round')
+                ):
+                    # Di mode Frenzy: balasan non-hasil dari bot game setelah bet kita -> cek apakah konfirmasi taruhan
+                    q_cocok = bool(quoted_stanza_id and quoted_stanza_id in s['last_sent_msg_ids'])
+                    kata_konfirm = bool(re.search(
+                        r'\b(?:bet|taruhan|pasang|roulette|rolet|spin|merah|hitam|ganjil|genap|d1|d2|d3|berhasil|diterima|masuk|tercatat|terpasang)\b',
+                        text or '',
+                        re.IGNORECASE,
+                    ))
+                    if q_cocok or (s['bot_sender'] and kata_konfirm):
+                        is_lobby = True
+
+                if is_lobby:
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    cmd_spin_full = f'{s["prefix_cmd"]}{s["cmd_spin"]}'
+                    if s.get('frenzy') and not s.get('spin_sent_this_round'):
+                        # ⚡ MODE FRENZY: langsung kirim /spin begitu bot teman membalas konfirmasi bet!
+                        s['state'] = 'QUEUED_SPIN'
+                        s['spin_sent_this_round'] = True
+                        s['waiting_since'] = kini
+                        s['last_decision_note'] = f'⚡ Frenzy -> {cmd_spin_full}'
+                        s['pending_action'] = {
+                            'chat_id': s['chat_id'],
+                            'text': cmd_spin_full,
+                            'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                            'execute_after': kini + 0.8,
+                            'next_state': 'WAITING_SPIN_RESULT',
+                            'dry_run': False,
+                            'is_spin': True,
                         }
-                        saldo_ai = ev_ai.get('saldo')
-                        delta_ai = ev_ai.get('delta_koin')
-                if rec is None:
-                    return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                        s['updated_at'] = kini
+                        return {
+                            'handled': True,
+                            'decision': cmd_spin_full,
+                            'trigger_poll_ms': 850,
+                            'active_groups': self.grup_aktif(),
+                            'game_session_active': self.ada_sesi_aktif(),
+                        }
 
-                self._kunci_bot_sender_jika_kosong(s, sender_name)
-                s['cooldown_hits'] = 0
-                s['parse_errors'] = 0
-                s['waiting_since'] = None
-                rec['msg_id'] = msg_id
-                s['spin_live'].append(rec)
-                del s['spin_live'][:-500]
+                    # Mode normal 20 detik lobby: tunggu pemain lain, perpanjang timeout, & jadwalkan /spin cadangan
+                    s['state'] = 'WAITING_SPIN_RESULT'
+                    s['timeout_balasan'] = max(float(s['timeout_balasan']), 55.0)
+                    s['waiting_since'] = kini
+                    m_dtk = re.search(r'\b(\d{1,2})\s*(?:detik|dtk|sec|s\b)', text or '', re.IGNORECASE)
+                    tunggu_s = float(m_dtk.group(1)) if m_dtk else 20.0
+                    minta_spin = bool(re.search(r'(?:ketik|type)?\s*[/.!#]?spin\b', text or '', re.IGNORECASE))
+                    if (s.get('auto_spin_delay') is not None or minta_spin) and not s.get('spin_sent_this_round') and not s.get('pending_action'):
+                        jeda_spin = float(s['auto_spin_delay']) if s.get('auto_spin_delay') is not None else min(40.0, max(5.0, tunggu_s + 1.0))
+                        s['last_decision_note'] = f'Lobby menunggu ({int(tunggu_s)}d) -> cadangan {cmd_spin_full}'
+                        s['pending_action'] = {
+                            'chat_id': s['chat_id'],
+                            'text': cmd_spin_full,
+                            'reply_msg_key': None,
+                            'execute_after': kini + jeda_spin,
+                            'next_state': 'WAITING_SPIN_RESULT',
+                            'dry_run': False,
+                            'is_spin': True,
+                        }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
 
-                cocok = _cocok_pilihan_roulette(s['current_choice'], rec.get('angka'), rec.get('warna'))
-                if cocok is None:
-                    cocok = bool(rec.get('menang'))
-                bet_eff = int(s['current_bet'])
-                odds = payout_roulette(s['current_choice'])
+                # Fallback AI hanya jika regex lokal tidak mengenali pesan Roulette ini
+                ev_ai = _ambil_ai_event()
+                et_rl = ev_ai.get('event_type')
+                if et_rl == 'insufficient_balance':
+                    rekap = self._hentikan_internal(s, 'Bot teman melaporkan saldo/koin tidak cukup.', kini)
+                    s['owner_dm_pending'] = ''
+                    return {'handled': True, 'owner_dm': rekap, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if et_rl == 'cooldown':
+                    jeda_baru = max(s['delay_max'], min(45.0, float(ev_ai.get('cooldown_seconds') or 8) + 2.0))
+                    s['waiting_since'] = None
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini, jeda_override=jeda_baru)
+                    return {'handled': True, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if et_rl == 'roulette_lobby' and s.get('frenzy') and not s.get('spin_sent_this_round'):
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    cmd_spin_full = f'{s["prefix_cmd"]}{s["cmd_spin"]}'
+                    s['state'] = 'QUEUED_SPIN'
+                    s['spin_sent_this_round'] = True
+                    s['waiting_since'] = kini
+                    s['last_decision_note'] = f'⚡ Frenzy (AI) -> {cmd_spin_full}'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': cmd_spin_full,
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + 0.8,
+                        'next_state': 'WAITING_SPIN_RESULT',
+                        'dry_run': False,
+                        'is_spin': True,
+                    }
+                    return {'handled': True, 'decision': cmd_spin_full, 'trigger_poll_ms': 850, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if et_rl == 'roulette_result' and (ev_ai.get('roulette_color') or ev_ai.get('roulette_number') is not None):
+                    col_ai = ev_ai.get('roulette_color')
+                    num_ai = ev_ai.get('roulette_number')
+                    if not col_ai and num_ai is not None:
+                        col_ai = 'Hijau' if num_ai in ('0', '00') else ('Merah' if num_ai in ROULETTE_RED else 'Hitam')
+                    rec_ai = {
+                        'angka': num_ai,
+                        'warna': col_ai or 'Merah',
+                        'menang': True if ev_ai.get('outcome') == 'menang' else (False if ev_ai.get('outcome') == 'kalah' else None),
+                    }
+                    return self._selesaikan_ronde_roulette(
+                        s,
+                        rec_ai,
+                        text,
+                        msg_id=msg_id,
+                        sender_name=sender_name,
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                        saldo_ai=ev_ai.get('saldo'),
+                        delta_ai=ev_ai.get('delta_koin'),
+                        kini=kini,
+                    )
+                return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
-                saldo_teks = _ekstrak_saldo_dari_teks(text, custom_re=s.get('regex_saldo'))
-                if saldo_teks is None:
-                    saldo_teks = saldo_ai
-                delta_teks = delta_ai if delta_ai is not None else ekstrak_delta_koin(text, outcome='menang' if cocok else 'kalah')
-                delta_est = delta_teks if delta_teks is not None else (int(round(bet_eff * odds)) if cocok else -bet_eff)
-                self._perbarui_saldo_ronde(s, saldo_teks, delta_est)
+            # 4. Proses balasan Togel / Tebak Angka (fallback AI jika regex lokal tidak mengenali)
+            if s['game'] == 'togel' and s['state'] == 'WAITING_TOGEL_RESULT':
+                ev_ai = _ambil_ai_event()
+                et_tg = ev_ai.get('event_type')
+                if et_tg == 'insufficient_balance':
+                    rekap = self._hentikan_internal(s, 'Bot teman melaporkan saldo/koin tidak cukup.', kini)
+                    s['owner_dm_pending'] = ''
+                    return {'handled': True, 'owner_dm': rekap, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if et_tg == 'cooldown':
+                    jeda_baru = max(s['delay_max'], min(45.0, float(ev_ai.get('cooldown_seconds') or 8) + 2.0))
+                    s['waiting_since'] = None
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini, jeda_override=jeda_baru)
+                    return {'handled': True, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if et_tg == 'togel_result' and ev_ai.get('togel_number'):
+                    t_s = str(ev_ai['togel_number'])
+                    rec_tg_ai = {
+                        'angka_str': t_s,
+                        'angka_int': int(t_s),
+                        'panjang_digit': len(t_s),
+                        'menang': True if ev_ai.get('outcome') == 'menang' else (False if ev_ai.get('outcome') == 'kalah' else None),
+                    }
+                    return self._selesaikan_ronde_togel(
+                        s,
+                        rec_tg_ai,
+                        text,
+                        msg_id=msg_id,
+                        sender_name=sender_name,
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                        saldo_ai=ev_ai.get('saldo'),
+                        delta_ai=ev_ai.get('delta_koin'),
+                        kini=kini,
+                    )
+                return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
-                if cocok:
-                    s['menang'] += 1
-                else:
-                    s['kalah'] += 1
-                s['ronde_selesai'] += 1
-                s['updated_at'] = kini
-
-                self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
-                owner_dm = s['owner_dm_pending']
-                s['owner_dm_pending'] = ''
-                return {
-                    'handled': True,
-                    'owner_dm': owner_dm,
-                    'active_groups': self.grup_aktif(),
-                    'game_session_active': self.ada_sesi_aktif(),
-                }
-
-            # 4. Proses balasan Blackjack
+            # 5. Proses balasan Blackjack
             if s['game'] == 'blackjack' and s['state'] in ('WAITING_BJ_DEAL', 'IN_BJ_HAND'):
                 rec_bj = _ekstrak_ronde_blackjack(text)
                 if rec_bj is None and s.get('regex_bj') is not None:
@@ -1608,7 +2069,7 @@ class GameAutoManager:
                             'dealer_upcard': int(ev_ai['dealer_upcard']),
                         }
 
-                # 4a. Ronde selesai (Menang / Blackjack / Kalah / Seri)
+                # 5a. Ronde selesai (Menang / Blackjack / Kalah / Seri)
                 if rec_bj is not None:
                     self._kunci_bot_sender_jika_kosong(s, sender_name)
                     s['cooldown_hits'] = 0
@@ -1650,7 +2111,7 @@ class GameAutoManager:
                         'game_session_active': self.ada_sesi_aktif(),
                     }
 
-                # 4b. Pesan tangan aktif (tengah ronde -> pilih /hit, /stand, atau /double)
+                # 5b. Pesan tangan aktif (tengah ronde -> pilih /hit, /stand, atau /double)
                 if hand is not None:
                     self._kunci_bot_sender_jika_kosong(s, sender_name)
                     s['cooldown_hits'] = 0
@@ -1743,10 +2204,10 @@ def _parse_angka_singkat(tok):
     return val if (val is not None and val > 0) else None
 
 
-def _parse_opsi_autoplay(teks):
+def _parse_opsi_autoplay(teks, game_hint=''):
     """Parse opsi bebas urutan tanpa wajib `key=`:
-    mendukung `dry`, `bias`, `reply`, `20x`, `100-500`, `-2rb` (SL), `+5rb` (TP),
-    `sl 2rb`, `tp 5rb`, `modal 10rb`, `bet 200`, `@BotTeman`, angka polos, dan `key=value` lama.
+    mendukung `frenzy`, `autospin`, `dry`, `bias`, `reply`, `2d`/`3d`/`4d`, `20x`, `100-500`,
+    `-2rb` (SL), `+5rb` (TP), `sl 2rb`, `tp 5rb`, `modal 10rb`, `bet 200`, `@BotTeman`, dan `key=value` lama.
     """
     kv, pos = _parse_kv_tokens(teks)
     opsi = {
@@ -1754,7 +2215,11 @@ def _parse_opsi_autoplay(teks):
         'sumber': kv.get('sumber') or '',
         'bot': kv.get('bot') or '',
         'prefix': kv.get('prefix') or '',
-        'cmd_saldo': kv.get('saldo_cmd') or kv.get('cmd_saldo') or '',
+        'cmd_spin': (kv.get('spin') or kv.get('cmd_spin') or '').lstrip('/.!#'),
+        'cmd_togel': (kv.get('togel_cmd') or kv.get('cmd_togel') or '').lstrip('/.!#'),
+        'cmd_saldo': (kv.get('saldo_cmd') or kv.get('cmd_saldo') or '').lstrip('/.!#'),
+        'togel_mode': kv.get('togel_mode') or kv.get('mode') or '',
+        'togel_arg_order': kv.get('arg_order') or kv.get('urutan') or '',
         'modal': _parse_angka_singkat(kv.get('modal') or kv.get('saldo')) if (kv.get('modal') or kv.get('saldo')) else None,
         'min_bet': _parse_angka_singkat(kv.get('min') or kv.get('bet')) if (kv.get('min') or kv.get('bet')) else None,
         'max_bet': _parse_angka_singkat(kv.get('max')) if kv.get('max') else None,
@@ -1763,9 +2228,11 @@ def _parse_opsi_autoplay(teks):
         'ronde': int(kv['ronde']) if kv.get('ronde', '').isdigit() else (int(kv['max_ronde']) if kv.get('max_ronde', '').isdigit() else None),
         'bias': True if kv.get('bias', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('bias', '').lower() in ('0', 'false', 'no', 'off') else None),
         'reply': True if kv.get('reply', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('reply', '').lower() in ('0', 'false', 'no', 'off') else None),
+        'frenzy': True if kv.get('frenzy', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('frenzy', '').lower() in ('0', 'false', 'no', 'off') else None),
+        'auto_spin_delay': float(kv['spin_delay']) if kv.get('spin_delay') else None,
         'dry': kv.get('dry', '').lower() in ('1', 'true', 'yes', 'ya', 'on'),
-        'delay_min': float(kv['delay_min']) if kv.get('delay_min') else 4.0,
-        'delay_max': float(kv['delay_max']) if kv.get('delay_max') else 9.0,
+        'delay_min': float(kv['delay_min']) if kv.get('delay_min') else None,
+        'delay_max': float(kv['delay_max']) if kv.get('delay_max') else None,
     }
 
     angka_polos = []
@@ -1799,9 +2266,28 @@ def _parse_opsi_autoplay(teks):
             opsi['reply'] = False
             i += 1
             continue
+        if low in ('frenzy', 'fast', 'cepat', 'turbo', 'instan'):
+            opsi['frenzy'] = True
+            i += 1
+            continue
+        if low in ('nofrenzy', 'normal', 'santai'):
+            opsi['frenzy'] = False
+            i += 1
+            continue
+        if low in ('autospin', 'spin20'):
+            opsi['auto_spin_delay'] = 21.0
+            i += 1
+            continue
+        if low in ('1d', '2d', '3d', '4d', '0-9', '00-99', '000-999', '0000-9999'):
+            opsi['togel_mode'] = low
+            i += 1
+            continue
 
         # Pasangan kata kunci tanpa '=' (mis. "sl 2rb", "tp 5rb", "modal 10rb", "bet 200", "bot BotTeman")
-        if low in ('sl', 'stoploss', 'tp', 'takeprofit', 'modal', 'saldo', 'bet', 'min', 'max', 'ronde', 'bot', 'grup', 'sumber', 'prefix', 'saldo_cmd') and i + 1 < len(pos):
+        if low in (
+            'sl', 'stoploss', 'tp', 'takeprofit', 'modal', 'saldo', 'bet', 'min', 'max', 'ronde',
+            'bot', 'grup', 'sumber', 'prefix', 'saldo_cmd', 'spin', 'spin_cmd', 'togel_cmd', 'mode',
+        ) and i + 1 < len(pos):
             nxt = pos[i + 1]
             if low in ('sl', 'stoploss'):
                 v = _parse_angka_singkat(nxt.lstrip('-'))
@@ -1837,6 +2323,12 @@ def _parse_opsi_autoplay(teks):
                 opsi['prefix'] = nxt
             elif low == 'saldo_cmd':
                 opsi['cmd_saldo'] = nxt.lstrip('/.!#')
+            elif low in ('spin', 'spin_cmd'):
+                opsi['cmd_spin'] = nxt.lstrip('/.!#')
+            elif low == 'togel_cmd':
+                opsi['cmd_togel'] = nxt.lstrip('/.!#')
+            elif low == 'mode':
+                opsi['togel_mode'] = nxt.lower()
             i += 2
             continue
 
@@ -1846,7 +2338,12 @@ def _parse_opsi_autoplay(teks):
             i += 1
             continue
 
-        # Rentang bet: 100-500 atau 1rb-5rb
+        # Rentang togel khusus (mis. 1-10, 1-20, 1-100 saat game_hint='togel') vs rentang bet (100-500, 1rb-5rb)
+        if game_hint == 'togel' and re.fullmatch(r'(?:0|1)\s*-\s*(?:9|10|20|50|99|100|999|9999)', tok):
+            opsi['togel_mode'] = tok.replace(' ', '')
+            i += 1
+            continue
+
         m_rng = re.fullmatch(r'([0-9]+(?:[.,][0-9]+)?(?:rb|ribu|k|jt|m)?)\s*-\s*([0-9]+(?:[.,][0-9]+)?(?:rb|ribu|k|jt|m)?)', tok, re.IGNORECASE)
         if m_rng:
             v1 = _parse_angka_singkat(m_rng.group(1))
@@ -1951,10 +2448,12 @@ def jalankan_perintah_game_lokal(
                 '🎮 *Panduan Cepat Auto-Play & Intel Grup (`/gm` atau `/game`):*\n'
                 '_(Tanpa ribet nulis `grup=`, `modal=`, atau `bot=` — semua auto-detect!)_\n\n'
                 '🚀 *Mulai Auto-Play LIVE:*\n'
-                '• `/gm rl` — langsung main *Roulette* (auto saldo, auto bot, auto bet/SL/TP)\n'
-                '• `/gm bj` — langsung main *Blackjack* (Exact Basic Strategy + kalibrasi dealer)\n'
-                '• Opsi singkat bebas urutan: `dry` (simulasi), `bias`, `reply`, `20x` (ronde), `100-500` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
-                '  _Contoh: `/gm rl 100-500 30x` · `/gm bj 200 dry` · `/gm rl bias`_\n'
+                '• `/gm rl` — *Roulette* normal (merah/hitam/ganjil/genap/dozen; tunggu lobby 20d)\n'
+                '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
+                '• `/gm bj` — *Blackjack* (Exact Basic Strategy + kalibrasi dealer)\n'
+                '• `/gm togel` (alias `/gm tebak`) — *Togel / Tebak Angka* (auto-detect 1D/2D/3D/4D/1-100; bisa tambah `2d`, `4d`, `1-10`)\n'
+                '• Opsi bebas urutan: `dry` (simulasi), `bias`, `reply`, `20x` (ronde), `100-500` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
+                '  _Contoh: `/gm frenzy 100-500 30x` · `/gm togel 2d 100 15x` · `/gm bj 200 dry`_\n'
                 '• `/gm status` — pantau ronde, saldo live, & P/L\n'
                 '• `/gm stop` atau `/stopgame` — hentikan sesi seketika\n\n'
                 '📡 *Ekstrak Info Grup Otomatis:*\n'
@@ -1963,8 +2462,8 @@ def jalankan_perintah_game_lokal(
                 '• `/gm menang [n]` (alias `/gm lb`) — leaderboard pemenang, win streak, & hasil terakhir\n'
                 '• `/gm scan` — kalibrasi format bot game teman otomatis _(AI parser: ' + ai_stat + ')_\n\n'
                 '📊 *Statistik, Saran & Utilitas:*\n'
-                '• `/gm stats [rl|bj|umum|chat]` — distribusi, streak, Markov, & uji RNG\n'
-                '• `/gm saran [rl | bj A 6 vs 6]` — saran keputusan lokal *(bisa juga `/gm bj A 6 vs 6`)*\n'
+                '• `/gm stats [rl|bj|togel|umum|chat]` — distribusi, digit posisi, streak, Markov, & uji RNG\n'
+                '• `/gm saran [rl | togel 2d | bj A 6 vs 6]` — saran keputusan lokal *(bisa juga `/gm bj A 6 vs 6`)*\n'
                 '• `/gm cari <kata>` · `/gm pola <regex>` — intip teks mentah / hitung pola kustom\n'
                 '• `/gm set [opsi|reset]` — lihat/simpan pengaturan bawaan grup ini\n'
                 '• `/gm arsip` & `/gm pilih <grup>` *(DM)* · Kirim `.txt` Export Chat WA ke DM untuk impor massal'
@@ -1980,7 +2479,6 @@ def jalankan_perintah_game_lokal(
     def _pilih_cid(target_q='', wajib_live=False):
         if is_group:
             if target_q and target_q != chat_id:
-                # Izinkan jika user menyebut nama grup ini sendiri
                 nama_kini = ''
                 for item in db.daftar_chat_tersimpan(limit=50):
                     if item['chat_id'] == chat_id:
@@ -1994,7 +2492,6 @@ def jalankan_perintah_game_lokal(
                     return chat_id, item.get('chat_name') or ''
             return chat_id, ''
 
-        # Di DM: target eksplisit -> target tersimpan (/gm pilih) -> sesi aktif -> 1 grup tunggal -> grup live paling aktif
         if target_q:
             cid_r, nm_r = db.resolusi_chat_id(target_q)
             if cid_r:
@@ -2022,19 +2519,17 @@ def jalankan_perintah_game_lokal(
             if len(live_g) == 1:
                 return live_g[0]['chat_id'], live_g[0].get('chat_name') or ''
             if len(live_g) > 1:
-                # Pilih grup live dengan pesan terbanyak otomatis jika sebelumnya sudah terkalibrasi
                 for c in live_g:
                     if hasattr(db, 'baca_pref_game') and db.baca_pref_game(c['chat_id']):
                         return c['chat_id'], c.get('chat_name') or ''
                 daftar = ', '.join(f'`{c.get("chat_name") or c["chat_id"]}`' for c in live_g[:5])
                 raise ValueError(f'Ada {len(live_g)} grup live ({daftar}). Pilih dulu pakai `/gm pilih <nama>` atau jalankan langsung di grup target.')
-            raise ValueError('Belum ada grup live terekam. Jalankan `/gm rl` atau `/gm bj` langsung di dalam grup target.')
+            raise ValueError('Belum ada grup live terekam. Jalankan `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel` langsung di dalam grup target.')
 
         grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
         if len(grup_list) == 1:
             return grup_list[0]['chat_id'], grup_list[0].get('chat_name') or ''
         if len(grup_list) > 1:
-            # Pilih arsip paling aktif pertama agar tetap praktis di DM
             return grup_list[0]['chat_id'], grup_list[0].get('chat_name') or ''
         return chat_id, ''
 
@@ -2140,7 +2635,7 @@ def jalankan_perintah_game_lokal(
                         'teks': (
                             f'⚙️ *Pengaturan Grup ({nm_t or cid_t}):* _(belum ada override manual — memakai auto-detect)_\n'
                             f'• AI Parser: `{info_provider_ai()}`\n'
-                            '• Jalankan `/gm scan` untuk kalibrasi otomatis, atau `/gm set bot NamaBot bet 100 ronde 20 saldo_cmd bal`'
+                            '• Jalankan `/gm scan` untuk kalibrasi otomatis, atau `/gm set bot NamaBot frenzy spin spin bet 100 ronde 20`'
                         ),
                     }
                 baris_p = [f'⚙️ *Pengaturan Tersimpan — {nm_t or cid_t}*']
@@ -2158,8 +2653,16 @@ def jalankan_perintah_game_lokal(
                 pref['bot_sender'] = opsi['bot']
             if opsi['prefix']:
                 pref['prefix'] = opsi['prefix']
+            if opsi['cmd_spin']:
+                pref['cmd_spin'] = opsi['cmd_spin']
+            if opsi['cmd_togel']:
+                pref['cmd_togel'] = opsi['cmd_togel']
             if opsi['cmd_saldo']:
                 pref['cmd_saldo'] = opsi['cmd_saldo']
+            if opsi['togel_mode']:
+                pref['togel_mode'] = opsi['togel_mode']
+            if opsi['togel_arg_order']:
+                pref['togel_arg_order'] = opsi['togel_arg_order']
             if opsi['modal'] is not None:
                 pref['modal_awal'] = opsi['modal']
             if opsi['min_bet'] is not None:
@@ -2172,6 +2675,8 @@ def jalankan_perintah_game_lokal(
                 pref['reply_to_bot'] = opsi['reply']
             if opsi['bias'] is not None:
                 pref['hanya_saat_bias'] = opsi['bias']
+            if opsi['frenzy'] is not None:
+                pref['frenzy'] = opsi['frenzy']
             if hasattr(db, 'simpan_pref_game'):
                 db.simpan_pref_game(cid_t, pref)
             return {'ok': True, 'teks': f'✅ Pengaturan grup *{nm_t or cid_t}* disimpan! Ketik `/gm set` untuk melihat detail.'}
@@ -2183,7 +2688,7 @@ def jalankan_perintah_game_lokal(
         sp = rest.split(None, 1) if rest else []
         jenis = sp[0].lower() if sp else 'roulette'
         arg_s = sp[1].strip() if len(sp) > 1 else ''
-        if jenis not in ('roulette', 'rolet', 'rl', 'bj', 'blackjack', 'umum', 'chat', 'aktivitas'):
+        if jenis not in ('roulette', 'rolet', 'rl', 'bj', 'blackjack', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'umum', 'chat', 'aktivitas'):
             arg_s = rest
             jenis = 'roulette'
         kv, pos = _parse_kv_tokens(arg_s)
@@ -2202,8 +2707,18 @@ def jalankan_perintah_game_lokal(
                     sampai_ts=kv.get('sampai') or '',
                 )
             else:
-                g_norm = 'blackjack' if jenis in ('bj', 'blackjack') else ('umum' if jenis == 'umum' else 'roulette')
-                cre_kal = pref.get('regex_bj', '') if g_norm == 'blackjack' else (pref.get('regex_roulette', '') if g_norm == 'roulette' else '')
+                if jenis in ('bj', 'blackjack'):
+                    g_norm = 'blackjack'
+                    cre_kal = pref.get('regex_bj', '')
+                elif jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka'):
+                    g_norm = 'togel'
+                    cre_kal = pref.get('regex_togel', '')
+                elif jenis == 'umum':
+                    g_norm = 'umum'
+                    cre_kal = ''
+                else:
+                    g_norm = 'roulette'
+                    cre_kal = pref.get('regex_roulette', '')
                 teks_st = analisis_game_arsip(
                     db,
                     cid_t,
@@ -2301,7 +2816,7 @@ def jalankan_perintah_game_lokal(
         )
         return {'ok': True, 'teks': dec['ringkasan'], 'decision': dec}
 
-    # 7. `/gm saran` (default: roulette untuk grup ini)
+    # 7. `/gm saran` (Roulette, Blackjack, atau Togel/Tebak Angka)
     if sub in ('saran', 'advise', 'cek'):
         if not rest:
             sp = ['roulette']
@@ -2309,8 +2824,7 @@ def jalankan_perintah_game_lokal(
             sp = rest.split(None, 1)
         jenis = sp[0].lower()
         arg_j = sp[1].strip() if len(sp) > 1 else ''
-        if jenis not in ('roulette', 'rolet', 'rl', 'bj', 'blackjack'):
-            # Jika langsung tulis `/gm saran A 6 vs 6` -> BJ; selainnya -> Roulette
+        if jenis not in ('roulette', 'rolet', 'rl', 'bj', 'blackjack', 'togel', 'tebak', 'tebakangka', 'tg', 'angka'):
             if re.search(r'\bvs\b', rest, re.IGNORECASE):
                 jenis = 'bj'
                 arg_j = rest
@@ -2320,7 +2834,8 @@ def jalankan_perintah_game_lokal(
         try:
             if jenis in ('bj', 'blackjack'):
                 return _jalankan_saran_bj(arg_j)
-            opsi = _parse_opsi_autoplay(arg_j)
+            is_tg = jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka')
+            opsi = _parse_opsi_autoplay(arg_j, game_hint='togel' if is_tg else 'roulette')
             target_g = opsi['grup'] or opsi['grup_kandidat']
             cid_t, _ = _pilih_cid(target_g)
             pref = db.baca_pref_game(cid_t) if hasattr(db, 'baca_pref_game') else {}
@@ -2328,24 +2843,45 @@ def jalankan_perintah_game_lokal(
             saldo_ref = opsi['modal'] or (intel['saldo_bot_kita']['saldo'] if intel.get('saldo_bot_kita') else 10000)
             mn_b = opsi['min_bet'] or _hitung_bet_otomatis(saldo_ref)
             mx_b = opsi['max_bet'] or max(500, mn_b * 5)
+            bot_eff = opsi['bot'] or str(pref.get('bot_sender') or '') or intel.get('bot_terdeteksi') or ''
+
+            if is_tg:
+                dec_t = keputusan_togel(
+                    db,
+                    cid_t,
+                    saldo=saldo_ref,
+                    min_bet=mn_b,
+                    max_bet=mx_b,
+                    pengirim=bot_eff,
+                    hanya_saat_bias=bool(opsi['bias']),
+                    mode_override=opsi['togel_mode'] or str(pref.get('togel_mode') or ''),
+                    prefix_cmd=opsi['prefix'] or str(pref.get('prefix') or ''),
+                    cmd_togel=opsi['cmd_togel'] or str(pref.get('cmd_togel') or ''),
+                    arg_order=opsi['togel_arg_order'] or str(pref.get('togel_arg_order') or ''),
+                    custom_re=_kompilasi_regex_opsional(pref.get('regex_togel')),
+                )
+                return {'ok': True, 'teks': dec_t['ringkasan'], 'decision': dec_t}
+
             dec = keputusan_roulette(
                 db,
                 cid_t,
                 saldo=saldo_ref,
                 min_bet=mn_b,
                 max_bet=mx_b,
-                pengirim=opsi['bot'] or str(pref.get('bot_sender') or '') or intel.get('bot_terdeteksi') or '',
+                pengirim=bot_eff,
                 hanya_saat_bias=bool(opsi['bias']),
+                prefix_cmd=opsi['prefix'] or str(pref.get('prefix') or '') or '/',
+                cmd_roulette=str(pref.get('cmd_roulette') or '') or 'roulette',
             )
             return {'ok': True, 'teks': dec['ringkasan'], 'decision': dec}
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 
-    # 8. Mulai Auto-Play langsung via `/gm rl ...`, `/gm bj ...`, atau `/gm start rl|bj ...`
-    if sub in ('rl', 'roulette', 'rolet', 'bj', 'blackjack', 'start', 'mulai', 'auto'):
+    # 8. Mulai Auto-Play langsung via `/gm rl`, `/gm frenzy`, `/gm bj`, `/gm togel`, atau `/gm start ...`
+    if sub in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'bj', 'blackjack', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'start', 'mulai', 'auto'):
         if sub in ('start', 'mulai', 'auto'):
             if not rest:
-                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette) atau `/gm bj` (Blackjack)!'}
+                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette), `/gm frenzy` (Roulette Frenzy), `/gm bj` (Blackjack), atau `/gm togel` (Tebak Angka)!'}
             sp = rest.split(None, 1)
             jenis = sp[0].lower()
             arg_play = sp[1].strip() if len(sp) > 1 else ''
@@ -2360,7 +2896,9 @@ def jalankan_perintah_game_lokal(
             except ValueError as e:
                 return {'ok': False, 'teks': f'⚠️ {e}'}
 
-        opsi = _parse_opsi_autoplay(arg_play)
+        g_hint = 'togel' if jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka') else 'roulette'
+        opsi = _parse_opsi_autoplay(arg_play, game_hint=g_hint)
+        frenzy_flag = True if jenis in ('frenzy', 'rlfrenzy') else opsi['frenzy']
         try:
             q_grup = opsi['grup'] or (opsi['grup_kandidat'] if not is_group else '')
             target_cid, target_name = _pilih_cid(q_grup, wajib_live=True)
@@ -2382,13 +2920,19 @@ def jalankan_perintah_game_lokal(
                 take_profit=opsi['tp'],
                 max_ronde=opsi['ronde'],
                 hanya_saat_bias=opsi['bias'],
+                frenzy=frenzy_flag,
+                auto_spin_delay=opsi['auto_spin_delay'],
                 bot_sender=opsi['bot'],
                 reply_to_bot=opsi['reply'],
                 delay_min=opsi['delay_min'],
                 delay_max=opsi['delay_max'],
                 mode='dry_run' if opsi['dry'] else 'auto',
                 prefix_cmd=opsi['prefix'],
+                cmd_spin=opsi['cmd_spin'],
+                cmd_togel=opsi['cmd_togel'],
                 cmd_saldo=opsi['cmd_saldo'],
+                togel_mode=opsi['togel_mode'],
+                togel_arg_order=opsi['togel_arg_order'],
                 bot_phone=bot_phone,
                 bot_lid=bot_lid,
             )
