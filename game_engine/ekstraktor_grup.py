@@ -82,7 +82,9 @@ _POLA_BARIS_IKLAN_POOL = re.compile(
 
 _POLA_NON_GAME_WIN = re.compile(
     r'\b(?:daily|harian|bonus\s+login|absen|check[\s-]?in|work|kerja|gaji|transfer|kirim\s+koin|'
-    r'giveaway|donasi|sedekah|top\s*up|topup|claim|klaim\s+bonus|registrasi|daftar\s+akun)\b',
+    r'giveaway|donasi|sedekah|top\s*up|topup|claim|klaim\s+bonus|registrasi|daftar\s+akun|'
+    r'level\s*up|naik\s+level|quest|misi|achievement|shop|toko|membeli|terjual|mancing|fishing|'
+    r'mining|tambang|berburu|hunting|rob|rampok|mencuri|steal|bank|deposit|withdraw)\b',
     re.IGNORECASE,
 )
 
@@ -501,11 +503,29 @@ def _atribusi_pemain(
     return ''
 
 
-def _ekstrak_baris_multiplayer(teks, peta_id, *, bot_phone='', bot_lid='', bot_sender_low=''):
-    """Ekstrak hasil per-pemain dari pesan multiplayer (mis. hasil spin Roulette/Togel dengan daftar banyak pemain)."""
+_POLA_NAMA_BARIS_MP = re.compile(
+    r'^(?:[•·\-*>]\s*|\d+[.)]\s*|(?:✅|❌|🏆|🎉|💀|🔴|⚫|🟢|🃏|🎯|👤)\s*){0,2}'
+    r'([A-Za-z0-9_.-][A-Za-z0-9_ .\-]{0,30}?)'
+    r'(?=\s*(?:[:=\-|(]|\b(?:menang|win|won|kalah|lose|lost|seri|draw|push|jackpot|zonk|bust)\b|[+\-]\s*(?:rp\.?\s*|\$\s*)?\d))',
+    re.IGNORECASE,
+)
+
+
+def _ekstrak_baris_multiplayer(teks, peta_id, *, nama_dikenal=None, bot_phone='', bot_lid='', bot_sender_low=''):
+    """Ekstrak hasil per-pemain dari pesan multiplayer (mendukung @mention maupun nama polos member grup)."""
     s = _bersihkan_format_wa(teks or '').strip()
     if not s or '\n' not in s:
         return []
+
+    peta_nama_low = {}
+    for v in (peta_id or {}).values():
+        vs = str(v or '').strip()
+        if vs and len(vs) >= 1:
+            peta_nama_low[vs.lower()] = vs
+    for v in (nama_dikenal or ()):
+        vs = str(v or '').strip()
+        if vs and len(vs) >= 1:
+            peta_nama_low[vs.lower()] = vs
 
     entri = []
     pemain_terlihat = set()
@@ -513,19 +533,26 @@ def _ekstrak_baris_multiplayer(teks, peta_id, *, bot_phone='', bot_lid='', bot_s
         b = baris.strip()
         if not b or _POLA_BARIS_IKLAN_POOL.search(b):
             continue
+
+        nm = ''
         m_at = _POLA_MENTION_INLINE.search(b)
-        if not m_at:
-            continue
-        tok = m_at.group(1).strip()
-        if not tok or tok.lower() in ('all', 'everyone', 'here', 'bot'):
-            continue
-        nm = _resolusi_nama_pemain(tok, peta_id, bot_phone=bot_phone, bot_lid=bot_lid)
+        if m_at:
+            tok = m_at.group(1).strip()
+            if tok and tok.lower() not in ('all', 'everyone', 'here', 'bot'):
+                nm = _resolusi_nama_pemain(tok, peta_id, bot_phone=bot_phone, bot_lid=bot_lid)
+        elif peta_nama_low:
+            m_nm = _POLA_NAMA_BARIS_MP.match(b)
+            if m_nm:
+                kand = m_nm.group(1).strip()
+                if kand.lower() in peta_nama_low:
+                    nm = peta_nama_low[kand.lower()]
+
         if not nm or (bot_sender_low and bot_sender_low in nm.lower()):
             continue
 
         # Cek apakah baris ini punya sinyal menang/kalah/seri atau delta eksplisit
         b_low = b.lower()
-        ada_w = bool(re.search(r'(?:\b(?:menang|win|won|jackpot|profit|untung)\b|✅|🏆|🎉|\+\s*(?:rp\.?\s*|\$\s*)?\d)', b_low))
+        ada_w = bool(re.search(r'(?:\b(?:menang|win|won|jackpot|profit|untung)\b|✅|🏆|🎉|\+(?:rp\.?\s*|\$\s*)?(?!62\d{7,}\b)[1-9]\d*)', b_low))
         ada_l = bool(re.search(r'(?:\b(?:kalah|lose|lost|rugi|hangus|zonk|bust)\b|❌|💀)', b_low))
         ada_d = bool(re.search(r'\b(?:seri|draw|push|tie)\b', b_low))
         out_b = ''
@@ -563,18 +590,21 @@ def ekstrak_intel_grup(
     bot_sender='',
     bot_phone='',
     bot_lid='',
-    batas=20000,
+    batas=50000,
     izinkan_ai_fallback=True,
 ):
-    """Ekstrak seluruh informasi game grup: bot terdeteksi, prefix, saldo pemain, leaderboard, & pemenang terakhir."""
+    """Ekstrak seluruh informasi game grup: bot terdeteksi, prefix, saldo terakhir, rekor saldo (ATH), & pemenang."""
     pesan = db.ambil_pesan_arsip(chat_id, batas=batas, urut='asc')
     peta_id = db.ambil_peta_identitas_chat(chat_id) if hasattr(db, 'ambil_peta_identitas_chat') else {}
     pref = db.baca_pref_game(chat_id) if hasattr(db, 'baca_pref_game') else {}
 
+    nama_member_dikenal = set(str(v).strip() for v in peta_id.values() if str(v or '').strip())
     # Perkaya peta identitas dari pesan yang dibaca
     for m in pesan:
         sn = str(m.get('sender_name') or '').strip()
         sj = str(m.get('sender_jid') or '').strip()
+        if sn:
+            nama_member_dikenal.add(sn)
         if sn and sj:
             base = sj.split('@')[0].split(':')[0]
             dig = _normalisasi_digit(base)
@@ -586,6 +616,8 @@ def ekstrak_intel_grup(
     bot_info = deteksi_bot_game_dari_pesan(pesan)
     bot_efektif = str(bot_sender or '').strip() or str(pref.get('bot_sender') or '').strip() or bot_info['sender_name']
     bot_low = bot_efektif.lower()
+    if bot_efektif:
+        nama_member_dikenal.discard(bot_efektif)
     prefix_info = deteksi_prefix_game(pesan)
     for k_pref in ('prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_togel', 'cmd_saldo'):
         if pref.get(k_pref):
@@ -615,7 +647,22 @@ def ekstrak_intel_grup(
     bot_l_norm = str(bot_lid or '').strip().split('@')[0].split(':')[0]
 
     saldo_per_pemain = {}
+    rekor_saldo_per_pemain = {}  # All-Time High (ATH) saldo tertinggi sepanjang arsip per member
     saldo_bot_kita = None
+
+    def _catat_saldo_pemain(nm_s, val_s, ts_str, sumber_str):
+        nonlocal saldo_bot_kita
+        if not nm_s or val_s is None:
+            return
+        v_int = max(0, int(val_s))
+        entri_s = {'saldo': v_int, 'ts': ts_str, 'sumber': sumber_str}
+        saldo_per_pemain[nm_s] = entri_s
+        if nm_s == 'BotKita':
+            saldo_bot_kita = entri_s
+        prev_ath = rekor_saldo_per_pemain.get(nm_s)
+        if prev_ath is None or v_int > prev_ath['saldo']:
+            rekor_saldo_per_pemain[nm_s] = {'saldo': v_int, 'ts': ts_str, 'sumber': sumber_str}
+
     pemain_stats = defaultdict(
         lambda: {
             'ronde': 0,
@@ -748,6 +795,7 @@ def ekstrak_intel_grup(
         baris_mp = _ekstrak_baris_multiplayer(
             teks,
             peta_id,
+            nama_dikenal=nama_member_dikenal,
             bot_phone=bot_phone,
             bot_lid=bot_lid,
             bot_sender_low=bot_low,
@@ -768,10 +816,7 @@ def ekstrak_intel_grup(
                 det_mp = ''
             for item_mp in baris_mp:
                 if item_mp['saldo'] is not None:
-                    entri_s = {'saldo': int(item_mp['saldo']), 'ts': ts, 'sumber': g_mp}
-                    saldo_per_pemain[item_mp['pemain']] = entri_s
-                    if item_mp['pemain'] == 'BotKita':
-                        saldo_bot_kita = entri_s
+                    _catat_saldo_pemain(item_mp['pemain'], item_mp['saldo'], ts, g_mp)
                 if item_mp['outcome']:
                     _catat_hasil_pemain(
                         item_mp['pemain'],
@@ -889,12 +934,9 @@ def ekstrak_intel_grup(
                         outcome = 'menang' if wl_umum else 'kalah'
                         pemain_eks = pemain_tar
 
-        # Simpan pembaruan saldo terbaru jika ditemukan dan pemainnya teridentifikasi jelas
+        # Simpan pembaruan saldo terbaru & rekor tertinggi (ATH) jika pemain teridentifikasi jelas
         if saldo_val is not None and pemain_eks:
-            entri_s = {'saldo': int(saldo_val), 'ts': ts, 'sumber': game_jenis or 'Cek Saldo'}
-            saldo_per_pemain[pemain_eks] = entri_s
-            if pemain_eks == 'BotKita':
-                saldo_bot_kita = entri_s
+            _catat_saldo_pemain(pemain_eks, saldo_val, ts, game_jenis or 'Cek Saldo')
 
         # Catat statistik pemenang/kalah & riwayat (HANYA jika pemain teridentifikasi atau game utama jelas)
         if game_jenis and outcome:
@@ -912,10 +954,7 @@ def ekstrak_intel_grup(
                 bot_efektif = ai_res['bot_sender']
             for item in ai_res.get('saldo_pemain') or []:
                 nm_s = _resolusi_nama_pemain(item['nama'], peta_id, bot_phone=bot_phone, bot_lid=bot_lid) or item['nama']
-                entri_s = {'saldo': int(item['saldo']), 'ts': str(pesan[-1].get('ts') or ''), 'sumber': f'AI ({sumber_ai})'}
-                saldo_per_pemain[nm_s] = entri_s
-                if nm_s == 'BotKita':
-                    saldo_bot_kita = entri_s
+                _catat_saldo_pemain(nm_s, item['saldo'], str(pesan[-1].get('ts') or ''), f'AI ({sumber_ai})')
             for ev in ai_res.get('hasil_terakhir') or []:
                 nm_p = _resolusi_nama_pemain(ev['pemain'], peta_id, bot_phone=bot_phone, bot_lid=bot_lid) or ev['pemain']
                 _catat_hasil_pemain(
@@ -928,19 +967,35 @@ def ekstrak_intel_grup(
                     str(pesan[-1].get('ts') or ''),
                 )
 
-    # Susun leaderboard terurut (terbanyak menang, lalu net koin, lalu total ronde)
+    # Susun leaderboard pemenang terurut (terbanyak menang, lalu net koin, lalu total ronde)
     leaderboard = []
     for nm, st in pemain_stats.items():
         decided = st['menang'] + st['kalah']
         wr = (st['menang'] / decided * 100.0) if decided > 0 else 0.0
         sal_p = saldo_per_pemain.get(nm, {}).get('saldo')
+        rekor_p = rekor_saldo_per_pemain.get(nm, {}).get('saldo')
         leaderboard.append({
             'nama': nm,
             **st,
             'wr': wr,
             'saldo': sal_p,
+            'rekor_saldo': rekor_p,
         })
     leaderboard.sort(key=lambda x: (-x['menang'], -x['net_koin'], -x['ronde'], x['nama'].lower()))
+
+    # Susun Top Rekor Saldo Tertinggi (All-Time High) semua member di grup
+    top_rekor_saldo = []
+    for nm, ath in rekor_saldo_per_pemain.items():
+        kini_info = saldo_per_pemain.get(nm) or ath
+        top_rekor_saldo.append({
+            'nama': nm,
+            'rekor_saldo': int(ath['saldo']),
+            'rekor_ts': ath.get('ts') or '',
+            'rekor_sumber': ath.get('sumber') or 'Cek Saldo',
+            'saldo_terakhir': int(kini_info['saldo']),
+            'terakhir_ts': kini_info.get('ts') or '',
+        })
+    top_rekor_saldo.sort(key=lambda x: (-x['rekor_saldo'], -x['saldo_terakhir'], x['nama'].lower()))
 
     big_wins.sort(key=lambda x: (-x['delta'], x['ts']))
 
@@ -951,6 +1006,8 @@ def ekstrak_intel_grup(
         'prefix_info': prefix_info,
         'pref': pref,
         'saldo_per_pemain': saldo_per_pemain,
+        'rekor_saldo_per_pemain': rekor_saldo_per_pemain,
+        'top_rekor_saldo': top_rekor_saldo,
         'saldo_bot_kita': saldo_bot_kita,
         'leaderboard': leaderboard,
         'riwayat_terbaru': riwayat[-20:],
@@ -971,8 +1028,9 @@ def _fmt_waktu_singkat(ts):
 
 
 def format_saldo_grup(intel, label_chat, filter_nama=''):
-    """Format laporan `/game saldo [nama]` dari ekstraksi chat grup."""
+    """Format laporan `/gm saldo [nama]` (saldo terakhir + rekor tertinggi per member)."""
     semua = intel.get('saldo_per_pemain') or {}
+    rekor_map = intel.get('rekor_saldo_per_pemain') or {}
     if not semua:
         bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
         return (
@@ -997,12 +1055,51 @@ def format_saldo_grup(intel, label_chat, filter_nama=''):
     ]
     for nm, info in items[:15]:
         ikon = '🤖 ' if nm == 'BotKita' else '• '
-        baris.append(f'{ikon}*{nm}*: {info["saldo"]:,} _({_fmt_waktu_singkat(info["ts"])} · {info["sumber"]})_')
+        ath = rekor_map.get(nm)
+        ath_s = f' · Rekor: *{ath["saldo"]:,}*' if (ath and ath['saldo'] > info['saldo']) else ''
+        baris.append(f'{ikon}*{nm}*: {info["saldo"]:,}{ath_s} _({_fmt_waktu_singkat(info["ts"])} · {info["sumber"]})_')
+    baris.append('')
+    baris.append('_Lihat papan puncak sepanjang masa: ketik `/gm rekor`_')
+    return '\n'.join(baris)
+
+
+def format_rekor_saldo_grup(intel, label_chat, limit=15, filter_nama=''):
+    """Format laporan `/gm rekor [n|nama]` — Top Rekor Saldo Tertinggi (ATH) semua member grup."""
+    daftar = list(intel.get('top_rekor_saldo') or [])
+    if not daftar:
+        bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
+        return (
+            f'👑 *Top Rekor Saldo Tertinggi (ATH) — {label_chat}*\n'
+            f'Belum ada catatan saldo member dari {intel.get("total_pesan", 0):,} pesan (bot: {bot_nm}).'
+        )
+
+    q = str(filter_nama or '').strip().lower()
+    if q:
+        daftar = [x for x in daftar if q in x['nama'].lower()]
+        if not daftar:
+            return f'ℹ️ Tidak ditemukan rekor saldo untuk pemain "{filter_nama}" di {label_chat}.'
+
+    n_tampil = max(1, min(30, int(limit or 15)))
+    medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+    baris = [
+        f'👑 *Top Rekor Saldo Tertinggi (ATH) — {label_chat}*',
+        f'_Sepanjang arsip ({intel.get("total_pesan", 0):,} pesan · {len(daftar)} member tercatat · Bot: {intel.get("bot_terdeteksi") or "otomatis"})_',
+        '',
+    ]
+    for idx, item in enumerate(daftar[:n_tampil], 1):
+        prefix_rank = medali.get(idx, f'{idx}.')
+        nm = item['nama']
+        ath = item['rekor_saldo']
+        kini = item['saldo_terakhir']
+        status_kini = '🔥 _ATH aktif_' if (kini == ath and ath > 0) else f'Kini: {kini:,}'
+        baris.append(
+            f'{prefix_rank} *{nm}* — *{ath:,}* _({_fmt_waktu_singkat(item["rekor_ts"])} · {item["rekor_sumber"]})_ | {status_kini}'
+        )
     return '\n'.join(baris)
 
 
 def format_pemenang_grup(intel, label_chat, limit=10):
-    """Format laporan `/game menang [n]` (leaderboard pemenang + hasil terbaru + big win)."""
+    """Format laporan `/gm menang [n]` (leaderboard pemenang + hasil terbaru + big win)."""
     lb = intel.get('leaderboard') or []
     riw = intel.get('riwayat_terbaru') or []
     if not lb and not riw:
@@ -1055,7 +1152,7 @@ def format_pemenang_grup(intel, label_chat, limit=10):
 
 
 def format_info_grup(intel, label_chat):
-    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, top pemenang, & 5 hasil terbaru)."""
+    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, rekor ATH, top pemenang, & 5 hasil terbaru)."""
     bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
     pref = intel.get('prefix_info', {})
     p_sym = pref.get('prefix', '/')
@@ -1085,6 +1182,15 @@ def format_info_grup(intel, label_chat):
         for nm, info in top_sal:
             baris.append(f'• {nm}: *{info["saldo"]:,}* _({_fmt_waktu_singkat(info["ts"])})_')
 
+    top_ath = intel.get('top_rekor_saldo') or []
+    if top_ath:
+        medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+        baris.append('')
+        baris.append('👑 *Top Rekor Saldo (ATH):*')
+        for idx, item in enumerate(top_ath[:5], 1):
+            rk = medali.get(idx, f'{idx}.')
+            baris.append(f'{rk} *{item["nama"]}*: *{item["rekor_saldo"]:,}* _({_fmt_waktu_singkat(item["rekor_ts"])})_')
+
     lb = intel.get('leaderboard') or []
     if lb:
         baris.append('')
@@ -1108,7 +1214,7 @@ def format_info_grup(intel, label_chat):
         baris.append('_Belum ada ronde game atau info saldo yang terekam di grup ini._')
     else:
         baris.append('')
-        baris.append('_Siap main otomatis? Ketik `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel`._')
+        baris.append('_Ketik `/gm rekor` (ATH semua member) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel`._')
 
     return '\n'.join(baris)
 

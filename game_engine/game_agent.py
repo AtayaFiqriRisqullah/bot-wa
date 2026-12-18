@@ -36,6 +36,7 @@ from game_engine.ekstraktor_grup import (
     ekstrak_saldo_teks,
     format_info_grup,
     format_pemenang_grup,
+    format_rekor_saldo_grup,
     format_saldo_grup,
     kalibrasi_grup,
     parse_nominal_koin,
@@ -2457,8 +2458,9 @@ def jalankan_perintah_game_lokal(
                 '• `/gm status` — pantau ronde, saldo live, & P/L\n'
                 '• `/gm stop` atau `/stopgame` — hentikan sesi seketika\n\n'
                 '📡 *Ekstrak Info Grup Otomatis:*\n'
-                '• `/gm info` — ringkasan bot game, saldo pemain, top pemenang, & 5 hasil terakhir\n'
-                '• `/gm saldo [nama]` — cek sisa saldo semua pemain & bot kita di grup\n'
+                '• `/gm info` — ringkasan bot game, saldo terakhir, rekor ATH, top pemenang, & 5 hasil terakhir\n'
+                '• `/gm saldo [nama]` — cek sisa saldo semua member & bot kita di grup\n'
+                '• `/gm rekor [n|nama]` (alias `/gm ath`, `/gm puncak`) — *Top Rekor Saldo Tertinggi (ATH)* semua member\n'
                 '• `/gm menang [n]` (alias `/gm lb`) — leaderboard pemenang, win streak, & hasil terakhir\n'
                 '• `/gm scan` — kalibrasi format bot game teman otomatis _(AI parser: ' + ai_stat + ')_\n\n'
                 '📊 *Statistik, Saran & Utilitas:*\n'
@@ -2597,6 +2599,35 @@ def jalankan_perintah_game_lokal(
                 bot_lid=bot_lid,
             )
             return {'ok': True, 'teks': format_saldo_grup(intel, nm_t or cid_t, filter_nama=filter_nm)}
+        except ValueError as e:
+            return {'ok': False, 'teks': f'⚠️ {e}'}
+
+    if sub in ('rekor', 'ath', 'puncak', 'topsaldo', 'rekorsaldo', 'rekor_saldo', 'terkaya', 'rich', 'sultan'):
+        kv, pos = _parse_kv_tokens(rest)
+        target_g = kv.get('grup') or kv.get('chat') or ''
+        limit_n = int(kv.get('n') or kv.get('limit') or 15)
+        filter_nm = kv.get('nama') or kv.get('pemain') or ''
+        if pos:
+            if pos[0].isdigit():
+                limit_n = int(pos[0])
+                if len(pos) > 1 and not filter_nm:
+                    filter_nm = ' '.join(pos[1:]).strip()
+            elif not filter_nm:
+                filter_nm = ' '.join(pos).strip()
+        try:
+            cid_t, nm_t = _pilih_cid(target_g)
+            intel = ekstrak_intel_grup(
+                db,
+                cid_t,
+                bot_sender=kv.get('bot') or '',
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                batas=50000,
+            )
+            return {
+                'ok': True,
+                'teks': format_rekor_saldo_grup(intel, nm_t or cid_t, limit=limit_n, filter_nama=filter_nm),
+            }
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 

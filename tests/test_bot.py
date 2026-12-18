@@ -2002,6 +2002,58 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(mgr._sesi[cid_tg]['saldo'], 17000)
             mgr.hentikan_sesi(cid_tg)
 
+            # 6. Top Rekor Saldo (ATH) + plain-name multiplayer + anti phone/XP win false positive
+            self.assertIsNone(statistik_chat._deteksi_menang_kalah_umum('Hubungi +628123456789'))
+            self.assertIsNone(statistik_chat._deteksi_menang_kalah_umum('Kamu mendapat +50 XP!'))
+            self.assertFalse(statistik_chat._deteksi_menang_kalah_umum('Tidak ada yang menang!'))
+
+            cid_ath = 'grup_ath@g.us'
+            db.rekam_pesan_batch(
+                cid_ath,
+                [
+                    {'msg_id': 'a1', 'sender_jid': '111@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/roulette 1000 merah', 'ts': '2026-12-18T13:00:00+07:00'},
+                    {'msg_id': 'a2', 'sender_jid': '222@s.whatsapp.net', 'sender_name': 'Budi', 'text': '/roulette 500 hitam', 'ts': '2026-12-18T13:00:02+07:00'},
+                    # Format multiplayer nama polos (tanpa @mention): Andi puncak 40.000, Budi 12.000
+                    {
+                        'msg_id': 'a3',
+                        'sender_jid': 'bot@s.whatsapp.net',
+                        'sender_name': 'Sunday',
+                        'text': '🎡 ROULETTE\nHasil: 🔴 7 (Merah)\n• Andi: menang +1.000 (Saldo: 40.000)\n• Budi: kalah -500 (Saldo: 12.000)',
+                        'ts': '2026-12-18T13:00:10+07:00',
+                    },
+                    # Kemudian Andi rungkad turun ke 2.500, sedangkan Budi naik ke 18.000
+                    {'msg_id': 'a4', 'sender_jid': '111@s.whatsapp.net', 'sender_name': 'Andi', 'text': '/saldo', 'ts': '2026-12-18T14:00:00+07:00'},
+                    {'msg_id': 'a5', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'Sunday', 'text': '💰 Saldo kamu sekarang: 2.500 koin', 'ts': '2026-12-18T14:00:01+07:00'},
+                    {'msg_id': 'a6', 'sender_jid': '222@s.whatsapp.net', 'sender_name': 'Budi', 'text': '/saldo', 'ts': '2026-12-18T14:05:00+07:00'},
+                    {'msg_id': 'a7', 'sender_jid': 'bot@s.whatsapp.net', 'sender_name': 'Sunday', 'text': '💰 Saldo kamu sekarang: 18.000 koin', 'ts': '2026-12-18T14:05:01+07:00'},
+                ],
+                chat_name='Grup ATH',
+            )
+            r_ath = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_ath, is_group=True, is_owner=True, teks='/gm rekor')
+            )
+            self.assertTrue(r_ath['ok'])
+            self.assertIn('Top Rekor Saldo Tertinggi (ATH)', r_ath['teks'])
+            # Andi tetap #1 ATH (40,000) meski saldo terkininya turun ke 2,500; Budi #2 (18,000, ATH aktif)
+            self.assertIn('🥇 *Andi* — *40,000*', r_ath['teks'])
+            self.assertIn('Kini: 2,500', r_ath['teks'])
+            self.assertIn('🥈 *Budi* — *18,000*', r_ath['teks'])
+            self.assertIn('ATH aktif', r_ath['teks'])
+
+            r_sal_ath = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_ath, is_group=True, is_owner=True, teks='/gm saldo andi')
+            )
+            self.assertTrue(r_sal_ath['ok'])
+            self.assertIn('2,500', r_sal_ath['teks'])
+            self.assertIn('Rekor: *40,000*', r_sal_ath['teks'])
+
+            r_info_ath = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid_ath, is_group=True, is_owner=True, teks='/gm info')
+            )
+            self.assertTrue(r_info_ath['ok'])
+            self.assertIn('Top Rekor Saldo (ATH)', r_info_ath['teks'])
+            self.assertIn('40,000', r_info_ath['teks'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

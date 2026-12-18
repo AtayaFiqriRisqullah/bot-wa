@@ -188,11 +188,17 @@ def _ekstrak_skor_bj(teks_bersih, pola_label):
 
 # --- Pola Menang / Kalah Umum ---
 _POLA_MENANG_UMUM = re.compile(
-    r'(?:\b(?:kamu|anda|player|you)\s+(?:menang|win|won)\b|(?:hasil|result|status)\s*[:=\-]?\s*(?:menang|win|won|jackpot)\b|\+\s*(?:rp|🪙|💰|\$)?\s*[1-9]\d*)',
+    r'(?:\b(?:kamu|anda|player|you)\s+(?:menang|win|won)\b'
+    r'|(?:hasil|result|status)\s*[:=\-]?\s*(?:menang|win|won|jackpot)\b'
+    r'|(?:🎉|🏆|✅)\s*(?:kamu\s+|anda\s+|you\s+)?(?:menang|win|won|jackpot)\b'
+    r'|(?<![0-9A-Za-z:@])\+(?:rp\.?[ \t]*|🪙[ \t]*|💰[ \t]*|\$[ \t]*)?(?!62\d{7,}\b)[1-9][0-9.,]{0,11}\b(?!\s*(?:xp|exp|lvl|level|hp|mp|atk|def|detik|dtk|menit|mnt|jam|hari|s\b|%|x\b|orang)))',
     re.IGNORECASE,
 )
 _POLA_KALAH_UMUM = re.compile(
-    r'(?:\b(?:kamu|anda|player|you)\s+(?:kalah|lose|lost|rungkad)\b|(?:hasil|result|status)\s*[:=\-]?\s*(?:kalah|lose|lost)\b)',
+    r'(?:\b(?:kamu|anda|player|you)\s+(?:kalah|lose|lost|rungkad|zonk|bust(?:ed)?)\b'
+    r'|(?:hasil|result|status)\s*[:=\-]?\s*(?:kalah|lose|lost|zonk|rungkad)\b'
+    r'|(?:💀|❌|💥)\s*(?:kamu\s+|anda\s+|you\s+)?(?:kalah|lose|lost|zonk|rungkad|bust(?:ed)?)\b'
+    r'|\b(?:tidak\s+ada\s+(?:yang\s+)?menang|semua\s+(?:pemain\s+)?kalah|no\s+winners?)\b)',
     re.IGNORECASE,
 )
 
