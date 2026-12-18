@@ -2327,6 +2327,47 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(mgr._sesi[cid]['saldo'], 1090)
             mgr.hentikan_sesi(cid)
 
+            # 4. Uji Top WR Tertinggi: Ataya (6 ronde, WR 33.3%) vs Puffy (1 ronde menang, WR 100%)
+            # Karena Ataya punya >= 5 ronde, default `/gm wr` memakai syarat min 5 ronde agar Puffy (1/1) tidak menang mudah!
+            db.rekam_pesan_batch(
+                cid,
+                [
+                    {
+                        'msg_id': 'wr_puffy_1',
+                        'sender_jid': 'sun@s.whatsapp.net',
+                        'sender_name': 'Sunday',
+                        'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🔴 *14 MERAH*\n\n@Puffy: merah ✅\n   +200  •  Saldo: *10.928*',
+                        'ts': '2026-12-18T20:20:00+07:00',
+                    },
+                ],
+                chat_name='olduj',
+            )
+            r_wr = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm wr')
+            )
+            self.assertTrue(r_wr['ok'])
+            self.assertIn('Top Winrate (WR) Tertinggi', r_wr['teks'])
+            self.assertIn('Syarat min 5 ronde', r_wr['teks'])
+            self.assertIn('🥇 *Ataya* — *33.3%*', r_wr['teks'])
+            self.assertNotIn('Puffy', r_wr['teks'])
+
+            # Dengan `/gm wr min=1`, Puffy (100.0%) tampil di #1
+            r_wr_all = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm wr min=1')
+            )
+            self.assertTrue(r_wr_all['ok'])
+            self.assertIn('🥇 *Puffy* — *100.0%*', r_wr_all['teks'])
+
+            # Pastikan `/gm info` & `/gm menang` juga menampilkan bagian WR Tertinggi
+            r_info_s = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm info')
+            )
+            self.assertIn('WR Tertinggi', r_info_s['teks'])
+            r_menang_s = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm menang')
+            )
+            self.assertIn('WR Tertinggi', r_menang_s['teks'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

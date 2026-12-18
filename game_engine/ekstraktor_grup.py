@@ -1389,6 +1389,17 @@ def ekstrak_intel_grup(
         })
     leaderboard.sort(key=lambda x: (-x['menang'], -x['net_koin'], -x['ronde'], x['nama'].lower()))
 
+    # Susun Top Winrate (WR) Tertinggi: prioritaskan pemain dengan >= 5 ronde penentuan (menang+kalah)
+    # agar pemain yang baru main 1x menang (100%) tidak mendominasi pemain aktif; fallback >= 1 ronde jika belum ada.
+    kandidat_wr_5 = [p for p in leaderboard if (p['menang'] + p['kalah']) >= 5]
+    if kandidat_wr_5:
+        min_ronde_wr = 5
+        top_wr = list(kandidat_wr_5)
+    else:
+        min_ronde_wr = 1
+        top_wr = [p for p in leaderboard if (p['menang'] + p['kalah']) >= 1]
+    top_wr.sort(key=lambda x: (-x['wr'], -x['menang'], -(x['menang'] + x['kalah']), -x['net_koin'], x['nama'].lower()))
+
     # Susun Top Rekor Saldo Tertinggi (All-Time High) semua member di grup
     top_rekor_saldo = []
     for nm, ath in rekor_saldo_per_pemain.items():
@@ -1417,6 +1428,8 @@ def ekstrak_intel_grup(
         'top_rekor_saldo': top_rekor_saldo,
         'saldo_bot_kita': saldo_bot_kita,
         'leaderboard': leaderboard,
+        'top_wr': top_wr,
+        'min_ronde_wr': min_ronde_wr,
         'riwayat_terbaru': riwayat[-20:],
         'kemenangan_terbesar': big_wins[:5],
         'total_ronde_roulette': tot_rl,
@@ -1510,6 +1523,58 @@ def format_rekor_saldo_grup(intel, label_chat, limit=15, filter_nama=''):
     return '\n'.join(baris)
 
 
+def format_wr_grup(intel, label_chat, limit=15, filter_nama='', min_ronde=None):
+    """Format laporan `/gm wr [n|nama]` — Top Winrate (WR) Tertinggi member grup."""
+    lb = list(intel.get('leaderboard') or [])
+    q = str(filter_nama or '').strip().lower()
+    if min_ronde is not None:
+        min_r = max(1, int(min_ronde))
+        daftar = [p for p in lb if (p['menang'] + p['kalah']) >= min_r]
+        daftar.sort(key=lambda x: (-x['wr'], -x['menang'], -(x['menang'] + x['kalah']), -x['net_koin'], x['nama'].lower()))
+    elif q:
+        # Saat mencari nama spesifik, tampilkan meski baru main < 5 ronde
+        min_r = 1
+        daftar = [p for p in lb if (p['menang'] + p['kalah']) >= 1 and q in p['nama'].lower()]
+        daftar.sort(key=lambda x: (-x['wr'], -x['menang'], -(x['menang'] + x['kalah']), -x['net_koin'], x['nama'].lower()))
+    else:
+        min_r = int(intel.get('min_ronde_wr') or 1)
+        daftar = list(intel.get('top_wr') or [])
+
+    if q and min_ronde is not None:
+        daftar = [p for p in daftar if q in p['nama'].lower()]
+
+    if not daftar:
+        if q:
+            return f'ℹ️ Tidak ditemukan data Winrate untuk pemain "{filter_nama}" di {label_chat}.'
+        return (
+            f'🎯 *Top Winrate (WR) Tertinggi — {label_chat}*\n'
+            f'Belum ada catatan ronde menang/kalah yang memenuhi syarat (min {min_r} ronde) '
+            f'dari {intel.get("total_pesan", 0):,} pesan.'
+        )
+
+    n_tampil = max(1, min(30, int(limit or 15)))
+    medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+    syarat_s = f' · Syarat min {min_r} ronde' if min_r > 1 else ''
+    baris = [
+        f'🎯 *Top Winrate (WR) Tertinggi — {label_chat}*',
+        f'_Ronde terdeteksi: {_ringkas_hitungan_ronde(intel)}{syarat_s}_',
+        '',
+    ]
+    for idx, p in enumerate(daftar[:n_tampil], 1):
+        rk = medali.get(idx, f'{idx}.')
+        net_s = f' | Net {p["net_koin"]:+,}' if p['net_koin'] != 0 else ''
+        st_s = f' | Best 🔥{p["max_win_streak"]}x' if p.get('max_win_streak', 0) >= 2 else ''
+        baris.append(
+            f'{rk} *{p["nama"]}* — *{p["wr"]:.1f}%* (W:{p["menang"]} L:{p["kalah"]}'
+            + (f' D:{p["seri"]}' if p['seri'] else '')
+            + f'{net_s}{st_s})'
+        )
+    if min_r > 1 and not q:
+        baris.append('')
+        baris.append('_Ingin lihat semua termasuk yang <5 ronde? Ketik `/gm wr min=1`_')
+    return '\n'.join(baris)
+
+
 def _ringkas_hitungan_ronde(intel):
     bag = [
         f'Roulette {intel.get("total_ronde_roulette", 0):,}',
@@ -1529,7 +1594,7 @@ def _ringkas_hitungan_ronde(intel):
 
 
 def format_pemenang_grup(intel, label_chat, limit=10):
-    """Format laporan `/gm menang [n]` (leaderboard pemenang + hasil terbaru + big win)."""
+    """Format laporan `/gm menang [n]` (leaderboard pemenang + WR tertinggi + hasil terbaru + big win)."""
     lb = intel.get('leaderboard') or []
     riw = intel.get('riwayat_terbaru') or []
     if not lb and not riw:
@@ -1555,6 +1620,18 @@ def format_pemenang_grup(intel, label_chat, limit=10):
                 + f' (WR {p["wr"]:.1f}%{net_s}{sal_s}{st_s})'
             )
 
+    top_wr = intel.get('top_wr') or []
+    if top_wr:
+        min_r = int(intel.get('min_ronde_wr') or 1)
+        min_lbl = f' *(min {min_r} ronde)*' if min_r > 1 else ''
+        medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+        baris.append('')
+        baris.append(f'🎯 *WR Tertinggi{min_lbl}:*')
+        for idx, p in enumerate(top_wr[:5], 1):
+            rk = medali.get(idx, f'{idx}.')
+            net_s = f' | Net {p["net_koin"]:+,}' if p['net_koin'] != 0 else ''
+            baris.append(f'{rk} *{p["nama"]}* — *{p["wr"]:.1f}%* (W:{p["menang"]} L:{p["kalah"]}{net_s})')
+
     bw = intel.get('kemenangan_terbesar') or []
     if bw:
         baris.append('')
@@ -1579,7 +1656,7 @@ def format_pemenang_grup(intel, label_chat, limit=10):
 
 
 def format_info_grup(intel, label_chat):
-    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, rekor ATH, top pemenang, & 5 hasil terbaru)."""
+    """Format ringkasan lengkap `/gm info` (bot terdeteksi, saldo, rekor ATH, WR tertinggi, top pemenang, & 5 hasil terbaru)."""
     bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
     pref = intel.get('prefix_info', {})
     p_sym = pref.get('prefix', '/')
@@ -1616,6 +1693,18 @@ def format_info_grup(intel, label_chat):
             rk = medali.get(idx, f'{idx}.')
             baris.append(f'{rk} *{item["nama"]}*: *{item["rekor_saldo"]:,}* _({_fmt_waktu_singkat(item["rekor_ts"])})_')
 
+    top_wr = intel.get('top_wr') or []
+    if top_wr:
+        min_r = int(intel.get('min_ronde_wr') or 1)
+        min_lbl = f' *(min {min_r} ronde)*' if min_r > 1 else ''
+        medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+        baris.append('')
+        baris.append(f'🎯 *WR Tertinggi{min_lbl}:*')
+        for idx, p in enumerate(top_wr[:3], 1):
+            rk = medali.get(idx, f'{idx}.')
+            net_s = f' ({p["net_koin"]:+,})' if p['net_koin'] != 0 else ''
+            baris.append(f'{rk} *{p["nama"]}*: *{p["wr"]:.1f}%* — W:{p["menang"]} L:{p["kalah"]}{net_s}')
+
     lb = intel.get('leaderboard') or []
     if lb:
         baris.append('')
@@ -1639,7 +1728,7 @@ def format_info_grup(intel, label_chat):
         baris.append('_Belum ada ronde game atau info saldo yang terekam di grup ini._')
     else:
         baris.append('')
-        baris.append('_Ketik `/gm rekor` (ATH semua member) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel frenzy`._')
+        baris.append('_Ketik `/gm wr` (WR tertinggi) · `/gm rekor` (ATH) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel frenzy`._')
 
     return '\n'.join(baris)
 
