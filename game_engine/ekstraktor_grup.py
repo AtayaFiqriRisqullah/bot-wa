@@ -24,6 +24,7 @@ from game_engine.statistik_chat import (
     _ekstrak_ronde_blackjack,
     _ekstrak_ronde_roulette,
     deteksi_lobby_roulette,
+    deteksi_lobby_togel,
     kompilasi_regex_aman,
 )
 from game_engine.togel_engine import _ekstrak_ronde_togel
@@ -43,7 +44,7 @@ _POLA_SALDO_LABEL = re.compile(
     r'(?:\b(?:sisa[ \t]+(?:saldo|koin|coins?|uang|chips?|balance|dompet)|'
     r'saldo|'
     r'balance|'
-    r'(?:total[ \t]+|sisa[ \t]+)?(?:koin|coins?|uang|money|chips?|credit|dompet|wallet|cash))'
+    r'(?:total[ \t]+|sisa[ \t]+)?(?:koin|coins?|uang|money|chips?|credit|kredit|dompet|wallet|cash))'
     + _MODIF_SALDO
     + r'(?:[ \t]*[:=][ \t]*|[ \t]+-[ \t]+|[ \t]+)(?:rp\.?[ \t]*|\$[ \t]*|🪙[ \t]*|💰[ \t]*|💵[ \t]*)?'
     r'|\bsisa[ \t]*[:=][ \t]*(?:rp\.?[ \t]*|\$[ \t]*|🪙[ \t]*|💰[ \t]*|💵[ \t]*))'
@@ -90,9 +91,10 @@ _POLA_NON_GAME_WIN = re.compile(
 
 _POLA_CMD_GAME_USER = re.compile(
     r'^\s*([/.!#])(roulette|rolet|rl|spin|putar|bj|blackjack|hit|stand|double|dbl|'
-    r'togel|tg|tebak(?:angka)?|guess(?:num(?:ber)?)?|lotre|lottery|'
+    r'togel|tg|tebak(?:angka)?|guess(?:num(?:ber)?)?|lotre|lottery|undi|draw|'
+    r'slot|slots|mines?|plinko|top|leaderboard|lb|'
     r'saldo|bal|balance|uang|koin|coins?|dompet|wallet|profil|profile|me|cek\s*saldo|'
-    r'slot|slots|dadu|dice|coinflip|cf|flip|judi|bet|claim|daily|work|kerja|tf|transfer|give)\b(.*)$',
+    r'dadu|dice|coinflip|cf|flip|judi|bet|claim|daily|work|kerja|tf|transfer|give)\b(.*)$',
     re.IGNORECASE,
 )
 
@@ -106,14 +108,69 @@ _POLA_MENTION_INLINE = re.compile(
 )
 
 _POLA_PROMPT_BJ = re.compile(
-    r'(?:\b(?:blackjack|bj)\b[^\n]{0,80}(?:hit|stand|double|kartu)|kartu\s*(?:kamu|anda|player)[^\n]{0,60}dealer)',
+    r'(?:\b(?:blackjack|bj)\b[^\n]{0,80}(?:hit|stand|double|kartu)|'
+    r'kartu\s*(?:kamu|anda|player)[^\n]{0,60}dealer|'
+    r'dealer\s*:\s*[^\n]{0,40}\+\s*1\s*tertutup|'
+    r'/hit\s*[•·|/]\s*/stand)',
     re.IGNORECASE | re.DOTALL,
 )
 
 _POLA_KONTEKS_GAME_UMUM = re.compile(
-    r'\b(?:roulette|rolet|blackjack|togel|tebak\s*angka|slot|slots|dadu|dice|coinflip|jackpot|taruhan|bet|koin|coin|chips?|saldo|balance|win|lose|menang|kalah)\b',
+    r'\b(?:roulette|rolet|blackjack|togel|tebak\s*angka|slot|slots|mines?|plinko|'
+    r'dadu|dice|coinflip|jackpot|taruhan|bet|koin|coin|chips?|kredit|credit|saldo|balance|win|lose|menang|kalah)\b',
     re.IGNORECASE,
 )
+
+# Header & baris `/top` (mis. "🏆 *Paling tajir di grup ini*" dari bot Sunday)
+_POLA_HEADER_TOP_SALDO = re.compile(
+    r'(?:paling\s+tajir|top\s+(?:saldo|koin|kredit|tajir|kaya|member|pemain|player)|leaderboard\s*(?:saldo|koin|kredit|grup)?)',
+    re.IGNORECASE,
+)
+_POLA_BARIS_TOP_SALDO = re.compile(
+    r'^\s*(?:🥇|🥈|🥉|🏅|👑|\d{1,2}[.)])\s*'
+    r'@?([^:\n|•]{1,42}?)\s*[:=\-]\s*'
+    r'(?:rp\.?\s*|\$\s*|🪙\s*|💰\s*)?' + _POLA_ANGKA_KOIN + r'(?:\s*(?:kredit|koin|coins?|chips?))?\s*$',
+    re.IGNORECASE,
+)
+
+# Baris pemain gaya bot Sunday: `@Ataya: hitam ❌` diikuti baris berikutnya `   -5.700  •  Saldo: *0*`
+_POLA_BARIS_AT_SUNDAY = re.compile(
+    r'^\s*@([0-9A-Za-z_.-]{1,35})\s*:\s*(.*)$'
+)
+
+# Detektor game tambahan bot Sunday (Slot, Mines, Plinko)
+_POLA_GAME_SLOT = re.compile(
+    r'(?:\b(?:slots?|slot\s*machine|mesin\s*slot|jackpot\s*slot)\b|'
+    r'(?:🍒|🍋|🍊|🍇|🍉|🔔|💎|7️⃣|🍀|⭐)\s*(?:\||│|┃|\s)\s*(?:🍒|🍋|🍊|🍇|🍉|🔔|💎|7️⃣|🍀|⭐))',
+    re.IGNORECASE,
+)
+_POLA_GAME_MINES = re.compile(
+    r'(?:\b(?:mines?|ranjau|kena\s*bom|bom\s*meledak|cash\s*out|cashout)\b|'
+    r'💣[^\n]{0,40}(?:💎|💥|⬜|🟦|🟩|saldo|kredit|x\d))',
+    re.IGNORECASE,
+)
+_POLA_GAME_PLINKO = re.compile(
+    r'(?:\bplinko\b|(?:⚪|🟡|🔴)\s*[^\n]{0,30}\d+(?:[.,]\d+)?x[^\n]{0,20}(?:plinko|jatuh|mendarat))',
+    re.IGNORECASE,
+)
+_POLA_MINES_AKTIF = re.compile(
+    r'(?:/buka\b|/cashout\b|pilih\s+(?:kotak|tile|ubin)\s+berikutnya)',
+    re.IGNORECASE,
+)
+
+
+def _bersihkan_badge_nama(nama):
+    """Buang emoji badge kosmetik di belakang nama (mis. 'upal 🎩' -> 'upal', 'K 🔥' / 'K 📘' -> 'K')."""
+    s = _bersihkan_format_wa(nama or '').strip().lstrip('@').strip(' ,.:;!?()[]')
+    if not s:
+        return ''
+    # Hapus trailing emoji / pictograph / variation selector / ZWJ beserta spasi pemisahnya
+    s_bersih = re.sub(
+        r'[\s\u200d\ufe0e\ufe0f\u20e3\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\u2b00-\u2bff]+$',
+        '',
+        s,
+    ).strip()
+    return s_bersih or s
 
 
 def parse_nominal_koin(angka_str, sufiks=''):
@@ -193,7 +250,7 @@ def ekstrak_saldo_teks(teks):
 
 
 def ekstrak_delta_koin(teks, outcome=None):
-    """Ekstrak perubahan koin (+/-) dari teks hasil ronde game (anti-nomor-HP, anti-bullet, anti-iklan pool)."""
+    """Ekstrak perubahan koin (+/-) dari teks hasil ronde game (mendukung format Sunday `-5.700 • Saldo: 0`, anti-nomor-HP & anti-iklan)."""
     s = _bersihkan_format_wa(teks or '').strip()
     if not s:
         return None
@@ -211,7 +268,7 @@ def ekstrak_delta_koin(teks, outcome=None):
     if not baris_valid:
         return None
 
-    # 1. Cari angka bertanda eksplisit (+500 / -200) di baris non-saldo
+    # 1. Cari angka bertanda eksplisit (+500 / -200 / -5.700 • Saldo: 0 / -500 kredit) di baris non-saldo
     for b in baris_valid:
         for m in _POLA_DELTA_BERTANDA.finditer(b):
             tanda = m.group(1)
@@ -226,9 +283,18 @@ def ekstrak_delta_koin(teks, outcome=None):
             sebelum = b[max(0, m.start() - 18): m.start()].lower()
             if re.search(r'\b(?:saldo|balance|sisa|utc|gmt|wib|hp|wa|telp|nomor)\s*[:=]?\s*$', sebelum):
                 continue
-            # Tolak tanda minus di awal baris (bullet list) tanpa konteks kalah
-            if tanda == '-' and m.start() == 0 and not re.search(r'\b(?:kalah|lose|lost|rugi|potong|minus)\b', b, re.IGNORECASE):
-                continue
+            # Izinkan minus di awal baris jika outcome=='kalah' ATAU ada konteks kredit/saldo/koin/bullet tengah (format bot Sunday)
+            if tanda == '-' and m.start() == 0:
+                setelah = b[m.end(): m.end() + 3]
+                if re.match(r'^\s*[).:]', setelah):
+                    continue
+                ada_konteks_delta = bool(re.search(
+                    r'(?:\b(?:kalah|lose|lost|rugi|potong|minus|kredit|credit|koin|coin|chips?|saldo|balance)\b|[•·|])',
+                    b,
+                    re.IGNORECASE,
+                ))
+                if outcome != 'kalah' and not ada_konteks_delta:
+                    continue
             val = parse_nominal_koin(raw_num, suf)
             if val is not None and val > 0:
                 if outcome in ('menang', 'blackjack') and tanda == '-':
@@ -273,6 +339,51 @@ def _normalisasi_digit(teks):
     return d
 
 
+def _deteksi_game_tambahan_sunday(teks):
+    """Deteksi pesan hasil game Slot, Mines, atau Plinko (termasuk format bot Sunday / MYSTERIES)."""
+    s = _bersihkan_format_wa(teks or '').strip()
+    if not s:
+        return ''
+    if _POLA_GAME_PLINKO.search(s):
+        return 'Plinko'
+    if _POLA_GAME_MINES.search(s) and not _POLA_MINES_AKTIF.search(s):
+        return 'Mines'
+    if _POLA_GAME_SLOT.search(s):
+        return 'Slot'
+    return ''
+
+
+def _ekstrak_saldo_dari_top(teks, peta_id=None, *, bot_phone='', bot_lid='', bot_sender_low='', dipicu_cmd_top=False):
+    """Ekstrak daftar (pemain, saldo) dari pesan `/top` (wajib header `Paling tajir` atau dipicu command `/top`)."""
+    s = _bersihkan_format_wa(teks or '').strip()
+    if not s or '\n' not in s:
+        return []
+    is_sunday_top = bool(re.search(r'paling\s+tajir', s, re.IGNORECASE))
+    if not is_sunday_top and not (dipicu_cmd_top and _POLA_HEADER_TOP_SALDO.search(s)):
+        return []
+
+    entri = []
+    for baris in s.splitlines():
+        b = baris.strip()
+        if not b:
+            continue
+        m = _POLA_BARIS_TOP_SALDO.match(b)
+        if not m:
+            continue
+        nama_raw = _bersihkan_badge_nama(m.group(1))
+        val = parse_nominal_koin(m.group(2), m.group(3) or '')
+        if not nama_raw or val is None:
+            continue
+        nm = _resolusi_nama_pemain(nama_raw, peta_id or {}, bot_phone=bot_phone, bot_lid=bot_lid)
+        if not nm or (bot_sender_low and bot_sender_low in nm.lower()):
+            continue
+        entri.append({'pemain': nm, 'saldo': int(val)})
+
+    if len(entri) >= 2 or (len(entri) == 1 and is_sunday_top):
+        return entri
+    return []
+
+
 def deteksi_bot_game_dari_pesan(pesan):
     """Deteksi otomatis nama pengirim bot game teman (mengecualikan pemain yang mengirim command game)."""
     skor = Counter()
@@ -288,7 +399,7 @@ def deteksi_bot_game_dari_pesan(pesan):
         teks = str(m.get('text') or '').strip()
         if not nama or nama.lower() == 'botkita' or not teks:
             continue
-        if _POLA_CMD_GAME_USER.match(teks) and '\n' not in teks and len(teks) < 90:
+        if _POLA_CMD_GAME_USER.match(teks) and '\n' not in teks and len(teks) < 120:
             pengirim_cmd_player.add(nama.lower())
 
     for m in pesan or ():
@@ -298,11 +409,14 @@ def deteksi_bot_game_dari_pesan(pesan):
         teks = str(m.get('text') or '').strip()
         if not teks:
             continue
-        if _POLA_CMD_GAME_USER.match(teks) and '\n' not in teks and len(teks) < 90:
+        if _POLA_CMD_GAME_USER.match(teks) and '\n' not in teks and len(teks) < 120:
             continue
 
         pts = 0
-        if _ekstrak_ronde_roulette(teks) is not None:
+        if _ekstrak_saldo_dari_top(teks):
+            pts += 3
+            sal_cnt[nama] += 1
+        elif _ekstrak_ronde_roulette(teks) is not None:
             pts += 4
             r_cnt[nama] += 1
         elif _ekstrak_ronde_blackjack(teks) is not None:
@@ -314,9 +428,14 @@ def deteksi_bot_game_dari_pesan(pesan):
         elif deteksi_lobby_roulette(teks):
             pts += 3
             r_cnt[nama] += 1
+        elif deteksi_lobby_togel(teks):
+            pts += 3
+            tg_cnt[nama] += 1
         elif _POLA_PROMPT_BJ.search(teks):
             pts += 2
             bj_cnt[nama] += 1
+        elif _deteksi_game_tambahan_sunday(teks):
+            pts += 3
 
         if ekstrak_saldo_teks(teks) is not None and _POLA_KONTEKS_GAME_UMUM.search(teks) and not _POLA_PESAN_NON_HASIL.search(teks):
             pts += 2
@@ -369,17 +488,28 @@ def deteksi_bot_game_dari_pesan(pesan):
 
 
 def deteksi_prefix_game(pesan):
-    """Deteksi otomatis prefix command game (/, ., !, #), perintah Roulette/Spin/BJ/Togel, & cek saldo."""
+    """Deteksi otomatis prefix command game (/, ., !, #), perintah Roulette/Spin/BJ/Togel/Undi, & cek saldo."""
     cnt_prefix = Counter()
     cnt_rl = Counter()
     cnt_spin = Counter()
     cnt_bj = Counter()
     cnt_togel = Counter()
+    cnt_undi = Counter()
     cnt_saldo = Counter()
 
     for m in pesan or ():
         teks = str(m.get('text') or '').strip()
-        if not teks or '\n' in teks or len(teks) > 100:
+        if not teks:
+            continue
+        # Deteksi hint perintah dari teks lobby bot (mis. "/spin buat langsung", "/undi buat langsung")
+        if '\n' in teks:
+            tb = _bersihkan_format_wa(teks)
+            if re.search(r'[/.!#]spin\b', tb, re.IGNORECASE) and re.search(r'roulette|diputar', tb, re.IGNORECASE):
+                cnt_spin['spin'] += 1
+            if re.search(r'[/.!#]undi\b', tb, re.IGNORECASE) and re.search(r'togel|diundi', tb, re.IGNORECASE):
+                cnt_undi['undi'] += 1
+            continue
+        if len(teks) > 120:
             continue
         mc = _POLA_CMD_GAME_USER.match(teks)
         if not mc:
@@ -400,6 +530,11 @@ def deteksi_prefix_game(pesan):
         elif cmd in ('togel', 'tg', 'tebak', 'tebakangka', 'guess', 'guessnum', 'guessnumber', 'lotre', 'lottery'):
             cnt_prefix[pref] += 1
             cnt_togel[cmd] += 1
+        elif cmd in ('undi', 'draw'):
+            cnt_prefix[pref] += 1
+            cnt_undi[cmd] += 1
+        elif cmd in ('slot', 'slots', 'mine', 'mines', 'plinko'):
+            cnt_prefix[pref] += 1
         elif cmd in ('saldo', 'bal', 'balance', 'uang', 'koin', 'coins', 'dompet', 'wallet', 'profil', 'profile', 'me', 'ceksaldo'):
             cnt_saldo[cmd] += 1
 
@@ -408,6 +543,7 @@ def deteksi_prefix_game(pesan):
     cmd_spin = cnt_spin.most_common(1)[0][0] if cnt_spin else 'spin'
     cmd_bj = cnt_bj.most_common(1)[0][0] if cnt_bj else 'bj'
     cmd_togel = cnt_togel.most_common(1)[0][0] if cnt_togel else 'togel'
+    cmd_undi = cnt_undi.most_common(1)[0][0] if cnt_undi else 'undi'
     cmd_saldo = cnt_saldo.most_common(1)[0][0] if cnt_saldo else ''
     return {
         'prefix': prefix,
@@ -415,13 +551,14 @@ def deteksi_prefix_game(pesan):
         'cmd_spin': cmd_spin,
         'cmd_bj': cmd_bj,
         'cmd_togel': cmd_togel,
+        'cmd_undi': cmd_undi,
         'cmd_saldo': cmd_saldo,
         'sampel': sum(cnt_prefix.values()),
     }
 
 
 def _resolusi_nama_pemain(kandidat, peta_id, bot_phone='', bot_lid=''):
-    raw = str(kandidat or '').strip().lstrip('@').strip(' ,.:;!?()[]')
+    raw = _bersihkan_badge_nama(kandidat)
     if not raw:
         return ''
     if raw.lower() == 'botkita':
@@ -434,10 +571,10 @@ def _resolusi_nama_pemain(kandidat, peta_id, bot_phone='', bot_lid=''):
     if (bot_p and digits and digits == bot_p) or (bot_l and raw == bot_l):
         return 'BotKita'
 
-    # Cocokkan dengan peta identitas chat (phone / lid / jid -> nama asli)
+    # Cocokkan dengan peta identitas chat (phone / lid / jid / nama polos -> nama asli)
     for kunci in (raw, raw.lower(), digits):
         if kunci and kunci in peta_id:
-            return peta_id[kunci]
+            return _bersihkan_badge_nama(peta_id[kunci]) or peta_id[kunci]
     return raw[:36]
 
 
@@ -503,6 +640,80 @@ def _atribusi_pemain(
     return ''
 
 
+def _ekstrak_blok_pemain_sunday(teks, peta_id=None, *, bot_phone='', bot_lid='', bot_sender_low=''):
+    """Ekstrak blok 2-baris per-pemain gaya bot Sunday (`@Ataya: hitam ❌` + `   -5.700  •  Saldo: *0*`).
+
+    Bekerja untuk 1 pemain maupun banyak pemain dalam satu pesan (Roulette, Togel, Slot, Mines, Plinko).
+    """
+    s = _bersihkan_format_wa(teks or '').strip()
+    if not s or '\n' not in s:
+        return []
+
+    baris_list = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    entri = []
+    i = 0
+    while i < len(baris_list):
+        b = baris_list[i]
+        m_at = _POLA_BARIS_AT_SUNDAY.match(b)
+        if not m_at:
+            i += 1
+            continue
+        tok = m_at.group(1).strip()
+        isi_1 = m_at.group(2).strip()
+        if tok.lower() in ('all', 'everyone', 'here', 'bot', 'dealer', 'bandar'):
+            i += 1
+            continue
+        # Abaikan baris kartu Blackjack (`@Ataya: Q♣ 3♥ J♥ (23)`) karena akan diparse oleh parser BJ khusus
+        if re.search(r'[♠♥♦♣♤♡♢♧]', isi_1):
+            i += 1
+            continue
+        nm = _resolusi_nama_pemain(tok, peta_id or {}, bot_phone=bot_phone, bot_lid=bot_lid)
+        if not nm or (bot_sender_low and bot_sender_low in nm.lower()):
+            i += 1
+            continue
+
+        baris_gabung = isi_1
+        langkah = 1
+        # Cek apakah baris berikutnya adalah detail delta/saldo milik pemain ini (tidak diawali @ / Dealer:)
+        if i + 1 < len(baris_list):
+            nxt = baris_list[i + 1]
+            if (
+                not _POLA_BARIS_AT_SUNDAY.match(nxt)
+                and not re.match(r'^(?:dealer|bandar)\s*:', nxt, re.IGNORECASE)
+                and (re.search(r'(?:^|\s)[+\-]\d', nxt) or re.search(r'\bsaldo\b', nxt, re.IGNORECASE))
+            ):
+                baris_gabung = f'{isi_1}\n{nxt}'
+                langkah = 2
+
+        delta_b = ekstrak_delta_koin(baris_gabung, outcome=None)
+        saldo_b = ekstrak_saldo_teks(baris_gabung)
+
+        out_b = ''
+        if delta_b is not None:
+            out_b = 'menang' if delta_b > 0 else ('kalah' if delta_b < 0 else 'seri')
+        else:
+            ada_w = bool(re.search(r'(?:\b(?:menang|win|won|jackpot|profit|untung)\b|✅|🏆|🎉)', isi_1, re.IGNORECASE))
+            ada_l = bool(re.search(r'(?:\b(?:kalah|lose|lost|rugi|hangus|zonk|bust)\b|❌|💀)', isi_1, re.IGNORECASE))
+            ada_d = bool(re.search(r'\b(?:seri|draw|push|tie)\b', isi_1, re.IGNORECASE))
+            if ada_w and not ada_l:
+                out_b = 'menang'
+            elif ada_l and not ada_w:
+                out_b = 'kalah'
+            elif ada_d:
+                out_b = 'seri'
+
+        if out_b or saldo_b is not None or delta_b is not None:
+            entri.append({
+                'pemain': nm,
+                'outcome': out_b,
+                'delta': delta_b,
+                'saldo': saldo_b,
+            })
+        i += langkah
+
+    return entri
+
+
 _POLA_NAMA_BARIS_MP = re.compile(
     r'^(?:[•·\-*>]\s*|\d+[.)]\s*|(?:✅|❌|🏆|🎉|💀|🔴|⚫|🟢|🃏|🎯|👤)\s*){0,2}'
     r'([A-Za-z0-9_.-][A-Za-z0-9_ .\-]{0,30}?)'
@@ -512,18 +723,28 @@ _POLA_NAMA_BARIS_MP = re.compile(
 
 
 def _ekstrak_baris_multiplayer(teks, peta_id, *, nama_dikenal=None, bot_phone='', bot_lid='', bot_sender_low=''):
-    """Ekstrak hasil per-pemain dari pesan multiplayer (mendukung @mention maupun nama polos member grup)."""
+    """Ekstrak hasil per-pemain dari pesan multiplayer (mendukung blok 2-baris Sunday, @mention, maupun nama polos member)."""
+    blok_sunday = _ekstrak_blok_pemain_sunday(
+        teks,
+        peta_id,
+        bot_phone=bot_phone,
+        bot_lid=bot_lid,
+        bot_sender_low=bot_sender_low,
+    )
+    if len({x['pemain'] for x in blok_sunday}) >= 2:
+        return blok_sunday
+
     s = _bersihkan_format_wa(teks or '').strip()
     if not s or '\n' not in s:
         return []
 
     peta_nama_low = {}
     for v in (peta_id or {}).values():
-        vs = str(v or '').strip()
+        vs = _bersihkan_badge_nama(v)
         if vs and len(vs) >= 1:
             peta_nama_low[vs.lower()] = vs
     for v in (nama_dikenal or ()):
-        vs = str(v or '').strip()
+        vs = _bersihkan_badge_nama(v)
         if vs and len(vs) >= 1:
             peta_nama_low[vs.lower()] = vs
 
@@ -543,7 +764,7 @@ def _ekstrak_baris_multiplayer(teks, peta_id, *, nama_dikenal=None, bot_phone=''
         elif peta_nama_low:
             m_nm = _POLA_NAMA_BARIS_MP.match(b)
             if m_nm:
-                kand = m_nm.group(1).strip()
+                kand = _bersihkan_badge_nama(m_nm.group(1))
                 if kand.lower() in peta_nama_low:
                     nm = peta_nama_low[kand.lower()]
 
@@ -598,10 +819,10 @@ def ekstrak_intel_grup(
     peta_id = db.ambil_peta_identitas_chat(chat_id) if hasattr(db, 'ambil_peta_identitas_chat') else {}
     pref = db.baca_pref_game(chat_id) if hasattr(db, 'baca_pref_game') else {}
 
-    nama_member_dikenal = set(str(v).strip() for v in peta_id.values() if str(v or '').strip())
+    nama_member_dikenal = set(_bersihkan_badge_nama(v) for v in peta_id.values() if _bersihkan_badge_nama(v))
     # Perkaya peta identitas dari pesan yang dibaca
     for m in pesan:
-        sn = str(m.get('sender_name') or '').strip()
+        sn = _bersihkan_badge_nama(m.get('sender_name') or '')
         sj = str(m.get('sender_jid') or '').strip()
         if sn:
             nama_member_dikenal.add(sn)
@@ -618,10 +839,30 @@ def ekstrak_intel_grup(
     bot_low = bot_efektif.lower()
     if bot_efektif:
         nama_member_dikenal.discard(bot_efektif)
+        nama_member_dikenal.discard(_bersihkan_badge_nama(bot_efektif))
     prefix_info = deteksi_prefix_game(pesan)
-    for k_pref in ('prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_togel', 'cmd_saldo'):
+    for k_pref in ('prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_togel', 'cmd_undi', 'cmd_saldo'):
         if pref.get(k_pref):
             prefix_info[k_pref] = pref[k_pref]
+
+    # Peta kanonik huruf-kecil -> nama tampil agar 'Ataya' & 'ataya' atau 'K 🔥' & 'K 📘' selalu menyatu
+    peta_kanonik = {}
+    for nm_m in sorted(nama_member_dikenal):
+        low_m = nm_m.lower()
+        if low_m and low_m not in peta_kanonik:
+            peta_kanonik[low_m] = nm_m
+
+    def _kanonik_nama(nm_raw):
+        nm_b = _bersihkan_badge_nama(nm_raw)
+        if not nm_b:
+            return ''
+        if nm_b.lower() == 'botkita':
+            return 'BotKita'
+        low = nm_b.lower()
+        if low in peta_kanonik:
+            return peta_kanonik[low]
+        peta_kanonik[low] = nm_b
+        return nm_b
 
     custom_re_rl = None
     custom_re_bj = None
@@ -646,22 +887,66 @@ def ekstrak_intel_grup(
     bot_p_norm = _normalisasi_digit(bot_phone)
     bot_l_norm = str(bot_lid or '').strip().split('@')[0].split(':')[0]
 
+    # Cek apakah grup ini memiliki data `/top` (mis. "🏆 *Paling tajir di grup ini*" atau balasan setelah `/top`):
+    # Bila ada, saldo & rekor ATH member diambil KHUSUS dari `/top` agar 100% akurat & konsisten!
+    ada_data_top = False
+    _last_top_pre_ts = None
+    _ada_cmd_top_pre = False
+    for m_cek in pesan:
+        tx_cek = str(m_cek.get('text') or '').strip()
+        if not tx_cek:
+            continue
+        ts_cek_sec = _ts_ke_detik(str(m_cek.get('ts') or ''))
+        mc_pre = _POLA_CMD_GAME_USER.match(tx_cek)
+        if mc_pre and '\n' not in tx_cek and len(tx_cek) < 60:
+            if mc_pre.group(2).lower() in ('top', 'leaderboard', 'lb'):
+                _last_top_pre_ts = ts_cek_sec
+                _ada_cmd_top_pre = True
+            continue
+        if '\n' not in tx_cek:
+            continue
+        if bot_low:
+            ks_cek = f'{m_cek.get("sender_name") or ""} {m_cek.get("sender_jid") or ""}'.lower()
+            if bot_low not in ks_cek:
+                continue
+        dipicu_pre = _ada_cmd_top_pre and (
+            ts_cek_sec is None or _last_top_pre_ts is None or (-5 <= (ts_cek_sec - _last_top_pre_ts) <= 30)
+        )
+        if _ekstrak_saldo_dari_top(
+            tx_cek,
+            peta_id,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            bot_sender_low=bot_low,
+            dipicu_cmd_top=dipicu_pre,
+        ):
+            ada_data_top = True
+            break
+
     saldo_per_pemain = {}
     rekor_saldo_per_pemain = {}  # All-Time High (ATH) saldo tertinggi sepanjang arsip per member
     saldo_bot_kita = None
+    saldo_bot_kita_cadangan = None
 
-    def _catat_saldo_pemain(nm_s, val_s, ts_str, sumber_str):
-        nonlocal saldo_bot_kita
-        if not nm_s or val_s is None:
+    def _catat_saldo_pemain(nm_s, val_s, ts_str, sumber_str, *, dari_top=False):
+        nonlocal saldo_bot_kita, saldo_bot_kita_cadangan
+        nm_k = _kanonik_nama(nm_s)
+        if not nm_k or val_s is None:
             return
         v_int = max(0, int(val_s))
         entri_s = {'saldo': v_int, 'ts': ts_str, 'sumber': sumber_str}
-        saldo_per_pemain[nm_s] = entri_s
-        if nm_s == 'BotKita':
+        if ada_data_top and not dari_top:
+            # Mode ketat khusus `/top`: jangan campur saldo dari baris non-/top ke daftar member/ATH!
+            # Simpan hanya sebagai cadangan internal untuk Auto-Play bila BotKita tidak masuk 10 besar /top.
+            if nm_k == 'BotKita':
+                saldo_bot_kita_cadangan = entri_s
+            return
+        saldo_per_pemain[nm_k] = entri_s
+        if nm_k == 'BotKita':
             saldo_bot_kita = entri_s
-        prev_ath = rekor_saldo_per_pemain.get(nm_s)
+        prev_ath = rekor_saldo_per_pemain.get(nm_k)
         if prev_ath is None or v_int > prev_ath['saldo']:
-            rekor_saldo_per_pemain[nm_s] = {'saldo': v_int, 'ts': ts_str, 'sumber': sumber_str}
+            rekor_saldo_per_pemain[nm_k] = {'saldo': v_int, 'ts': ts_str, 'sumber': sumber_str}
 
     pemain_stats = defaultdict(
         lambda: {
@@ -678,17 +963,21 @@ def ekstrak_intel_grup(
     )
     riwayat = []
     big_wins = []
-    perintah_taruhan = []  # KHUSUS perintah taruhan (roulette/bj/togel/slot/dadu/cf/bet)
+    perintah_taruhan = []  # KHUSUS perintah taruhan (roulette/bj/togel/slot/mines/plinko/dadu/cf/bet)
     perintah_saldo = []    # KHUSUS perintah cek saldo (/saldo, /bal, /profil, /me)
     tot_rl = 0
     tot_bj = 0
     tot_togel = 0
+    tot_slot = 0
+    tot_mines = 0
+    tot_plinko = 0
     tot_lain = 0
 
     def _catat_hasil_pemain(nm_p, game_jenis, outcome, detail, delta, saldo_v, ts_str):
-        if not nm_p or not game_jenis or not outcome:
+        nm_k = _kanonik_nama(nm_p)
+        if not nm_k or not game_jenis or not outcome:
             return
-        st = pemain_stats[nm_p]
+        st = pemain_stats[nm_k]
         st['ronde'] += 1
         st['terakhir_ts'] = ts_str
         if outcome in ('menang', 'blackjack'):
@@ -708,7 +997,7 @@ def ekstrak_intel_grup(
             if delta > 0:
                 big_wins.append({
                     'ts': ts_str,
-                    'pemain': nm_p,
+                    'pemain': nm_k,
                     'game': game_jenis,
                     'delta': int(delta),
                     'detail': detail,
@@ -716,12 +1005,15 @@ def ekstrak_intel_grup(
         riwayat.append({
             'ts': ts_str,
             'game': game_jenis,
-            'pemain': nm_p,
+            'pemain': nm_k,
             'hasil': outcome,
             'detail': detail,
             'delta': delta,
             'saldo': saldo_v,
         })
+
+    last_cmd_top_ts = None
+    ada_cmd_top = False
 
     for m in pesan:
         teks = str(m.get('text') or '').strip()
@@ -734,7 +1026,7 @@ def ekstrak_intel_grup(
 
         # Catat perintah game vs cek saldo secara TERPISAH agar non-pemain tidak pernah ketularan menang!
         mc = _POLA_CMD_GAME_USER.match(teks)
-        if mc and '\n' not in teks and len(teks) < 110:
+        if mc and '\n' not in teks and len(teks) < 120:
             cmd_w = mc.group(2).lower().replace(' ', '')
             sj_base = sj.split('@')[0].split(':')[0]
             sj_dig = _normalisasi_digit(sj_base)
@@ -743,9 +1035,12 @@ def ekstrak_intel_grup(
                 or (bot_p_norm and sj_dig == bot_p_norm)
                 or (bot_l_norm and sj_base == bot_l_norm)
             )
-            nm_pelaku = 'BotKita' if is_kita else (sn or sj_base or 'Pemain')
+            nm_pelaku = 'BotKita' if is_kita else (_kanonik_nama(sn) or sj_base or 'Pemain')
 
-            if cmd_w in ('roulette', 'rolet', 'rl'):
+            if cmd_w in ('top', 'leaderboard', 'lb'):
+                last_cmd_top_ts = ts_sec
+                ada_cmd_top = True
+            elif cmd_w in ('roulette', 'rolet', 'rl'):
                 perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'roulette'})
                 del perintah_taruhan[:-12]
             elif cmd_w in ('bj', 'blackjack', 'hit', 'stand', 'double', 'dbl'):
@@ -754,13 +1049,22 @@ def ekstrak_intel_grup(
             elif cmd_w in ('togel', 'tg', 'tebak', 'tebakangka', 'guess', 'guessnum', 'guessnumber', 'lotre', 'lottery'):
                 perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'togel'})
                 del perintah_taruhan[:-12]
-            elif cmd_w in ('slot', 'slots', 'dadu', 'dice', 'coinflip', 'cf', 'flip', 'judi', 'bet'):
+            elif cmd_w in ('slot', 'slots'):
+                perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'slot'})
+                del perintah_taruhan[:-12]
+            elif cmd_w in ('mine', 'mines'):
+                perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'mines'})
+                del perintah_taruhan[:-12]
+            elif cmd_w == 'plinko':
+                perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'plinko'})
+                del perintah_taruhan[:-12]
+            elif cmd_w in ('dadu', 'dice', 'coinflip', 'cf', 'flip', 'judi', 'bet'):
                 perintah_taruhan.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'umum'})
                 del perintah_taruhan[:-12]
             elif cmd_w in ('saldo', 'bal', 'balance', 'uang', 'koin', 'coin', 'coins', 'dompet', 'wallet', 'profil', 'profile', 'me', 'ceksaldo'):
                 perintah_saldo.append({'ts_sec': ts_sec, 'pemain': nm_pelaku, 'jenis': 'saldo'})
                 del perintah_saldo[:-10]
-            # Perintah /spin, /daily, /work, /claim, /transfer sengaja TIDAK masuk perintah_taruhan!
+            # Perintah /spin, /undi, /top, /daily, /work, /claim, /transfer sengaja TIDAK masuk perintah_taruhan!
             continue
 
         # Filter ketat pesan dari bot game (jika bot terdeteksi/ditentukan)
@@ -769,11 +1073,28 @@ def ekstrak_intel_grup(
             if bot_low not in kand_sender:
                 continue
 
-        # Abaikan pesan leaderboard / bantuan / menu / lobby menunggu /spin agar tidak jadi profit hantu!
-        if _POLA_PESAN_NON_HASIL.search(teks) or deteksi_lobby_roulette(teks):
+        # 1. Ekstrak saldo & rekor ATH dari `/top` SEBELUM filter `_POLA_PESAN_NON_HASIL`!
+        dipicu_top = ada_cmd_top and (
+            ts_sec is None or last_cmd_top_ts is None or (-5 <= (ts_sec - last_cmd_top_ts) <= 30)
+        )
+        entri_top = _ekstrak_saldo_dari_top(
+            teks,
+            peta_id,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            bot_sender_low=bot_low,
+            dipicu_cmd_top=dipicu_top,
+        )
+        if entri_top:
+            for item_top in entri_top:
+                _catat_saldo_pemain(item_top['pemain'], item_top['saldo'], ts, '/top', dari_top=True)
             continue
 
-        # Cek hasil Roulette, Blackjack, Togel, atau info Saldo/Game Umum
+        # 2. Abaikan pesan leaderboard lain / bantuan / menu / lobby menunggu /spin atau /undi agar tidak jadi profit hantu!
+        if _POLA_PESAN_NON_HASIL.search(teks) or deteksi_lobby_roulette(teks) or deteksi_lobby_togel(teks):
+            continue
+
+        # 3. Cek hasil Roulette, Blackjack, Togel, atau game tambahan Sunday (Slot, Mines, Plinko)
         rec_rl = _ekstrak_ronde_roulette(teks)
         if rec_rl is None and custom_re_rl is not None:
             rec_rl = _ekstrak_ronde_roulette(teks, custom_re=custom_re_rl)
@@ -783,6 +1104,9 @@ def ekstrak_intel_grup(
         rec_tg = None if (rec_rl is not None or rec_bj is not None) else _ekstrak_ronde_togel(teks)
         if rec_rl is None and rec_bj is None and rec_tg is None and custom_re_tg is not None:
             rec_tg = _ekstrak_ronde_togel(teks, custom_re=custom_re_tg)
+        game_tambahan = ''
+        if rec_rl is None and rec_bj is None and rec_tg is None:
+            game_tambahan = _deteksi_game_tambahan_sunday(teks)
 
         saldo_val = ekstrak_saldo_teks(teks)
         if saldo_val is None and custom_re_saldo is not None:
@@ -791,7 +1115,49 @@ def ekstrak_intel_grup(
                 grp = ms_c.group(1) if ms_c.lastindex and ms_c.lastindex >= 1 else ms_c.group(0)
                 saldo_val = parse_nominal_koin(grp)
 
-        # Tangani hasil MULTIPLAYER (banyak baris pemain di 1 pesan hasil Roulette/Togel) secara terpisah per pemain!
+        # 4. Tangani blok 2-baris gaya bot Sunday (`@Ataya: ...` + `   ±delta • Saldo: *X*`) untuk 1 maupun banyak pemain!
+        blok_sunday = _ekstrak_blok_pemain_sunday(
+            teks,
+            peta_id,
+            bot_phone=bot_phone,
+            bot_lid=bot_lid,
+            bot_sender_low=bot_low,
+        )
+        if blok_sunday and (rec_rl is not None or rec_tg is not None or bool(game_tambahan)):
+            if rec_rl is not None:
+                tot_rl += 1
+                g_sb = 'Roulette'
+                em = '🟢' if rec_rl['warna'] == 'Hijau' else ('🔴' if rec_rl['warna'] == 'Merah' else '⚫')
+                det_sb = f'{em} {rec_rl["angka"]}' if rec_rl.get('angka') is not None else f'{em} {rec_rl["warna"]}'
+            elif rec_tg is not None:
+                tot_togel += 1
+                g_sb = 'Togel'
+                det_sb = f'🎯 {rec_tg["angka_str"]}'
+            else:
+                g_sb = game_tambahan
+                if g_sb == 'Slot':
+                    tot_slot += 1
+                elif g_sb == 'Mines':
+                    tot_mines += 1
+                else:
+                    tot_plinko += 1
+                det_sb = ''
+            for item_sb in blok_sunday:
+                if item_sb['saldo'] is not None:
+                    _catat_saldo_pemain(item_sb['pemain'], item_sb['saldo'], ts, g_sb)
+                if item_sb['outcome']:
+                    _catat_hasil_pemain(
+                        item_sb['pemain'],
+                        g_sb,
+                        item_sb['outcome'],
+                        det_sb,
+                        item_sb['delta'],
+                        item_sb['saldo'],
+                        ts,
+                    )
+            continue
+
+        # 5. Tangani hasil MULTIPLAYER generik (banyak baris pemain di 1 pesan) secara terpisah per pemain!
         baris_mp = _ekstrak_baris_multiplayer(
             teks,
             peta_id,
@@ -800,7 +1166,7 @@ def ekstrak_intel_grup(
             bot_lid=bot_lid,
             bot_sender_low=bot_low,
         )
-        if baris_mp and (rec_rl is not None or rec_tg is not None or rec_bj is not None):
+        if baris_mp and (rec_rl is not None or rec_tg is not None or rec_bj is not None or bool(game_tambahan)):
             if rec_rl is not None:
                 tot_rl += 1
                 g_mp = 'Roulette'
@@ -810,9 +1176,18 @@ def ekstrak_intel_grup(
                 tot_togel += 1
                 g_mp = 'Togel'
                 det_mp = f'🎯 {rec_tg["angka_str"]}'
-            else:
+            elif rec_bj is not None:
                 tot_bj += 1
                 g_mp = 'Blackjack'
+                det_mp = ''
+            else:
+                g_mp = game_tambahan
+                if g_mp == 'Slot':
+                    tot_slot += 1
+                elif g_mp == 'Mines':
+                    tot_mines += 1
+                else:
+                    tot_plinko += 1
                 det_mp = ''
             for item_mp in baris_mp:
                 if item_mp['saldo'] is not None:
@@ -894,8 +1269,36 @@ def ekstrak_intel_grup(
                 bot_lid=bot_lid,
                 bot_sender_low=bot_low,
             )
+        elif game_tambahan:
+            delta_t = ekstrak_delta_koin(teks, outcome=None)
+            wl_t = _deteksi_menang_kalah_umum(_bersihkan_format_wa(teks))
+            out_t = ''
+            if delta_t is not None:
+                out_t = 'menang' if delta_t > 0 else ('kalah' if delta_t < 0 else 'seri')
+            elif wl_t is not None:
+                out_t = 'menang' if wl_t else 'kalah'
+            if out_t:
+                pemain_eks = _atribusi_pemain(
+                    teks,
+                    peta_id,
+                    perintah_taruhan,
+                    ts_sec,
+                    jenis_cocok=(game_tambahan.lower(), 'umum'),
+                    bot_phone=bot_phone,
+                    bot_lid=bot_lid,
+                    bot_sender_low=bot_low,
+                )
+                if pemain_eks:
+                    game_jenis = game_tambahan
+                    outcome = out_t
+                    if game_tambahan == 'Slot':
+                        tot_slot += 1
+                    elif game_tambahan == 'Mines':
+                        tot_mines += 1
+                    else:
+                        tot_plinko += 1
         else:
-            # Bukan Roulette/BJ/Togel: hanya proses pesan saldo/game umum jika pengirim adalah bot game!
+            # Bukan Roulette/BJ/Togel/Slot/Mines/Plinko: hanya proses pesan saldo/game umum jika pengirim adalah bot game!
             if not bot_low:
                 continue
             if saldo_val is not None and _POLA_KONTEKS_GAME_UMUM.search(teks):
@@ -923,7 +1326,7 @@ def ekstrak_intel_grup(
                         peta_id,
                         perintah_taruhan,
                         ts_sec,
-                        jenis_cocok=('umum', 'roulette', 'blackjack', 'togel'),
+                        jenis_cocok=('umum', 'slot', 'mines', 'plinko', 'roulette', 'blackjack', 'togel'),
                         bot_phone=bot_phone,
                         bot_lid=bot_lid,
                         bot_sender_low=bot_low,
@@ -944,6 +1347,9 @@ def ekstrak_intel_grup(
             nm_p = pemain_eks or 'Pemain'
             _catat_hasil_pemain(nm_p, game_jenis, outcome, detail, delta, saldo_val, ts)
 
+    if saldo_bot_kita is None and saldo_bot_kita_cadangan is not None:
+        saldo_bot_kita = saldo_bot_kita_cadangan
+
     # Fallback AI ringan HANYA jika regex lokal 0 hasil sama sekali namun ada chat & AI key aktif
     sumber_ai = ''
     if izinkan_ai_fallback and pesan and not saldo_per_pemain and not riwayat and ai_parser_tersedia():
@@ -963,7 +1369,7 @@ def ekstrak_intel_grup(
                     ev['hasil'],
                     ev.get('detail') or '',
                     ev.get('delta'),
-                    saldo_per_pemain.get(nm_p, {}).get('saldo'),
+                    saldo_per_pemain.get(_kanonik_nama(nm_p), {}).get('saldo'),
                     str(pesan[-1].get('ts') or ''),
                 )
 
@@ -1005,6 +1411,7 @@ def ekstrak_intel_grup(
         'bot_info': bot_info,
         'prefix_info': prefix_info,
         'pref': pref,
+        'sumber_saldo_mode': 'top' if ada_data_top else 'umum',
         'saldo_per_pemain': saldo_per_pemain,
         'rekor_saldo_per_pemain': rekor_saldo_per_pemain,
         'top_rekor_saldo': top_rekor_saldo,
@@ -1015,6 +1422,9 @@ def ekstrak_intel_grup(
         'total_ronde_roulette': tot_rl,
         'total_ronde_bj': tot_bj,
         'total_ronde_togel': tot_togel,
+        'total_ronde_slot': tot_slot,
+        'total_ronde_mines': tot_mines,
+        'total_ronde_plinko': tot_plinko,
         'total_ronde_lain': tot_lain,
         'sumber_ai': sumber_ai,
     }
@@ -1036,8 +1446,7 @@ def format_saldo_grup(intel, label_chat, filter_nama=''):
         return (
             f'💰 *Info Saldo Grup: {label_chat}*\n'
             f'Belum ada angka saldo/koin yang terekam dari {intel.get("total_pesan", 0):,} pesan (bot: {bot_nm}).\n'
-            f'_Tips: ketik perintah cek saldo milik bot game teman di grup (mis. `/saldo` atau `/bal`), '
-            f'bot ini akan otomatis mencatat saldonya secara senyap._'
+            f'_Tips: ketik `/top` (atau `/saldo`) di grup agar bot mencatat saldo seluruh member secara otomatis._'
         )
 
     q = str(filter_nama or '').strip().lower()
@@ -1048,9 +1457,10 @@ def format_saldo_grup(intel, label_chat, filter_nama=''):
             return f'ℹ️ Tidak ditemukan data saldo untuk pemain "{filter_nama}" di {label_chat}.'
 
     items.sort(key=lambda kv: (kv[0] != 'BotKita', -kv[1]['saldo']))
+    mode_s = ' · Sumber: khusus `/top`' if intel.get('sumber_saldo_mode') == 'top' else ''
     baris = [
         f'💰 *Saldo Terakhir Pemain — {label_chat}*',
-        f'_Bot game terdeteksi: {intel.get("bot_terdeteksi") or "otomatis"} · {intel.get("total_pesan", 0):,} pesan dipindai_',
+        f'_Bot game terdeteksi: {intel.get("bot_terdeteksi") or "otomatis"} · {intel.get("total_pesan", 0):,} pesan dipindai{mode_s}_',
         '',
     ]
     for nm, info in items[:15]:
@@ -1070,7 +1480,8 @@ def format_rekor_saldo_grup(intel, label_chat, limit=15, filter_nama=''):
         bot_nm = intel.get('bot_terdeteksi') or '(belum terdeteksi)'
         return (
             f'👑 *Top Rekor Saldo Tertinggi (ATH) — {label_chat}*\n'
-            f'Belum ada catatan saldo member dari {intel.get("total_pesan", 0):,} pesan (bot: {bot_nm}).'
+            f'Belum ada catatan saldo member dari {intel.get("total_pesan", 0):,} pesan (bot: {bot_nm}).\n'
+            f'_Tips: jalankan `/top` di grup untuk merekam papan saldo member._'
         )
 
     q = str(filter_nama or '').strip().lower()
@@ -1081,9 +1492,10 @@ def format_rekor_saldo_grup(intel, label_chat, limit=15, filter_nama=''):
 
     n_tampil = max(1, min(30, int(limit or 15)))
     medali = {1: '🥇', 2: '🥈', 3: '🥉'}
+    mode_s = ' · Sumber: khusus `/top`' if intel.get('sumber_saldo_mode') == 'top' else ''
     baris = [
         f'👑 *Top Rekor Saldo Tertinggi (ATH) — {label_chat}*',
-        f'_Sepanjang arsip ({intel.get("total_pesan", 0):,} pesan · {len(daftar)} member tercatat · Bot: {intel.get("bot_terdeteksi") or "otomatis"})_',
+        f'_Sepanjang arsip ({intel.get("total_pesan", 0):,} pesan · {len(daftar)} member tercatat · Bot: {intel.get("bot_terdeteksi") or "otomatis"}{mode_s})_',
         '',
     ]
     for idx, item in enumerate(daftar[:n_tampil], 1):
@@ -1098,6 +1510,24 @@ def format_rekor_saldo_grup(intel, label_chat, limit=15, filter_nama=''):
     return '\n'.join(baris)
 
 
+def _ringkas_hitungan_ronde(intel):
+    bag = [
+        f'Roulette {intel.get("total_ronde_roulette", 0):,}',
+        f'BJ {intel.get("total_ronde_bj", 0):,}',
+    ]
+    if intel.get('total_ronde_togel'):
+        bag.append(f'Togel {intel["total_ronde_togel"]:,}')
+    if intel.get('total_ronde_slot'):
+        bag.append(f'Slot {intel["total_ronde_slot"]:,}')
+    if intel.get('total_ronde_mines'):
+        bag.append(f'Mines {intel["total_ronde_mines"]:,}')
+    if intel.get('total_ronde_plinko'):
+        bag.append(f'Plinko {intel["total_ronde_plinko"]:,}')
+    if intel.get('total_ronde_lain'):
+        bag.append(f'Lainnya {intel["total_ronde_lain"]:,}')
+    return ' · '.join(bag)
+
+
 def format_pemenang_grup(intel, label_chat, limit=10):
     """Format laporan `/gm menang [n]` (leaderboard pemenang + hasil terbaru + big win)."""
     lb = intel.get('leaderboard') or []
@@ -1110,10 +1540,7 @@ def format_pemenang_grup(intel, label_chat, limit=10):
 
     baris = [
         f'🏆 *Pemenang & Leaderboard — {label_chat}*',
-        f'_Ronde terdeteksi: Roulette {intel["total_ronde_roulette"]:,} · Blackjack {intel["total_ronde_bj"]:,}'
-        + (f' · Togel {intel.get("total_ronde_togel", 0):,}' if intel.get('total_ronde_togel') else '')
-        + (f' · Lainnya {intel["total_ronde_lain"]:,}' if intel['total_ronde_lain'] else '')
-        + '_',
+        f'_Ronde terdeteksi: {_ringkas_hitungan_ronde(intel)}_',
     ]
     if lb:
         baris.append('')
@@ -1158,12 +1585,9 @@ def format_info_grup(intel, label_chat):
     p_sym = pref.get('prefix', '/')
     pref_str = f'`{p_sym}{pref.get("cmd_roulette", "roulette")}`, `{p_sym}{pref.get("cmd_spin", "spin")}`, `{p_sym}{pref.get("cmd_bj", "bj")}`'
     if intel.get('total_ronde_togel') or pref.get('cmd_togel') not in ('', 'togel'):
-        pref_str += f', `{p_sym}{pref.get("cmd_togel", "togel")}`'
+        pref_str += f', `{p_sym}{pref.get("cmd_togel", "togel")}`, `{p_sym}{pref.get("cmd_undi", "undi")}`'
 
-    ronde_str = f'Roulette: {intel["total_ronde_roulette"]:,} · BJ: {intel["total_ronde_bj"]:,}'
-    if intel.get('total_ronde_togel'):
-        ronde_str += f' · Togel: {intel["total_ronde_togel"]:,}'
-
+    ronde_str = _ringkas_hitungan_ronde(intel)
     baris = [
         f'📡 *Info Game Grup — {label_chat}*',
         f'• Pesan arsip: {intel.get("total_pesan", 0):,} | {ronde_str}',
@@ -1177,8 +1601,9 @@ def format_info_grup(intel, label_chat):
     semua_sal = intel.get('saldo_per_pemain') or {}
     if semua_sal:
         top_sal = sorted(semua_sal.items(), key=lambda kv: (kv[0] != 'BotKita', -kv[1]['saldo']))[:5]
+        sumber_lbl = ' *(via /top)*' if intel.get('sumber_saldo_mode') == 'top' else ''
         baris.append('')
-        baris.append('💰 *Saldo Terakhir Terlihat:*')
+        baris.append(f'💰 *Saldo Terakhir Terlihat{sumber_lbl}:*')
         for nm, info in top_sal:
             baris.append(f'• {nm}: *{info["saldo"]:,}* _({_fmt_waktu_singkat(info["ts"])})_')
 
@@ -1214,7 +1639,7 @@ def format_info_grup(intel, label_chat):
         baris.append('_Belum ada ronde game atau info saldo yang terekam di grup ini._')
     else:
         baris.append('')
-        baris.append('_Ketik `/gm rekor` (ATH semua member) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel`._')
+        baris.append('_Ketik `/gm rekor` (ATH semua member) · `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel frenzy`._')
 
     return '\n'.join(baris)
 
@@ -1246,6 +1671,8 @@ def kalibrasi_grup(db, chat_id, chat_name=''):
         pref_baru['cmd_bj'] = pref_lok['cmd_bj']
         if pref_lok.get('cmd_togel'):
             pref_baru['cmd_togel'] = pref_lok['cmd_togel']
+        if pref_lok.get('cmd_undi'):
+            pref_baru['cmd_undi'] = pref_lok['cmd_undi']
     if pref_lok.get('cmd_saldo'):
         pref_baru['cmd_saldo'] = pref_lok['cmd_saldo']
 
@@ -1273,7 +1700,7 @@ def kalibrasi_grup(db, chat_id, chat_name=''):
     if ai_parser_tersedia():
         ai_info = kalibrasi_profil_grup_ai(sampel_ai)
         if ai_info:
-            for k in ('bot_sender', 'prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_hit', 'cmd_stand', 'cmd_double', 'cmd_togel', 'cmd_saldo'):
+            for k in ('bot_sender', 'prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_hit', 'cmd_stand', 'cmd_double', 'cmd_togel', 'cmd_undi', 'cmd_saldo'):
                 if ai_info.get(k):
                     pref_baru[k] = ai_info[k]
             if ai_info.get('reply_to_bot'):
@@ -1294,8 +1721,8 @@ def kalibrasi_grup(db, chat_id, chat_name=''):
         f'`{pref_c}{pref_baru.get("cmd_spin", "spin")}`, '
         f'`{pref_c}{pref_baru.get("cmd_bj", "bj")}`, `{pref_c}{pref_baru.get("cmd_hit", "hit")}`, '
         f'`{pref_c}{pref_baru.get("cmd_stand", "stand")}`, `{pref_c}{pref_baru.get("cmd_double", "double")}`, '
-        f'`{pref_c}{pref_baru.get("cmd_togel", "togel")}`',
-        f'• Perintah cek saldo: `{pref_c}{pref_baru["cmd_saldo"]}`' if pref_baru.get('cmd_saldo') else '• Perintah cek saldo: _(belum terlihat di chat)_',
+        f'`{pref_c}{pref_baru.get("cmd_togel", "togel")}`, `{pref_c}{pref_baru.get("cmd_undi", "undi")}`',
+        f'• Perintah cek saldo: `{pref_c}{pref_baru["cmd_saldo"]}`' if pref_baru.get('cmd_saldo') else '• Perintah cek saldo: _(pakai `/top` untuk rekam saldo grup)_',
     ]
     if ai_info:
         baris.append(f'• AI Kalibrator: `{ai_info["ai_provider"]}` ✅')
@@ -1307,5 +1734,5 @@ def kalibrasi_grup(db, chat_id, chat_name=''):
     else:
         baris.append(f'• AI Parser: _{info_provider_ai()}_')
     baris.append('')
-    baris.append('Profil grup sudah tersimpan otomatis! Lanjut ketik `/gm info`, `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel`.')
+    baris.append('Profil grup sudah tersimpan otomatis! Lanjut ketik `/gm info`, `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel frenzy`.')
     return {'ok': True, 'pref': pref_baru, 'teks': '\n'.join(baris)}

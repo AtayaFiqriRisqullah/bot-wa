@@ -2054,6 +2054,279 @@ class TestBotWA(unittest.TestCase):
             self.assertIn('Top Rekor Saldo (ATH)', r_info_ath['teks'])
             self.assertIn('40,000', r_info_ath['teks'])
 
+    def test_sunday_mysteries_templates_top_only_togel_frenzy_dan_game_tambahan(self):
+        """Uji akurasi 100% template asli bot Sunday (MYSTERIES): /top-only saldo & ATH, Roulette, BJ, Togel 4D Colok + /undi Frenzy, Slot, Mines, Plinko."""
+        import api_lokal
+        from game_engine import arsip_db, ekstraktor_grup, game_agent, statistik_chat, togel_engine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = arsip_db.MemoriDB(os.path.join(tmpdir, 'memori_sunday.db'))
+            mgr = game_agent.GameAutoManager(db)
+            api_lokal.set_game_engine(db, mgr)
+
+            cid = '120363414576574128@g.us'
+            top_1 = (
+                '🏆 *Paling tajir di grup ini*\n\n'
+                '🥇 upal 🎩: *51.973*\n'
+                '🥈 Ataya 🃏: *18.863*\n'
+                '🥉 mai 🕵️: *14.000*\n'
+                '4. yasmin: *11.000*\n'
+                '5. Puffy: *10.728*\n'
+                '6. Miawr 🌸: *7.361*\n'
+                '7. K 🔥: *6.868*\n'
+                '8. Farhan: *4.215*\n'
+                '9. hanafi: *3.218*\n'
+                '10. dimz 🤑: *1.637*'
+            )
+            top_2 = (
+                '🏆 *Paling tajir di grup ini*\n\n'
+                '🥇 Ataya 🃏: *18.863*\n'
+                '🥈 mai 🕵️: *14.000*\n'
+                '🥉 yasmin: *11.000*\n'
+                '4. Puffy: *10.728*\n'
+                '5. Miawr 🌸: *7.361*\n'
+                '6. K 📘: *6.878*\n'
+                '7. Farhan: *4.215*\n'
+                '8. Sandy 🤑: *4.000*\n'
+                '9. hanafi: *3.218*\n'
+                '10. dimz 🤑: *1.637*'
+            )
+            top_3 = (
+                '🏆 *Paling tajir di grup ini*\n\n'
+                '🥇 Ataya 🃏: *21.726*\n'
+                '🥈 mai 🕵️: *14.000*\n'
+                '🥉 yasmin: *11.000*\n'
+                '4. Puffy: *10.728*\n'
+                '5. Miawr 🌸: *7.361*\n'
+                '6. K 📘: *6.518*\n'
+                '7. Farhan: *4.215*\n'
+                '8. Sandy 🤑: *3.926*\n'
+                '9. hanafi: *3.218*\n'
+                '10. dimz 🤑: *1.637*'
+            )
+            rl_lobby = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '🎰 *Roulette dibuka!*\n'
+                '@Ataya pasang *5.700* di *hitam*\n\n'
+                'Yang mau ikut: /roulette <taruhan> <pilihan>\n'
+                'Diputar dalam 20 detik, atau /spin buat langsung.'
+            )
+            rl_loss = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '🔴 *30 MERAH*\n\n'
+                '@Ataya: hitam ❌\n'
+                '   -5.700  •  Saldo: *0*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            bj_active = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '@Ataya: Q♣ 3♥ (13)\n'
+                'Dealer: 8♦ (8) + 1 tertutup\n\n'
+                '/hit • /stand'
+            )
+            bj_bust = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '💥 *Bust!* Lewat dari 21.\n'
+                '@Ataya: Q♣ 3♥ J♥ (23)\n'
+                'Dealer: 8♦ K♦ (18)\n\n'
+                '-500 kredit  •  Saldo: *0*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            tg_lobby = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '🎱 *Togel dibuka!*\n'
+                '@Ataya pasang *1* (colok) 50, *2* (colok) 50, *3* (colok) 50\n\n'
+                'Yang mau ikut: /togel <angka> <taruhan>\n'
+                'Diundi dalam 60 detik, atau /undi buat langsung.'
+            )
+            tg_res = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '🎱 *Keluar: 4 2 2 5*\n\n'
+                '@Ataya: 1 ❌, 2 ✅ x2,8, 3 ❌, 4 ✅ x2,8, 5 ✅ x2,8, 6 ❌, 7 ❌, 8 ❌, 9 ❌\n'
+                '   -30  •  Saldo: *470*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            slot_win = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '🍒 | 🍒 | 🍒\n'
+                '@Ataya: Slot x3 ✅\n'
+                '   +1.500  •  Saldo: *1.970*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            mines_loss = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '💣 *Kena bom!* Mines meledak.\n'
+                '@Ataya: Mines ❌\n'
+                '   -300  •  Saldo: *1.670*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            plinko_win = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                '⚪ *Plinko* mendarat di 2.5x!\n'
+                '@Ataya: Plinko ✅\n'
+                '   +250  •  Saldo: *1.920*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+
+            # 1. Verifikasi parser unit satu per satu pada template verbatim Sunday
+            self.assertTrue(statistik_chat.deteksi_lobby_roulette(rl_lobby))
+            self.assertIsNone(statistik_chat._ekstrak_ronde_roulette(rl_lobby))
+            self.assertTrue(statistik_chat.deteksi_lobby_togel(tg_lobby))
+            self.assertIsNone(togel_engine._ekstrak_ronde_togel(tg_lobby))
+
+            rec_rl = statistik_chat._ekstrak_ronde_roulette(rl_loss)
+            self.assertIsNotNone(rec_rl)
+            self.assertEqual(rec_rl['angka'], '30')
+            self.assertEqual(rec_rl['warna'], 'Merah')
+            self.assertEqual(rec_rl['menang'], False)
+
+            # BJ active hand: bukan hasil akhir, namun terbaca sempurna oleh parse_blackjack_hand_aktif (tanpa /double!)
+            self.assertIsNone(statistik_chat._ekstrak_ronde_blackjack(bj_active))
+            hand_s = game_agent.parse_blackjack_hand_aktif(bj_active)
+            self.assertIsNotNone(hand_s)
+            self.assertEqual(hand_s['player_total'], 13)
+            self.assertEqual(hand_s['dealer_upcard'], 8)
+            self.assertFalse(hand_s['can_double_prompt'])
+
+            # BJ Bust: terbaca kalah, skor 23 vs 18, delta -500
+            rec_bj = statistik_chat._ekstrak_ronde_blackjack(bj_bust)
+            self.assertIsNotNone(rec_bj)
+            self.assertEqual(rec_bj['hasil'], 'kalah')
+            self.assertEqual(rec_bj['skor_player'], 23)
+            self.assertEqual(rec_bj['skor_dealer'], 18)
+            self.assertEqual(ekstraktor_grup.ekstrak_delta_koin(bj_bust, outcome='kalah'), -500)
+
+            # Togel 4D ber-spasi: "4 2 2 5" -> "4225"
+            rec_tg = togel_engine._ekstrak_ronde_togel(tg_res)
+            self.assertIsNotNone(rec_tg)
+            self.assertEqual(rec_tg['angka_str'], '4225')
+
+            # Slot, Mines, Plinko tidak boleh pernah salah masuk Blackjack meski header mengandung emoji 🃏!
+            for tx_extra in (slot_win, mines_loss, plinko_win):
+                self.assertIsNone(statistik_chat._ekstrak_ronde_blackjack(tx_extra))
+
+            # 2. Masukkan seluruh kronologi ke SQLite dan uji ekstrak_intel_grup
+            db.rekam_pesan_batch(
+                cid,
+                [
+                    {'msg_id': 's1', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/top', 'ts': '2026-12-18T19:58:00+07:00'},
+                    {'msg_id': 's2', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': top_1, 'ts': '2026-12-18T19:58:01+07:00'},
+                    {'msg_id': 's3', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/top', 'ts': '2026-12-18T20:02:00+07:00'},
+                    {'msg_id': 's4', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': top_2, 'ts': '2026-12-18T20:02:01+07:00'},
+                    {'msg_id': 's5', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/top', 'ts': '2026-12-18T20:09:00+07:00'},
+                    {'msg_id': 's6', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': top_3, 'ts': '2026-12-18T20:09:01+07:00'},
+                    {'msg_id': 's7', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/roulette all hitam', 'ts': '2026-12-18T20:10:00+07:00'},
+                    {'msg_id': 's8', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': rl_lobby, 'ts': '2026-12-18T20:10:01+07:00'},
+                    {'msg_id': 's9', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/spin', 'ts': '2026-12-18T20:10:03+07:00'},
+                    {'msg_id': 's10', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': rl_loss, 'ts': '2026-12-18T20:10:05+07:00'},
+                    {'msg_id': 's11', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/bj 500', 'ts': '2026-12-18T20:11:00+07:00'},
+                    {'msg_id': 's12', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': bj_active, 'ts': '2026-12-18T20:11:01+07:00'},
+                    {'msg_id': 's13', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/hit', 'ts': '2026-12-18T20:11:03+07:00'},
+                    {'msg_id': 's14', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': bj_bust, 'ts': '2026-12-18T20:11:04+07:00'},
+                    {'msg_id': 's15', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/togel 1 2 3 4 5 6 7 8 9 50', 'ts': '2026-12-18T20:12:00+07:00'},
+                    {'msg_id': 's16', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': tg_lobby, 'ts': '2026-12-18T20:12:01+07:00'},
+                    {'msg_id': 's17', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/undi', 'ts': '2026-12-18T20:12:03+07:00'},
+                    {'msg_id': 's18', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': tg_res, 'ts': '2026-12-18T20:12:05+07:00'},
+                    {'msg_id': 's19', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/slot 500', 'ts': '2026-12-18T20:13:00+07:00'},
+                    {'msg_id': 's20', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': slot_win, 'ts': '2026-12-18T20:13:02+07:00'},
+                    {'msg_id': 's21', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/mines 300', 'ts': '2026-12-18T20:14:00+07:00'},
+                    {'msg_id': 's22', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': mines_loss, 'ts': '2026-12-18T20:14:02+07:00'},
+                    {'msg_id': 's23', 'sender_jid': 'ataya@s.whatsapp.net', 'sender_name': 'Ataya', 'text': '/plinko 100', 'ts': '2026-12-18T20:15:00+07:00'},
+                    {'msg_id': 's24', 'sender_jid': 'sun@s.whatsapp.net', 'sender_name': 'Sunday', 'text': plinko_win, 'ts': '2026-12-18T20:15:02+07:00'},
+                ],
+                chat_name='olduj',
+            )
+
+            intel = ekstraktor_grup.ekstrak_intel_grup(db, cid, izinkan_ai_fallback=False)
+            self.assertEqual(intel['bot_terdeteksi'], 'Sunday')
+            self.assertEqual(intel['sumber_saldo_mode'], 'top')
+            self.assertEqual(intel['total_ronde_roulette'], 1)
+            self.assertEqual(intel['total_ronde_bj'], 1)
+            self.assertEqual(intel['total_ronde_togel'], 1)
+            self.assertEqual(intel['total_ronde_slot'], 1)
+            self.assertEqual(intel['total_ronde_mines'], 1)
+            self.assertEqual(intel['total_ronde_plinko'], 1)
+
+            # Saldo & ATH HANYA dari `/top`: Ataya tetap 21.726 (tidak tertimpa 0/470/1.920 dari ronde!)
+            self.assertEqual(intel['saldo_per_pemain']['Ataya']['saldo'], 21726)
+            self.assertEqual(intel['rekor_saldo_per_pemain']['upal']['saldo'], 51973)
+            # K 🔥 (6.868) dan K 📘 (6.878 -> 6.518) menyatu jadi 1 entitas 'K'
+            self.assertEqual(intel['rekor_saldo_per_pemain']['K']['saldo'], 6878)
+            self.assertEqual(intel['saldo_per_pemain']['K']['saldo'], 6518)
+            self.assertEqual(intel['top_rekor_saldo'][0]['nama'], 'upal')
+            self.assertEqual(intel['top_rekor_saldo'][0]['rekor_saldo'], 51973)
+            self.assertEqual(intel['top_rekor_saldo'][1]['nama'], 'Ataya')
+            self.assertEqual(intel['top_rekor_saldo'][1]['rekor_saldo'], 21726)
+
+            # Akurasi Win/Loss & Net Koin Ataya:
+            # RL(-5700, L), BJ(-500, L), Togel(-30, L), Slot(+1500, W), Mines(-300, L), Plinko(+250, W)
+            # Total: W=2, L=4, Net = -5700 - 500 - 30 + 1500 - 300 + 250 = -4780
+            lb_map = {p['nama']: p for p in intel['leaderboard']}
+            self.assertEqual(lb_map['Ataya']['menang'], 2)
+            self.assertEqual(lb_map['Ataya']['kalah'], 4)
+            self.assertEqual(lb_map['Ataya']['net_koin'], -4780)
+            self.assertAlmostEqual(lb_map['Ataya']['wr'], 33.33, places=1)
+            # Miawr tidak pernah main di kronologi ini -> TIDAK BOLEH muncul di leaderboard menang/kalah!
+            self.assertNotIn('Miawr', lb_map)
+
+            # 3. Togel Colok Bebas auto-detect + Togel Frenzy (`/gm togel frenzy` -> otomatis kirim `/undi`)
+            dec_tg = togel_engine.keputusan_togel(db, cid, saldo=5000, min_bet=50, max_bet=200)
+            self.assertEqual(dec_tg['togel_mode'], 'colok')
+            self.assertEqual(dec_tg['cmd_undi'], 'undi')
+            self.assertRegex(dec_tg['command'], r'^/togel [0-9] 50$')
+
+            t0 = 9000.0
+            r_tf = api_lokal.game_control(
+                api_lokal.GameControlBody(chat_id=cid, is_group=True, is_owner=True, teks='/gm togel frenzy 50 5x modal 1000', bot_phone='628999')
+            )
+            self.assertTrue(r_tf['ok'])
+            self.assertIn('⚡FRENZY', r_tf['teks'])
+            self.assertIn('/undi', r_tf['teks'])
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 1.0
+            p_tg = mgr.poll_aksi(sekarang_mono=t0 + 1.1)
+            self.assertEqual(len(p_tg['actions']), 1)
+            self.assertRegex(p_tg['actions'][0]['text'], r'^/togel [0-9] 50$')
+            self.assertEqual(mgr._sesi[cid]['state'], 'WAITING_TOGEL_CONFIRM')
+            digit_kita = mgr._sesi[cid]['current_choice']
+
+            # Sunday membalas "Togel dibuka!" -> Togel Frenzy LANGSUNG antrekan `/undi`!
+            ev_tl = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tl_1',
+                sender_name='Sunday',
+                text=tg_lobby,
+                bot_phone='628999',
+                sekarang_mono=t0 + 2.0,
+            )
+            self.assertTrue(ev_tl['handled'])
+            self.assertEqual(ev_tl['decision'], '/undi')
+            self.assertEqual(mgr._sesi[cid]['state'], 'QUEUED_UNDI')
+
+            p_u = mgr.poll_aksi(sekarang_mono=t0 + 3.0)
+            self.assertEqual(p_u['actions'][0]['text'], '/undi')
+            self.assertEqual(mgr._sesi[cid]['state'], 'WAITING_UNDI_RESULT')
+
+            # Sunday membalas hasil 4D yang memuat digit_kita -> menang Colok Bebas!
+            tg_win_msg = (
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n'
+                f'🎱 *Keluar: {digit_kita} 9 8 7*\n\n'
+                f'@628999: {digit_kita} ✅ x2,8\n'
+                '   +90  •  Saldo: *1.090*\n\n'
+                '_Ada rahasia yang memang nggak boleh kamu tahu._'
+            )
+            ev_tw = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tr_1',
+                sender_name='Sunday',
+                text=tg_win_msg,
+                bot_phone='628999',
+                sekarang_mono=t0 + 4.0,
+            )
+            self.assertTrue(ev_tw['handled'])
+            self.assertEqual(mgr._sesi[cid]['menang'], 1)
+            self.assertEqual(mgr._sesi[cid]['saldo'], 1090)
+            mgr.hentikan_sesi(cid)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
