@@ -3103,6 +3103,309 @@ class TestBotWA(unittest.TestCase):
             self.assertTrue(p_lob_retry['game_session_active'])
             mgr.hentikan_sesi(cid_rl)
 
+    def test_blackjack_split_das_dan_tiga_strategi_paroli_bold_pct(self):
+        from game_engine import arsip_db
+        from game_engine.game_agent import (
+            GameAutoManager,
+            hitung_bet_blackjack,
+            hitung_bet_mines,
+            jalankan_perintah_game_lokal,
+            keputusan_blackjack,
+            parse_blackjack_hand_aktif,
+        )
+        from game_engine.statistik_chat import _ekstrak_ronde_blackjack
+
+        # 1. Verifikasi EV 52-dek Eksak untuk /split + DAS (Basic Strategy Single-Deck S17 DAS)
+        self.assertEqual(
+            keputusan_blackjack(12, 10, is_soft=True, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[11, 11])['aksi'],
+            'split',
+        )
+        self.assertEqual(
+            keputusan_blackjack(16, 10, is_soft=False, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[8, 8])['aksi'],
+            'split',
+        )
+        # K+J (10-10 = 20) TIDAK boleh di-split (wajib stand!)
+        self.assertEqual(
+            keputusan_blackjack(20, 9, is_soft=False, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[10, 10])['aksi'],
+            'stand',
+        )
+        # 5-5 vs 6 wajib /double (bukan /split!)
+        self.assertEqual(
+            keputusan_blackjack(10, 6, is_soft=False, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[5, 5])['aksi'],
+            'double',
+        )
+        # 9-9 vs 7 wajib stand, 9-9 vs 6 wajib split
+        self.assertEqual(
+            keputusan_blackjack(18, 7, is_soft=False, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[9, 9])['aksi'],
+            'stand',
+        )
+        self.assertEqual(
+            keputusan_blackjack(18, 6, is_soft=False, num_cards=2, can_double=True, can_split=True, can_das=True, player_cards=[9, 9])['aksi'],
+            'split',
+        )
+
+        # 2. Verifikasi parser template ASLI Sunday ORACLE untuk /split (4 tahap)
+        msg_kj = (
+            '[ 👾 *O R A C L E* 👾 ] >_\n\n'
+            '@Ataya: K♠️ J❤️ (20)\n'
+            'Dealer: 9♠️ (9) + 1 tertutup\n\n'
+            '/hit • /stand • /double • /split'
+        )
+        h_kj = parse_blackjack_hand_aktif(msg_kj)
+        self.assertIsNotNone(h_kj)
+        self.assertTrue(h_kj['can_split_prompt'])
+        self.assertEqual(h_kj['raw_player_cards'], [10, 10])
+        self.assertIsNone(_ekstrak_ronde_blackjack(msg_kj))
+
+        msg_t1 = (
+            '[ 👾 *O R A C L E* 👾 ] >_\n\n'
+            '@Ataya, giliran *tangan 1*\n'
+            '👉 Tangan 1: 8♠️ 3♣️ (11)\n'
+            'Tangan 2: 8❤️ 10♦️ (18)\n'
+            'Dealer: 6♠️ (6) + 1 tertutup\n\n'
+            '/hit • /stand • /double'
+        )
+        h_t1 = parse_blackjack_hand_aktif(msg_t1)
+        self.assertIsNotNone(h_t1)
+        self.assertTrue(h_t1['in_split'])
+        self.assertEqual(h_t1['split_hand_idx'], 1)
+        self.assertEqual(h_t1['player_total'], 11)
+        self.assertEqual(h_t1['raw_player_cards'], [8, 3])
+        self.assertEqual(h_t1['extra_removed_cards'], [8, 10])
+        self.assertIsNone(_ekstrak_ronde_blackjack(msg_t1))
+
+        msg_t2 = (
+            '[ 👾 *O R A C L E* 👾 ] >_\n\n'
+            '@Ataya, giliran *tangan 2*\n'
+            'Tangan 1: 8♠️ 3♣️ 10♣️ (21) ✅ menang\n'
+            '👉 Tangan 2: 8❤️ 10♦️ (18)\n'
+            'Dealer: 6♠️ (6) + 1 tertutup\n\n'
+            '/hit • /stand • /double'
+        )
+        h_t2 = parse_blackjack_hand_aktif(msg_t2)
+        self.assertIsNotNone(h_t2)
+        self.assertTrue(h_t2['in_split'])
+        self.assertEqual(h_t2['split_hand_idx'], 2)
+        self.assertEqual(h_t2['player_total'], 18)
+        self.assertEqual(h_t2['extra_removed_cards'], [8, 3, 10])
+        self.assertIsNone(_ekstrak_ronde_blackjack(msg_t2))
+
+        msg_impas = (
+            '[ 👾 *O R A C L E* 👾 ] >_\n\n'
+            '🤝 *Impas.*\n'
+            '@Ataya\n'
+            'Tangan 1: K♠️ 5♣️ 7♣️ (22) 💥 bust\n'
+            'Tangan 2: J❤️ 10♦️ (20) ✅ menang\n'
+            'Dealer: 9♠️ 6♣️ 8♠️ (23)\n\n'
+            '+0 kredit  •  Saldo: *3.920*'
+        )
+        self.assertIsNone(parse_blackjack_hand_aktif(msg_impas))
+        rec_imp = _ekstrak_ronde_blackjack(msg_impas)
+        self.assertIsNotNone(rec_imp)
+        self.assertEqual(rec_imp['hasil'], 'seri')
+        self.assertEqual(rec_imp['pemain'], 'Ataya')
+
+        # 3. Verifikasi alur LIVE auto-play BJ `/split` -> DAS `/double` Tangan 1 -> `/stand` Tangan 2 -> `Impas` + fallback tolak split
+        with tempfile.TemporaryDirectory() as tmp:
+            db = arsip_db.MemoriDB(os.path.join(tmp, 'test_split_strat.db'))
+            mgr = GameAutoManager(db)
+            cid = '120363999888777666@g.us'
+            t0 = 30000.0
+            mgr.mulai_sesi(
+                cid,
+                game='blackjack',
+                modal_awal=10000,
+                min_bet=500,
+                max_bet=2000,
+                stop_loss=5000,
+                take_profit=5000,
+                bot_sender='Sunday',
+                sekarang_mono=t0,
+            )
+            p0 = mgr.poll_aksi(sekarang_mono=t0 + 2.0)
+            self.assertEqual(p0['actions'][0]['text'], '/bj 500')
+
+            # Deal pair 8-8 vs 6 -> kirim /split
+            ev1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp1',
+                sender_name='Sunday',
+                text=(
+                    '[ 👾 *O R A C L E* 👾 ] >_\n\n'
+                    '@Ataya: 8♠️ 8❤️ (16)\n'
+                    'Dealer: 6♠️ (6) + 1 tertutup\n\n'
+                    '/hit • /stand • /double • /split'
+                ),
+                sekarang_mono=t0 + 3.0,
+            )
+            self.assertEqual(ev1['decision'], '/split')
+            self.assertTrue(mgr._sesi[cid]['bj_in_split'])
+            p_sp = mgr.poll_aksi(sekarang_mono=t0 + 12.0)
+            self.assertEqual(p_sp['actions'][0]['text'], '/split')
+
+            # Giliran Tangan 1: 8♠ 3♣ (11) vs 6♠ -> DAS wajib kirim /double!
+            ev2 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp2',
+                sender_name='Sunday',
+                text=msg_t1,
+                sekarang_mono=t0 + 13.0,
+            )
+            self.assertEqual(ev2['decision'], '/double')
+            self.assertEqual(mgr._sesi[cid]['bj_split_idx'], 1)
+            self.assertEqual(mgr._sesi[cid]['bj_split_doubles'], 1)
+            p_t1 = mgr.poll_aksi(sekarang_mono=t0 + 22.0)
+            self.assertEqual(p_t1['actions'][0]['text'], '/double')
+
+            # Giliran Tangan 2: 8♥ 10♦ (18) vs 6♠ -> wajib /stand!
+            ev3 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp3',
+                sender_name='Sunday',
+                text=msg_t2,
+                sekarang_mono=t0 + 23.0,
+            )
+            self.assertEqual(ev3['decision'], '/stand')
+            self.assertEqual(mgr._sesi[cid]['bj_split_idx'], 2)
+            p_t2 = mgr.poll_aksi(sekarang_mono=t0 + 32.0)
+            self.assertEqual(p_t2['actions'][0]['text'], '/stand')
+
+            # Hasil akhir split Impas -> reset state split & lanjut ronde berikutnya
+            ev4 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp4',
+                sender_name='Sunday',
+                text=msg_impas.replace('*3.920*', '*10.000*'),
+                sekarang_mono=t0 + 33.0,
+            )
+            self.assertTrue(ev4['handled'])
+            self.assertEqual(mgr._sesi[cid]['seri'], 1)
+            self.assertEqual(mgr._sesi[cid]['ronde_selesai'], 1)
+            self.assertFalse(mgr._sesi[cid]['bj_in_split'])
+            self.assertEqual(mgr._sesi[cid]['bj_split_doubles'], 0)
+
+            # Ronde 2: Uji fallback bila /split ditolak oleh bot teman -> langsung fallback tanpa nyangkut
+            p_r2 = mgr.poll_aksi(sekarang_mono=t0 + 45.0)
+            self.assertEqual(p_r2['actions'][0]['text'], '/bj 500')
+            ev_r2 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp_r2',
+                sender_name='Sunday',
+                text='@Ataya: 8♠️ 8❤️ (16)\nDealer: 10♠️ (10) + 1 tertutup\n/hit • /stand • /double • /split',
+                sekarang_mono=t0 + 46.0,
+            )
+            self.assertEqual(ev_r2['decision'], '/split')
+            mgr.poll_aksi(sekarang_mono=t0 + 55.0)
+            ev_tolak = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sp_tolak',
+                sender_name='Sunday',
+                text='⚠️ Tidak bisa split pada ronde ini!',
+                sekarang_mono=t0 + 56.0,
+            )
+            self.assertTrue(ev_tolak['handled'])
+            self.assertIn(ev_tolak['decision'], ('/hit', '/stand'))
+            self.assertFalse(mgr._sesi[cid]['bj_in_split'])
+            mgr.hentikan_sesi(cid)
+
+            # 4. Uji 3 Strategi Bet: `paroli` (default), `bold` (Bold Play), `pct` (Percentage), + `flat`
+            # 4a. Bold Play BJ (modal 10k, TP +10k, SL -4k)
+            b1, _ = hitung_bet_blackjack(10000, 200, 10000, modal_awal=10000, take_profit=10000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(b1, 4000)
+            b2, _ = hitung_bet_blackjack(14000, 200, 14000, modal_awal=10000, take_profit=10000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(b2, 6000)  # Pas butuh TP (+6k untuk tembus 20k)
+            b3, _ = hitung_bet_blackjack(8000, 200, 8000, modal_awal=10000, take_profit=10000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(b3, 2000)  # Batas sisa SL (-2k lagi kena -4k)
+            b4, _ = hitung_bet_blackjack(6000, 200, 6000, modal_awal=10000, take_profit=10000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(b4, 0)     # Lantai SL tercapai -> 0
+
+            # 4b. Bold Play Mines 3 bom 3 buka (x1.43, modal 20k, TP +7k, SL -4k)
+            m1, _ = hitung_bet_mines(20000, 500, 20000, bom=3, target_buka=3, modal_awal=20000, take_profit=7000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(m1, 4000)
+            m2, _ = hitung_bet_mines(21720, 500, 21720, bom=3, target_buka=3, modal_awal=20000, take_profit=7000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(m2, 5720)  # Press profit + SL (kelipatan 10 rapi)
+            m3, _ = hitung_bet_mines(24171, 500, 24171, bom=3, target_buka=3, modal_awal=20000, take_profit=7000, stop_loss=4000, mode_bet='bold')
+            self.assertEqual(m3, 6580)  # Pas target TP: ceil(2829 / 0.43) = 6580
+
+            # 4c. Percentage (`pct`) 10% saldo berjalan (naik saat profit, turun saat loss)
+            p_a, _ = hitung_bet_mines(20000, 200, 10000, bom=3, target_buka=3, modal_awal=20000, take_profit=15000, stop_loss=8000, mode_bet='pct', bet_pct=10.0)
+            self.assertEqual(p_a, 2000)
+            p_b, _ = hitung_bet_mines(30000, 200, 10000, bom=3, target_buka=3, modal_awal=20000, take_profit=15000, stop_loss=8000, mode_bet='pct', bet_pct=10.0)
+            self.assertEqual(p_b, 3000)
+            p_c, _ = hitung_bet_mines(15000, 200, 10000, bom=3, target_buka=3, modal_awal=20000, take_profit=15000, stop_loss=8000, mode_bet='pct', bet_pct=10.0)
+            self.assertEqual(p_c, 1500)
+
+            # 4d. Uji CLI `/gm` end-to-end: `/gm bj 10rb +10rb -4rb bold` + SL guard pada /double & dynamic _max_bet_ronde
+            res_bold = jalankan_perintah_game_lokal(
+                mgr,
+                db,
+                '/gm bj 10rb +10rb -4rb bold @Sunday',
+                chat_id=cid,
+                is_group=True,
+            )
+            self.assertTrue(res_bold['ok'])
+            self.assertIn('(bold)', res_bold['teks'])
+            self.assertEqual(mgr._sesi[cid]['bet_mode'], 'bold')
+            self.assertEqual(mgr._sesi[cid]['current_bet'], 4000)
+
+            # Saat ronde 1 bertaruh 4.000 (= penuh sisa SL 4.000), mendapat 11 vs 6 -> Bold Play SL guard blok /double -> kirim /hit!
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 99.0
+            mgr.poll_aksi(sekarang_mono=t0 + 100.0)
+            ev_dbl_guard = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='bg_11',
+                sender_name='Sunday',
+                text='@Ataya: 6♠️ 5❤️ (11)\nDealer: 6♣️ (6) + 1 tertutup\n/hit • /stand • /double',
+                sekarang_mono=t0 + 101.0,
+            )
+            self.assertEqual(ev_dbl_guard['decision'], '/hit')
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 102.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 103.0)['actions'][0]['text'], '/hit')
+            # Menang ronde 1 (+4.000 -> saldo 14.000): ronde 2 otomatis skala max_bet & pasang pas TP 6.000!
+            mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='bg_win',
+                sender_name='Sunday',
+                text='🎉 *Menang!*\n@Ataya: 6♠️ 5❤️ 10♦️ (21)\nDealer: 6♣️ 10♠️ 9♦️ (25)\n+4.000 kredit • Saldo: *14.000*',
+                sekarang_mono=t0 + 105.0,
+            )
+            self.assertEqual(mgr._sesi[cid]['current_bet'], 6000)
+            mgr.hentikan_sesi(cid)
+
+            # 4e. Uji `/gm mines 20rb +7rb -4rb pct10`, `/gm set pct 8%`, dan saran manual `/gm bj 8 8 vs 10`
+            res_pct = jalankan_perintah_game_lokal(
+                mgr,
+                db,
+                '/gm mines 20rb +7rb -4rb pct10 @Sunday',
+                chat_id=cid,
+                is_group=True,
+            )
+            self.assertTrue(res_pct['ok'])
+            self.assertIn('(pct 10%)', res_pct['teks'])
+            self.assertEqual(mgr._sesi[cid]['bet_mode'], 'pct')
+            self.assertEqual(mgr._sesi[cid]['bet_pct'], 10.0)
+            self.assertEqual(mgr._sesi[cid]['current_bet'], 2000)
+            mgr.hentikan_sesi(cid)
+
+            res_set = jalankan_perintah_game_lokal(
+                mgr,
+                db,
+                '/gm set pct 8%',
+                chat_id=cid,
+                is_group=True,
+            )
+            self.assertTrue(res_set['ok'])
+            pref_saved = db.baca_pref_game(cid)
+            self.assertEqual(pref_saved.get('bet_mode'), 'pct')
+            self.assertEqual(pref_saved.get('bet_pct'), 8.0)
+
+            res_saran_sp = jalankan_perintah_game_lokal(mgr, db, '/gm bj 8 8 vs 10', chat_id=cid, is_group=True)
+            self.assertTrue(res_saran_sp['ok'])
+            self.assertIn('/split', res_saran_sp['teks'])
+            res_saran_kj = jalankan_perintah_game_lokal(mgr, db, '/gm bj K J vs 9', chat_id=cid, is_group=True)
+            self.assertTrue(res_saran_kj['ok'])
+            self.assertIn('/stand', res_saran_kj['teks'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -281,26 +281,63 @@ def _peluang_stand_dari_dist(total, dist_dealer):
     return pw, pp, pl
 
 
+def _hitung_ev_split_blackjack(
+    pair_card,
+    dealer_upcard,
+    *,
+    can_das=True,
+    hit_soft_17=False,
+    bust_scale=1.0,
+    dealer_peek=True,
+    split_aces_one_card=False,
+):
+    """Hitung EV eksak `/split` (2 tangan) memakai 52-Card Composition DP + DAS + Dealer-Peek."""
+    pc = max(2, min(11, int(pair_card)))
+    up = max(2, min(11, int(dealer_upcard)))
+    probs_next = _peluang_kartu_dari_dek([pc, pc, up], jumlah_dek=1)
+    ev_1_tangan = 0.0
+    for c_next, prob in probs_next:
+        nt, ns = _tambah_kartu_bj(pc, pc == 11, c_next)
+        res_sub = _hitung_ev_blackjack(
+            nt,
+            ns,
+            up,
+            can_double=(False if (pc == 11 and split_aces_one_card) else bool(can_das)),
+            hit_soft_17=hit_soft_17,
+            bust_scale=bust_scale,
+            player_cards=[pc, c_next],
+            extra_removed_cards=[pc],
+            dealer_peek=dealer_peek,
+            can_split=False,
+        )
+        ev_1_tangan += prob * (res_sub['ev_stand'] if (pc == 11 and split_aces_one_card) else res_sub['ev_terbaik'])
+    return 2.0 * ev_1_tangan
+
+
 def _hitung_ev_blackjack(
     player_total,
     is_soft,
     dealer_upcard,
     *,
     can_double=True,
+    can_split=False,
+    can_das=True,
     hit_soft_17=False,
     bust_scale=1.0,
     player_cards=None,
+    extra_removed_cards=None,
     dealer_peek=True,
     sisa_tp=None,
     sisa_sl=None,
     current_bet=None,
 ):
-    """Hitung EV eksak untuk Stand, Hit, dan Double memakai 52-Card Composition DP, Dealer-Peek, & Goal-Aware Guard."""
+    """Hitung EV eksak untuk Stand, Hit, Double, dan Split memakai 52-Card Composition DP, Dealer-Peek, & Goal-Aware Guard."""
     up = max(2, min(11, int(dealer_upcard)))
     kartu_p = [int(c) for c in (player_cards or []) if c is not None]
-    comp_dep = bool(kartu_p)
+    kartu_extra = [int(c) for c in (extra_removed_cards or []) if c is not None]
+    comp_dep = bool(kartu_p or kartu_extra)
     if comp_dep:
-        probs_kartu = _peluang_kartu_dari_dek(kartu_p + [up], jumlah_dek=1)
+        probs_kartu = _peluang_kartu_dari_dek(kartu_p + kartu_extra + [up], jumlah_dek=1)
         dist_teori = _distribusi_dealer_komposisi(up, probs_kartu, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)
     else:
         probs_kartu = _PELUANG_KARTU_BJ
@@ -364,6 +401,34 @@ def _hitung_ev_blackjack(
             if double_goal_adjusted:
                 ev_d_eff = (pw_d * win_u) - (pl_d * loss_u)
 
+    ev_sp = None
+    ev_sp_eff = None
+    split_goal_adjusted = False
+    if can_split and len(kartu_p) == 2 and kartu_p[0] == kartu_p[1]:
+        ev_sp = _hitung_ev_split_blackjack(
+            kartu_p[0],
+            up,
+            can_das=can_das,
+            hit_soft_17=hit_soft_17,
+            bust_scale=bust_scale,
+            dealer_peek=dealer_peek,
+        )
+        ev_sp_eff = ev_sp
+        if current_bet is not None and float(current_bet) > 0:
+            cb = float(current_bet)
+            penalti_sp = 0.0
+            if sisa_tp is not None and 0 < float(sisa_tp) <= cb and ev_sp > 0:
+                # 1 kemenangan biasa sudah menembus TP -> kurangi insentif split tipis berisiko 2x
+                penalti_sp += 0.12
+                split_goal_adjusted = True
+            if sisa_sl is not None and 0 < float(sisa_sl) < cb * 2.0:
+                # Dekat Stop-Loss -> beri penalti overshoot SL sehingga split tipis (2-2/3-3/4-4) dilewati,
+                # namun split krusial (A-A, 8-8) tetap dijalankan!
+                penalti_sp += 0.15 * max(0.0, 2.0 - (float(sisa_sl) / cb))
+                split_goal_adjusted = True
+            if split_goal_adjusted:
+                ev_sp_eff = ev_sp - penalti_sp
+
     p_bust_hit = sum(
         prob for c, prob in probs_kartu
         if _tambah_kartu_bj(player_total, is_soft, c)[0] > 21
@@ -373,8 +438,15 @@ def _hitung_ev_blackjack(
     kandidat = [('stand', ev_s), ('hit', ev_h)]
     if ev_d_eff is not None:
         kandidat.append(('double', ev_d_eff))
+    if ev_sp_eff is not None:
+        kandidat.append(('split', ev_sp_eff))
     aksi_terbaik, ev_skor = max(kandidat, key=lambda kv: kv[1])
-    ev_terbaik = ev_d if aksi_terbaik == 'double' else ev_skor
+    if aksi_terbaik == 'double':
+        ev_terbaik = ev_d
+    elif aksi_terbaik == 'split':
+        ev_terbaik = ev_sp
+    else:
+        ev_terbaik = ev_skor
     return {
         'aksi': aksi_terbaik,
         'ev_terbaik': ev_terbaik,
@@ -382,7 +454,9 @@ def _hitung_ev_blackjack(
         'ev_hit': ev_h,
         'ev_double': ev_d,
         'ev_double_goal': ev_d_eff,
-        'double_goal_adjusted': double_goal_adjusted,
+        'ev_split': ev_sp,
+        'ev_split_goal': ev_sp_eff,
+        'double_goal_adjusted': double_goal_adjusted or split_goal_adjusted,
         'composition_dependent': comp_dep,
         'dealer_peek': bool(dealer_peek),
         'p_bust_hit': p_bust_hit,
@@ -451,10 +525,11 @@ def parse_kartu_dari_segmen(segmen):
 
 
 def parse_blackjack_hand_aktif(teks):
-    """Parse pesan kondisi tangan Blackjack aktif (tengah ronde) dari bot teman.
+    """Parse pesan kondisi tangan Blackjack aktif (tengah ronde, termasuk mode `/split` 2 tangan) dari bot teman.
 
     Mengembalikan dict:
-      {player_total, is_soft, num_cards, dealer_upcard, can_double_prompt, raw_player_cards}
+      {player_total, is_soft, num_cards, dealer_upcard, can_double_prompt, can_split_prompt,
+       in_split, split_hand_idx, raw_player_cards, extra_removed_cards}
     atau None jika bukan pesan tangan aktif.
     """
     s = _bersihkan_format_wa(teks or '').strip()
@@ -467,12 +542,29 @@ def parse_blackjack_hand_aktif(teks):
     if _ekstrak_ronde_blackjack(s) is not None:
         return None
 
+    # Deteksi mode /split Sunday:
+    # "@Ataya, giliran tangan 1\n👉 Tangan 1: K♠️ 5♣️ (15)\nTangan 2: J❤️ 10♦️ (20)\nDealer: 9♠️ (9) + 1 tertutup"
+    m_giliran = re.search(r'\bgiliran\s+tangan\s*([12])\b', s, re.IGNORECASE)
+    active_split_idx = int(m_giliran.group(1)) if m_giliran else 0
+    tangan_split = {}
+    tangan_split_marked = 0
+
     player_info = None
     player_has_suit = False
     dealer_up = None
     dealer_has_suit = False
 
     for baris in s.splitlines():
+        m_sp = re.match(r'^\s*(👉|▶|►|->|•)?\s*tangan\s*([12])\s*:\s*(.+)$', baris.strip(), re.IGNORECASE)
+        if m_sp:
+            idx_sp = int(m_sp.group(2))
+            if m_sp.group(1) and m_sp.group(1).strip() in ('👉', '▶', '►', '->'):
+                tangan_split_marked = idx_sp
+            info_sp = parse_kartu_dari_segmen(m_sp.group(3))
+            if info_sp:
+                tangan_split[idx_sp] = info_sp
+            continue
+
         m_p_line = _POLA_BARIS_PLAYER.search(baris)
         if m_p_line and not player_has_suit:
             seg_p = baris[m_p_line.start():]
@@ -526,13 +618,26 @@ def parse_blackjack_hand_aktif(teks):
                     tok = m_dt.group(1) or (m_dt.group(2) if m_dt.lastindex >= 2 else '') or (m_dt.group(3) if m_dt.lastindex >= 3 else '')
                     dealer_up = _nilai_token_kartu(tok)
 
+    in_split = False
+    split_hand_idx = 0
+    extra_removed_cards = []
+    if tangan_split:
+        in_split = True
+        pilih_idx = tangan_split_marked or active_split_idx or min(tangan_split.keys())
+        if pilih_idx in tangan_split and 2 <= tangan_split[pilih_idx]['total'] <= 21:
+            player_info = tangan_split[pilih_idx]
+            split_hand_idx = pilih_idx
+            for idx_other, info_other in tangan_split.items():
+                if idx_other != pilih_idx:
+                    extra_removed_cards.extend(info_other.get('cards') or [])
+
     if player_info is None or dealer_up is None:
         return None
     # Pastikan ada konteks blackjack (suit kartu, prompt hit/stand, atau kata blackjack/dealer)
     if not (_POLA_PROMPT_AKSI_BJ.search(s) or re.search(r'(?:blackjack|\bbj\b|dealer|bandar|♠|♥|♦|♣|🃏)', s, re.IGNORECASE)):
         return None
 
-    # Bot seperti Sunday mendukung `/double` pada 2 kartu awal meski teks prompt hanya menampilkan `/hit • /stand`.
+    # Bot seperti Sunday mendukung `/double` pada 2 kartu awal (termasuk setelah `/split` = DAS).
     # Hanya matikan `/double` jika pesan bot secara eksplisit melarang double.
     double_dilarang = bool(
         re.search(
@@ -543,6 +648,8 @@ def parse_blackjack_hand_aktif(teks):
         )
     )
     can_double_prompt = not double_dilarang
+    # `/split` aktif saat prompt bot secara eksplisit menawarkan `/split` (mis. `/hit • /stand • /double • /split`)
+    can_split_prompt = bool(re.search(r'[/.!#]split\b', s, re.IGNORECASE))
 
     return {
         'player_total': int(player_info['total']),
@@ -550,7 +657,11 @@ def parse_blackjack_hand_aktif(teks):
         'num_cards': int(player_info['num_cards']),
         'dealer_upcard': int(dealer_up),
         'can_double_prompt': can_double_prompt,
+        'can_split_prompt': can_split_prompt,
+        'in_split': in_split,
+        'split_hand_idx': split_hand_idx,
         'raw_player_cards': player_info.get('cards') or [],
+        'extra_removed_cards': extra_removed_cards,
     }
 
 
@@ -660,8 +771,11 @@ def keputusan_blackjack(
     is_soft=False,
     num_cards=2,
     can_double=True,
+    can_split=False,
+    can_das=True,
     hit_soft_17=False,
     player_cards=None,
+    extra_removed_cards=None,
     dealer_peek=True,
     sisa_tp=None,
     sisa_sl=None,
@@ -674,8 +788,9 @@ def keputusan_blackjack(
     cmd_hit='hit',
     cmd_stand='stand',
     cmd_double='double',
+    cmd_split='split',
 ):
-    """Hitung keputusan lokal eksak Blackjack (/hit, /stand, atau /double) dengan 52-Card DP, Dealer-Peek, & Goal-Aware."""
+    """Hitung keputusan lokal eksak Blackjack (/hit, /stand, /double, atau /split) dengan 52-Card DP, Dealer-Peek, & Goal-Aware."""
     p_tot = int(player_total)
     d_up = int(dealer_upcard)
     if p_tot >= 21:
@@ -687,8 +802,10 @@ def keputusan_blackjack(
             'ev_hit': -1.0,
             'ev_double': None,
             'ev_double_goal': None,
+            'ev_split': None,
+            'ev_split_goal': None,
             'double_goal_adjusted': False,
-            'composition_dependent': bool(player_cards),
+            'composition_dependent': bool(player_cards or extra_removed_cards),
             'dealer_peek': bool(dealer_peek),
             'p_bust_hit': 1.0,
             'p_dealer_bust': _distribusi_dealer_teori(d_up, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)[5],
@@ -698,14 +815,19 @@ def keputusan_blackjack(
     else:
         profil = profil_arsip if profil_arsip is not None else ekstrak_profil_blackjack_arsip(db, chat_id, pengirim=pengirim)
         boleh_double = bool(can_double and int(num_cards) <= 2)
+        kartu_cek = [int(c) for c in (player_cards or []) if c is not None]
+        boleh_split = bool(can_split and len(kartu_cek) == 2 and kartu_cek[0] == kartu_cek[1])
         ev_info = _hitung_ev_blackjack(
             p_tot,
             bool(is_soft),
             d_up,
             can_double=boleh_double,
+            can_split=boleh_split,
+            can_das=can_das,
             hit_soft_17=hit_soft_17,
             bust_scale=float(profil.get('bust_scale', 1.0)),
             player_cards=player_cards,
+            extra_removed_cards=extra_removed_cards,
             dealer_peek=dealer_peek,
             sisa_tp=sisa_tp,
             sisa_sl=sisa_sl,
@@ -713,7 +835,7 @@ def keputusan_blackjack(
         )
         aksi = ev_info['aksi']
 
-    peta_cmd = {'hit': cmd_hit, 'stand': cmd_stand, 'double': cmd_double}
+    peta_cmd = {'hit': cmd_hit, 'stand': cmd_stand, 'double': cmd_double, 'split': cmd_split}
     cmd_siap = f'{prefix_cmd}{peta_cmd[aksi]}'
     label_hand = f'Soft {p_tot}' if is_soft else f'Hard {p_tot}'
     label_dealer = 'A' if d_up == 11 else str(d_up)
@@ -723,7 +845,9 @@ def keputusan_blackjack(
         tag_solver.append('52-Dek Eksak')
     if ev_info.get('dealer_peek') and d_up in (10, 11):
         tag_solver.append('Peek')
-    if ev_info.get('double_goal_adjusted') and ev_info.get('ev_double') is not None:
+    if ev_info.get('ev_split') is not None:
+        tag_solver.append('Split+DAS' if can_das else 'Split')
+    if ev_info.get('double_goal_adjusted') and (ev_info.get('ev_double') is not None or ev_info.get('ev_split') is not None):
         tag_solver.append('Sadar Target')
     prefix_tag = f' [{" + ".join(tag_solver)}]' if tag_solver else ''
 
@@ -739,6 +863,8 @@ def keputusan_blackjack(
     ev_str = f'Stand {ev_info["ev_stand"]:+.3f} | Hit {ev_info["ev_hit"]:+.3f}'
     if ev_info['ev_double'] is not None:
         ev_str += f' | Double {ev_info["ev_double"]:+.3f}'
+    if ev_info.get('ev_split') is not None:
+        ev_str += f' | Split {ev_info["ev_split"]:+.3f}'
 
     ringkasan = (
         f'Decision Lokal Blackjack ({label_hand} vs Dealer {label_dealer}){prefix_tag}:\n'
@@ -758,6 +884,18 @@ def keputusan_blackjack(
     }
 
 
+def _normalisasi_mode_bet(mode_bet):
+    """Normalisasi nama strategi taruhan -> 'paroli' | 'bold' | 'pct' | 'flat'."""
+    m = str(mode_bet or 'paroli').strip().lower()
+    if m in ('flat', 'tetap', 'konservatif'):
+        return 'flat'
+    if m in ('bold', 'boldplay', 'bold_play', 'agresif', 'gas', 'allin', 'yolo'):
+        return 'bold'
+    if m in ('pct', 'persen', 'percent', 'percentage', 'proporsional', 'prop'):
+        return 'pct'
+    return 'paroli'
+
+
 def hitung_bet_adaptif(
     saldo,
     min_bet,
@@ -774,16 +912,18 @@ def hitung_bet_adaptif(
     kelipatan_bulat=0,
     faktor_streak=2.0,
     siklus_streak=4,
-    mode_bet='adaptif',
+    mode_bet='paroli',
+    bet_pct=5.0,
 ):
-    """Hitung nominal taruhan adaptif otomatis dalam rentang [min_bet, max_bet].
+    """Hitung nominal taruhan dalam rentang [min_bet, max_bet] sesuai strategi pilihan user:
 
-    - Saat kalah / awal sesi: tetap aman di `min_bet` (bukan Martingale!).
-    - Saat menang beruntun: naik otomatis mengikuti `faktor_streak^step` selama `siklus_streak` langkah
-      (BJ: `2^step` 4 langkah; Mines: `M^step` sesuai pengali cashout agar rugi 1 siklus tetap maks ~-1x base),
-      lalu reset mengunci untung.
-    - Saat profit surplus tebal: menaikkan base bet halus & kontinu dari surplus profit di atas `3*min_bet`.
-    - Pengaman otomatis: sisakan cadangan `/double`, anti-overbet dekat TP, & jaga batas SL.
+    1. `paroli` (default / `adaptif`): naik mengikuti `faktor_streak^step` saat menang beruntun
+       (BJ: `2^step` 4 langkah; Mines: `M^step` 5 langkah agar rugi 1 siklus tetap ~-1x base),
+       reset kunci untung di akhir siklus & balik ke `min_bet` saat kalah.
+    2. `bold` (Bold Play / Dubins-Savage): pasang sebesar mungkin `min(max_bet, saldo, sisa_sl, butuh_tp)`
+       agar target TP tercapai dalam sesedikit mungkin ronde sambil tetap menjaga lantai Stop-Loss!
+    3. `pct` (Percentage / Proportional): pasang persentase tetap (`bet_pct`, default 5%) dari saldo berjalan.
+    4. `flat`: selalu `min_bet` (tetap).
     """
     s = max(0, int(saldo))
     mn = max(1, int(min_bet))
@@ -791,11 +931,107 @@ def hitung_bet_adaptif(
     if s < mn:
         return 0, 'Saldo di bawah min_bet.'
 
-    mode_norm = str(mode_bet or 'adaptif').strip().lower()
-    if mode_norm in ('flat', 'tetap', 'konservatif') or mx <= mn:
+    mode_norm = _normalisasi_mode_bet(mode_bet)
+    profit = (s - int(modal_awal)) if modal_awal is not None else 0
+    pm = max(0.05, float(profit_mult or 1.0))
+
+    if stop_loss is not None and int(stop_loss) > 0:
+        if (int(stop_loss) + profit) <= 0:
+            return 0, 'Batas Stop-Loss sudah tercapai.'
+
+    if mode_norm == 'flat' or (mode_norm == 'paroli' and mx <= mn):
         return min(mn, s), 'Bet tetap (min_bet)'
 
-    profit = (s - int(modal_awal)) if modal_awal is not None else 0
+    catatan_cap = []
+
+    # --- STRATEGI 2: BOLD PLAY (Dubins-Savage Optimal Target Chasing) ---
+    if mode_norm == 'bold':
+        butuh_tp = mx
+        pas_tp = False
+        if take_profit is not None and int(take_profit) > 0:
+            sisa_tp = int(take_profit) - profit
+            if sisa_tp > 0:
+                butuh_tp = int(math.ceil(sisa_tp / pm)) if pm < 0.999 else sisa_tp
+                if butuh_tp < mx:
+                    pas_tp = True
+        batas_sl_bold = mx
+        kena_sl_cap = False
+        if stop_loss is not None and int(stop_loss) > 0:
+            sisa_sl = int(stop_loss) + profit
+            if sisa_sl < batas_sl_bold:
+                batas_sl_bold = sisa_sl
+                kena_sl_cap = True
+
+        bet = min(mx, s, batas_sl_bold, butuh_tp)
+        if pas_tp and bet == butuh_tp:
+            catatan_cap.append('pas target TP')
+        elif kena_sl_cap and bet == batas_sl_bold:
+            catatan_cap.append('batas lantai SL')
+
+        # Bulatkan rapi kecuali saat nominal pas untuk menembus TP dalam 1 kemenangan
+        kel = max(0, int(kelipatan_bulat or 0))
+        if not (pas_tp and bet == butuh_tp):
+            if kel >= 2 and bet > mn and bet >= kel:
+                bet_k = (bet // kel) * kel
+                if bet_k >= mn:
+                    bet = bet_k
+            elif genapkan and bet > mn:
+                if bet >= 20:
+                    bet_r = (bet // 10) * 10
+                    if bet_r >= mn:
+                        bet = bet_r
+                if bet % 2 == 1 and bet - 1 >= mn:
+                    bet -= 1
+
+        bet = max(min(mn, s), min(mx, s, int(bet)))
+        suf_cap = f' [{", ".join(catatan_cap)}]' if catatan_cap else ''
+        return bet, f'Bold Play ({bet:,} dari saldo {s:,}){suf_cap}'
+
+    # --- STRATEGI 3: PERCENTAGE / PROPORTIONAL BETTING (`pct`) ---
+    if mode_norm == 'pct':
+        pct_val = max(1.0, min(50.0, float(bet_pct or 5.0)))
+        raw_pct = int(round(s * (pct_val / 100.0)))
+        bet = max(mn, min(mx, raw_pct))
+
+        if sisakan_double and s >= mn * 2 and bet > s // 2:
+            bet = max(mn, s // 2)
+            catatan_cap.append('cadangan /double')
+
+        if take_profit is not None and int(take_profit) > 0:
+            sisa_tp = int(take_profit) - profit
+            if sisa_tp > 0:
+                butuh_bet = int(math.ceil(sisa_tp / pm)) if pm < 0.999 else sisa_tp
+                if bet > max(mn, butuh_bet):
+                    bet = max(mn, butuh_bet)
+                    catatan_cap.append('pas target TP')
+
+        if stop_loss is not None and int(stop_loss) > 0:
+            sl_i = int(stop_loss)
+            sisa_sl = sl_i + profit
+            batas_sl = min(sl_i, sisa_sl)
+            if bet > max(mn, batas_sl):
+                bet = max(mn, batas_sl)
+                catatan_cap.append('jaga SL')
+
+        kel = max(0, int(kelipatan_bulat or 0))
+        if kel >= 2 and bet > mn and bet >= kel:
+            bet_k = (bet // kel) * kel
+            if bet_k >= mn:
+                bet = bet_k
+        elif genapkan and bet > mn:
+            if bet >= 20:
+                bet_r = (bet // 10) * 10
+                if bet_r >= mn:
+                    bet = bet_r
+            if bet % 2 == 1 and bet - 1 >= mn:
+                bet -= 1
+
+        bet = max(min(mn, s), min(mx, s, int(bet)))
+        pct_lbl = f'{pct_val:.1f}'.rstrip('0').rstrip('.')
+        suf_cap = f' [{", ".join(catatan_cap)}]' if catatan_cap else ''
+        return bet, f'Pct {pct_lbl}% saldo ({s:,}){suf_cap}'
+
+    # --- STRATEGI 1: PAROLI (Default / Adaptif Positive Progression) ---
     ws = max(0, int(win_streak or 0))
     ls = max(0, int(lose_streak or 0))
 
@@ -820,7 +1056,6 @@ def hitung_bet_adaptif(
     raw_bet = (base * (1 << step)) if is_double_step else int(base * mult_step)
     bet = max(mn, min(mx, raw_bet))
 
-    catatan_cap = []
     # Cadangan /double khusus Blackjack: jangan pasang > 50% saldo bila saldo >= 2*min_bet
     if sisakan_double and s >= mn * 2 and bet > s // 2:
         bet = max(mn, s // 2)
@@ -830,7 +1065,6 @@ def hitung_bet_adaptif(
     if take_profit is not None and int(take_profit) > 0:
         sisa_tp = int(take_profit) - profit
         if sisa_tp > 0:
-            pm = max(0.05, float(profit_mult or 1.0))
             butuh_bet = int(math.ceil(sisa_tp / pm)) if pm < 0.999 else sisa_tp
             if bet > max(mn, butuh_bet):
                 bet = max(mn, butuh_bet)
@@ -840,8 +1074,6 @@ def hitung_bet_adaptif(
     if stop_loss is not None and int(stop_loss) > 0:
         sl_i = int(stop_loss)
         sisa_sl = sl_i + profit
-        if sisa_sl <= 0:
-            return 0, 'Batas Stop-Loss sudah tercapai.'
         batas_sl = min(sl_i, sisa_sl)
         if bet > max(mn, batas_sl):
             bet = max(mn, batas_sl)
@@ -866,12 +1098,12 @@ def hitung_bet_adaptif(
 
     if step > 0 and bet > mn:
         lbl_mult = f'{1 << step}x' if is_double_step else f'{mult_step:.2f}x'
-        return bet, f'Adaptif naik {lbl_mult} (menang beruntun {ws}x){suf_cap}'
+        return bet, f'Paroli naik {lbl_mult} (menang beruntun {ws}x){suf_cap}'
     if kunci_siklus:
-        return bet, f'Adaptif kunci untung siklus {ws}x menang -> balik base{suf_cap}'
+        return bet, f'Paroli kunci untung siklus {ws}x menang -> balik base{suf_cap}'
     if pakai_surplus and bet > mn:
-        return bet, f'Adaptif surplus profit (+{profit:,}){suf_cap}'
-    return bet, f'Adaptif aman (min_bet){suf_cap}'
+        return bet, f'Paroli surplus profit (+{profit:,}){suf_cap}'
+    return bet, f'Paroli aman (min_bet){suf_cap}'
 
 
 def hitung_bet_blackjack(
@@ -885,20 +1117,22 @@ def hitung_bet_blackjack(
     lose_streak=0,
     take_profit=None,
     stop_loss=None,
-    mode_bet='adaptif',
+    mode_bet='paroli',
+    bet_pct=5.0,
 ):
-    """Hitung nominal taruhan /bj <bet> (Quarter-Kelly bila arsip ada edge positif, selain itu bet adaptif otomatis)."""
+    """Hitung nominal taruhan /bj <bet> sesuai strategi pilihan (paroli/bold/pct/flat, atau Quarter-Kelly bila ada edge arsip)."""
     s = max(0, int(saldo))
     mn = max(1, int(min_bet))
     mx = max(mn, int(max_bet))
     if s < mn:
         return 0, 'Saldo di bawah min_bet.'
 
+    mode_norm = _normalisasi_mode_bet(mode_bet)
     p = profil_arsip or {}
     wr = p.get('winrate_decided')
     n_dec = int(p.get('n_decided') or 0)
     wr_p = float(p.get('wr_p', 1.0))
-    if wr is not None and n_dec >= 40 and wr_p < 0.05 and wr > 0.515:
+    if mode_norm == 'paroli' and wr is not None and n_dec >= 40 and wr_p < 0.05 and wr > 0.515:
         edge = (2.0 * wr) - 1.0
         f_kelly = min(0.05, 0.25 * edge)
         bet = max(mn, min(mx, s, int(round(s * f_kelly))))
@@ -924,7 +1158,8 @@ def hitung_bet_blackjack(
         stop_loss=stop_loss,
         sisakan_double=True,
         genapkan=True,
-        mode_bet=mode_bet,
+        mode_bet=mode_norm,
+        bet_pct=bet_pct,
     )
 
 
@@ -980,15 +1215,10 @@ def hitung_bet_mines(
     lose_streak=0,
     take_profit=None,
     stop_loss=None,
-    mode_bet='adaptif',
+    mode_bet='paroli',
+    bet_pct=5.0,
 ):
-    """Hitung nominal taruhan /mines <bet> dengan skala compounding khusus Mines (`M^step`).
-
-    Berbeda dari Blackjack (`2^step` karena menang bayar +100%), Mines 3-bom 3-kotak hanya bayar ~x1.43 (+43%).
-    Dengan menaikkan taruhan sebesar `faktor_streak = min(M, 2.0)` tiap menang beruntun (mis. 1.00x -> 1.43x ->
-    2.04x -> 2.92x -> 4.18x, lalu reset kunci untung di siklus ke-5), total kerugian bersih bila kena bom di langkah
-    mana pun pada sebuah streak tetap dibatasi di sekitar -1x base bet (bukan -5x seperti skala 2x BJ!).
-    """
+    """Hitung nominal taruhan /mines <bet> sesuai strategi pilihan (paroli `M^step`, bold, pct, atau flat)."""
     mult_est = estimasi_mult_mines(bom=bom, buka=target_buka)
     profit_m = max(0.05, mult_est - 1.0)
     faktor_m = max(1.05, min(2.0, mult_est))
@@ -1026,6 +1256,7 @@ def hitung_bet_mines(
         faktor_streak=faktor_m,
         siklus_streak=siklus_m,
         mode_bet=mode_bet,
+        bet_pct=bet_pct,
     )
 
 
@@ -1537,7 +1768,17 @@ class GameAutoManager:
             f'• Ronde: {total_r}/{s["max_ronde"]} (Menang: {s["menang"]}, Kalah: {s["kalah"]}, Seri: {s["seri"]} | WR: {wr:.1f}%)',
             f'• Saldo: {s["saldo"]:,} (Modal: {s["modal_awal"]:,} | P/L: {tanda}{profit:,}){ket_saldo}',
         ]
-        bet_lbl = 'tetap' if s.get('bet_mode') == 'flat' else 'adaptif'
+        bm_lbl = _normalisasi_mode_bet(s.get('bet_mode'))
+        if bm_lbl == 'flat':
+            bet_lbl = 'flat'
+        elif bm_lbl == 'bold':
+            bet_lbl = 'bold'
+        elif bm_lbl == 'pct':
+            pv = float(s.get('bet_pct') or 5.0)
+            pv_s = f'{pv:.1f}'.rstrip('0').rstrip('.')
+            bet_lbl = f'pct {pv_s}%'
+        else:
+            bet_lbl = 'paroli'
         baris.append(
             f'• Guardrails: Bet {s["min_bet"]:,}–{s["max_bet"]:,} ({bet_lbl}) | SL -{s["stop_loss"]:,} | TP +{s["take_profit"]:,}'
         )
@@ -1561,6 +1802,32 @@ class GameAutoManager:
             baris.append(f'• Langkah terakhir: {s["last_decision_note"]}')
         return '\n'.join(baris)
 
+    @staticmethod
+    def _max_bet_otomatis(saldo, min_bet, stop_loss, bet_mode='paroli', bet_pct=5.0):
+        sb = max(1, int(saldo))
+        mn = max(1, int(min_bet))
+        bm = _normalisasi_mode_bet(bet_mode)
+        if bm == 'bold':
+            return max(mn, sb)
+        if bm == 'pct':
+            pct_f = max(10.0, min(50.0, float(bet_pct or 5.0)))
+            return max(mn, min(sb, max(mn * 8, int(sb * (pct_f / 100.0)))))
+        return max(mn, min(sb, max(mn * 8, int(sb * 0.10))))
+
+    @staticmethod
+    def _max_bet_ronde(s):
+        mx = int(s['max_bet'])
+        if not s.get('max_bet_auto'):
+            return mx
+        bm = _normalisasi_mode_bet(s.get('bet_mode'))
+        sb = max(1, int(s.get('saldo') or 0))
+        if bm == 'bold':
+            return max(mx, sb)
+        if bm == 'pct':
+            pv = max(1.0, min(50.0, float(s.get('bet_pct') or 5.0)))
+            return max(mx, int(round(sb * (pv / 100.0))))
+        return mx
+
     def _sesuaikan_guardrails_dari_saldo(self, s, saldo_baru):
         """Sinkronkan saldo & skala ulang parameter otomatis (bet/SL/TP) setelah cek saldo awal berhasil."""
         sb = max(0, int(saldo_baru))
@@ -1573,12 +1840,14 @@ class GameAutoManager:
             s['min_bet'] = _hitung_bet_otomatis(sb)
         else:
             s['min_bet'] = min(sb, s['min_bet'])
-        if s.get('max_bet_auto'):
-            s['max_bet'] = max(s['min_bet'], min(sb, max(s['min_bet'] * 8, int(sb * 0.10))))
-        else:
-            s['max_bet'] = max(s['min_bet'], s['max_bet'])
         if s.get('sl_auto'):
             s['stop_loss'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb * 0.25)))
+        if s.get('max_bet_auto'):
+            s['max_bet'] = self._max_bet_otomatis(
+                sb, s['min_bet'], s['stop_loss'], bet_mode=s.get('bet_mode', 'paroli'), bet_pct=s.get('bet_pct', 5.0)
+            )
+        else:
+            s['max_bet'] = max(s['min_bet'], s['max_bet'])
         if s.get('tp_auto'):
             s['take_profit'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb * 0.50)))
 
@@ -1599,6 +1868,7 @@ class GameAutoManager:
         frenzy=None,
         auto_spin_delay=None,
         bet_mode='',
+        bet_pct=None,
         kunci_untung=None,
         mines_bom=None,
         mines_target_buka=None,
@@ -1616,6 +1886,7 @@ class GameAutoManager:
         cmd_hit='',
         cmd_stand='',
         cmd_double='',
+        cmd_split='',
         cmd_togel='',
         cmd_undi='',
         cmd_mines='',
@@ -1672,6 +1943,7 @@ class GameAutoManager:
         cmd_hit_eff = str(cmd_hit or '').strip() or str(pref.get('cmd_hit') or '').strip() or 'hit'
         cmd_stand_eff = str(cmd_stand or '').strip() or str(pref.get('cmd_stand') or '').strip() or 'stand'
         cmd_double_eff = str(cmd_double or '').strip() or str(pref.get('cmd_double') or '').strip() or 'double'
+        cmd_split_eff = str(cmd_split or '').strip() or str(pref.get('cmd_split') or '').strip() or 'split'
         cmd_togel_eff = str(cmd_togel or '').strip() or str(pref.get('cmd_togel') or '').strip() or pref_info.get('cmd_togel') or 'togel'
         cmd_undi_eff = str(cmd_undi or '').strip() or str(pref.get('cmd_undi') or '').strip() or pref_info.get('cmd_undi') or 'undi'
         cmd_mines_eff = str(cmd_mines or '').strip() or str(pref.get('cmd_mines') or '').strip() or 'mines'
@@ -1685,8 +1957,10 @@ class GameAutoManager:
         reply_eff = bool(pref.get('reply_to_bot', False)) if reply_to_bot is None else bool(reply_to_bot)
         bias_eff = bool(pref.get('hanya_saat_bias', False)) if hanya_saat_bias is None else bool(hanya_saat_bias)
         frenzy_eff = (bool(pref.get('frenzy', False)) if frenzy is None else bool(frenzy)) if g in ('roulette', 'togel') else False
-        bet_mode_raw = str(bet_mode or pref.get('bet_mode') or 'adaptif').strip().lower()
-        bet_mode_eff = 'flat' if bet_mode_raw in ('flat', 'tetap', 'konservatif') else 'adaptif'
+        bet_mode_raw = str(bet_mode or pref.get('bet_mode') or 'paroli').strip().lower()
+        bet_mode_eff = _normalisasi_mode_bet(bet_mode_raw)
+        bet_pct_raw = bet_pct if bet_pct is not None else (pref.get('bet_pct') if pref.get('bet_pct') is not None else 5.0)
+        bet_pct_eff = max(1.0, min(50.0, float(bet_pct_raw or 5.0)))
         kunci_untung_eff = bool(pref.get('kunci_untung', True)) if kunci_untung is None else bool(kunci_untung)
         m_mode = 'dry_run' if str(mode or 'auto').strip().lower() in ('dry_run', 'dry', 'simulasi', 'tes') else 'auto'
 
@@ -1719,7 +1993,8 @@ class GameAutoManager:
                 b_min = sl
         else:
             sl = max(b_min, max(b_min * 5, int(m_awal * 0.25)))
-        b_max_raw = max_bet if max_bet is not None else (pref.get('max_bet') or min(m_awal, max(b_min * 8, int(m_awal * 0.10))))
+        b_max_auto_val = self._max_bet_otomatis(m_awal, b_min, sl, bet_mode=bet_mode_eff, bet_pct=bet_pct_eff)
+        b_max_raw = max_bet if max_bet is not None else (pref.get('max_bet') or b_max_auto_val)
         # Pertahankan max_bet eksplisit meski di atas modal_awal (agar tetap bisa naik saat saldo tumbuh);
         # hitung_bet_adaptif selalu membatasi bet aktual <= saldo berjalan & <= stop_loss!
         b_max = max(b_min, min(m_awal, int(b_max_raw)) if max_bet_auto else int(b_max_raw))
@@ -1742,6 +2017,7 @@ class GameAutoManager:
                 'mode': m_mode,
                 'frenzy': frenzy_eff,
                 'bet_mode': bet_mode_eff,
+                'bet_pct': bet_pct_eff,
                 'kunci_untung': kunci_untung_eff,
                 'auto_spin_delay': float(auto_spin_delay) if auto_spin_delay is not None else None,
                 'spin_sent_this_round': False,
@@ -1773,6 +2049,7 @@ class GameAutoManager:
                 'cmd_hit': cmd_hit_eff,
                 'cmd_stand': cmd_stand_eff,
                 'cmd_double': cmd_double_eff,
+                'cmd_split': cmd_split_eff,
                 'cmd_togel': cmd_togel_eff,
                 'cmd_undi': cmd_undi_eff,
                 'cmd_mines': cmd_mines_eff,
@@ -1807,6 +2084,10 @@ class GameAutoManager:
                 'current_choice': '',
                 'last_action': '',
                 'last_bj_hand': None,
+                'bj_in_split': False,
+                'bj_split_idx': 0,
+                'bj_split_doubles': 0,
+                'bj_hand_turn_steps': 0,
                 'hand_steps': 0,
                 'last_sent_msg_ids': [],
                 'last_sent_action': None,
@@ -1937,13 +2218,15 @@ class GameAutoManager:
             return
         jeda = float(jeda_override) if jeda_override is not None else self._jeda_acak(s)
 
+        mx_ronde = self._max_bet_ronde(s)
+
         if s['game'] == 'roulette':
             dec = keputusan_roulette(
                 self.db,
                 s['chat_id'],
                 saldo=s['saldo'],
                 min_bet=s['min_bet'],
-                max_bet=s['max_bet'],
+                max_bet=mx_ronde,
                 pengirim=s['bot_sender'],
                 hanya_saat_bias=s['hanya_saat_bias'],
                 spin_tambahan=s['spin_live'],
@@ -1959,11 +2242,11 @@ class GameAutoManager:
             bet_rl = int(dec['bet'])
             cmd_rl = dec['command']
             catatan_rl = dec['mode']
-            if dec['mode'] == 'konservatif_rng_adil' and s.get('bet_mode', 'adaptif') != 'flat' and s['max_bet'] > s['min_bet']:
+            if dec['mode'] == 'konservatif_rng_adil' and _normalisasi_mode_bet(s.get('bet_mode')) != 'flat' and mx_ronde > s['min_bet']:
                 bet_adp, alasan_adp = hitung_bet_adaptif(
                     s['saldo'],
                     s['min_bet'],
-                    s['max_bet'],
+                    mx_ronde,
                     modal_awal=s['modal_awal'],
                     win_streak=s.get('win_streak', 0),
                     lose_streak=s.get('lose_streak', 0),
@@ -1971,7 +2254,9 @@ class GameAutoManager:
                     stop_loss=s['stop_loss'],
                     sisakan_double=False,
                     genapkan=False,
-                    mode_bet=s.get('bet_mode', 'adaptif'),
+                    profit_mult=payout_roulette(dec['choice']),
+                    mode_bet=s.get('bet_mode', 'paroli'),
+                    bet_pct=s.get('bet_pct', 5.0),
                 )
                 if bet_adp > 0:
                     bet_rl = int(bet_adp)
@@ -2042,7 +2327,7 @@ class GameAutoManager:
             bet_m, alasan_m = hitung_bet_mines(
                 s['saldo'],
                 s['min_bet'],
-                s['max_bet'],
+                mx_ronde,
                 bom=bom_n,
                 target_buka=buka_n,
                 modal_awal=s['modal_awal'],
@@ -2050,7 +2335,8 @@ class GameAutoManager:
                 lose_streak=s.get('lose_streak', 0),
                 take_profit=s['take_profit'],
                 stop_loss=s['stop_loss'],
-                mode_bet=s.get('bet_mode', 'adaptif'),
+                mode_bet=s.get('bet_mode', 'paroli'),
+                bet_pct=s.get('bet_pct', 5.0),
             )
             if bet_m <= 0:
                 self._hentikan_internal(s, 'Saldo tidak cukup untuk memulai ronde Mines.', sekarang_mono)
@@ -2096,14 +2382,15 @@ class GameAutoManager:
         bet, alasan_b = hitung_bet_blackjack(
             s['saldo'],
             s['min_bet'],
-            s['max_bet'],
+            mx_ronde,
             profil_arsip=profil,
             modal_awal=s['modal_awal'],
             win_streak=s.get('win_streak', 0),
             lose_streak=s.get('lose_streak', 0),
             take_profit=s['take_profit'],
             stop_loss=s['stop_loss'],
-            mode_bet=s.get('bet_mode', 'adaptif'),
+            mode_bet=s.get('bet_mode', 'paroli'),
+            bet_pct=s.get('bet_pct', 5.0),
         )
         if bet <= 0:
             self._hentikan_internal(s, 'Saldo tidak cukup untuk memulai ronde Blackjack.', sekarang_mono)
@@ -2113,6 +2400,10 @@ class GameAutoManager:
         s['current_choice'] = ''
         s['last_action'] = 'bj'
         s['last_bj_hand'] = None
+        s['bj_in_split'] = False
+        s['bj_split_idx'] = 0
+        s['bj_split_doubles'] = 0
+        s['bj_hand_turn_steps'] = 0
         s['hand_steps'] = 0
         s['last_decision_note'] = f'{cmd_bj} ({alasan_b})'
         s['state'] = 'QUEUED_BET'
@@ -2307,10 +2598,16 @@ class GameAutoManager:
                 s['modal_awal'] = sb_awal
                 s['saldo_tersinkron'] = True
                 if sb_awal > 0:
-                    if s.get('max_bet_auto'):
-                        s['max_bet'] = max(s['min_bet'], min(sb_awal, max(s['min_bet'] * 8, int(sb_awal * 0.10))))
                     if s.get('sl_auto'):
                         s['stop_loss'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb_awal * 0.25)))
+                    if s.get('max_bet_auto'):
+                        s['max_bet'] = self._max_bet_otomatis(
+                            sb_awal,
+                            s['min_bet'],
+                            s['stop_loss'],
+                            bet_mode=s.get('bet_mode', 'paroli'),
+                            bet_pct=s.get('bet_pct', 5.0),
+                        )
                     if s.get('tp_auto'):
                         s['take_profit'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb_awal * 0.50)))
             s['saldo'] = int(saldo_teks)
@@ -2956,7 +3253,15 @@ class GameAutoManager:
                     s['parse_errors'] = 0
                     s['waiting_since'] = None
                     s['last_bj_hand'] = None
-                    bet_eff = int(s['current_bet'] * (2 if s['last_action'] == 'double' else 1))
+                    if s.get('bj_in_split'):
+                        mult_bet = 2 + int(s.get('bj_split_doubles') or 0)
+                    else:
+                        mult_bet = 2 if s['last_action'] == 'double' else 1
+                    bet_eff = int(s['current_bet'] * mult_bet)
+                    s['bj_in_split'] = False
+                    s['bj_split_idx'] = 0
+                    s['bj_split_doubles'] = 0
+                    s['bj_hand_turn_steps'] = 0
                     saldo_teks = _ekstrak_saldo_dari_teks(text, custom_re=s.get('regex_saldo'))
                     if saldo_teks is None:
                         saldo_teks = saldo_ai
@@ -2997,29 +3302,62 @@ class GameAutoManager:
                         'game_session_active': self.ada_sesi_aktif(),
                     }
 
-                # 5b. Pesan tangan aktif (tengah ronde -> pilih /hit, /stand, atau /double)
+                # 5b. Pesan tangan aktif (tengah ronde -> pilih /hit, /stand, /double, atau /split)
                 if hand is not None:
                     self._kunci_bot_sender_jika_kosong(s, sender_name)
                     s['cooldown_hits'] = 0
                     s['parse_errors'] = 0
                     s['waiting_since'] = None
-                    can_dbl = bool(
-                        hand.get('can_double_prompt', True)
-                        and hand['num_cards'] <= 2
-                        and s['hand_steps'] == 0
-                        and s['saldo'] >= s['current_bet'] * 2
-                    )
+
+                    in_split_now = bool(hand.get('in_split'))
+                    split_idx_now = int(hand.get('split_hand_idx') or 0)
+                    if in_split_now:
+                        s['bj_in_split'] = True
+                        if split_idx_now != int(s.get('bj_split_idx') or 0):
+                            s['bj_split_idx'] = split_idx_now
+                            s['bj_hand_turn_steps'] = 0
+
+                    # Hitung total unit taruhan aktif di meja (normal = 1, split = 2 + jumlah double sebelumnya)
+                    unit_aktif = (2 + int(s.get('bj_split_doubles') or 0)) if s.get('bj_in_split') else 1
+                    butuh_saldo_tambah = s['current_bet'] * (unit_aktif + 1)
                     profit_now = s['saldo'] - s['modal_awal']
                     sisa_tp_eff = max(0, s['take_profit'] - profit_now) if s.get('saldo_tersinkron', True) else None
                     sisa_sl_eff = max(0, s['stop_loss'] + profit_now) if s.get('saldo_tersinkron', True) else None
+
+                    step_tangan_ini = int(s.get('bj_hand_turn_steps') or 0) if in_split_now else int(s.get('hand_steps') or 0)
+                    can_dbl = bool(
+                        hand.get('can_double_prompt', True)
+                        and hand['num_cards'] <= 2
+                        and step_tangan_ini == 0
+                        and s['saldo'] >= butuh_saldo_tambah
+                    )
+                    raw_c = hand.get('raw_player_cards') or []
+                    is_pair = len(raw_c) == 2 and raw_c[0] == raw_c[1]
+                    can_spl = bool(
+                        is_pair
+                        and not in_split_now
+                        and not s.get('bj_in_split')
+                        and hand.get('can_split_prompt', False)
+                        and int(s.get('hand_steps') or 0) == 0
+                        and s['saldo'] >= s['current_bet'] * 2
+                    )
+                    # Pada strategi Bold Play: jangan izinkan /double atau /split melampaui lantai Stop-Loss!
+                    if _normalisasi_mode_bet(s.get('bet_mode')) == 'bold' and sisa_sl_eff is not None:
+                        if sisa_sl_eff < butuh_saldo_tambah:
+                            can_dbl = False
+                            can_spl = False
+
                     dec_bj = keputusan_blackjack(
                         hand['player_total'],
                         hand['dealer_upcard'],
                         is_soft=hand['is_soft'],
                         num_cards=hand['num_cards'],
                         can_double=can_dbl,
+                        can_split=can_spl,
+                        can_das=True,
                         hit_soft_17=False,
-                        player_cards=hand.get('raw_player_cards') or None,
+                        player_cards=raw_c or None,
+                        extra_removed_cards=hand.get('extra_removed_cards') or None,
                         dealer_peek=True,
                         sisa_tp=sisa_tp_eff,
                         sisa_sl=sisa_sl_eff,
@@ -3031,12 +3369,24 @@ class GameAutoManager:
                         cmd_hit=s['cmd_hit'],
                         cmd_stand=s['cmd_stand'],
                         cmd_double=s['cmd_double'],
+                        cmd_split=s.get('cmd_split', 'split'),
                     )
                     s['last_action'] = dec_bj['aksi']
                     s['last_bj_hand'] = dict(hand)
                     s['hand_steps'] += 1
+                    if in_split_now:
+                        s['bj_hand_turn_steps'] = int(s.get('bj_hand_turn_steps') or 0) + 1
+                        if dec_bj['aksi'] == 'double':
+                            s['bj_split_doubles'] = int(s.get('bj_split_doubles') or 0) + 1
+                    elif dec_bj['aksi'] == 'split':
+                        s['bj_in_split'] = True
+                        s['bj_split_idx'] = 0
+                        s['bj_split_doubles'] = 0
+                        s['bj_hand_turn_steps'] = 0
+
+                    lbl_tangan = f'Tangan {split_idx_now} • ' if in_split_now and split_idx_now else ''
                     s['last_decision_note'] = (
-                        f'{dec_bj["command"]} ({"Soft" if hand["is_soft"] else "Hard"} '
+                        f'{dec_bj["command"]} ({lbl_tangan}{"Soft" if hand["is_soft"] else "Hard"} '
                         f'{hand["player_total"]} vs {hand["dealer_upcard"]}, EV {dec_bj["ev"]["ev_terbaik"]:+.3f})'
                     )
                     s['state'] = 'QUEUED_BJ_ACTION'
@@ -3056,8 +3406,8 @@ class GameAutoManager:
                         'game_session_active': self.ada_sesi_aktif(),
                     }
 
-                # 5c. Fail-safe: jika bot teman menolak `/double` tanpa mengakhiri ronde -> langsung fallback ke `/hit` atau `/stand`
-                if (
+                # 5c. Fail-safe: jika bot teman menolak `/double` atau `/split` -> langsung fallback ke aksi terbaik berikutnya
+                tolak_double = bool(
                     s.get('last_action') == 'double'
                     and s.get('last_bj_hand')
                     and re.search(
@@ -3066,19 +3416,37 @@ class GameAutoManager:
                         text or '',
                         re.IGNORECASE,
                     )
-                ):
+                )
+                tolak_split = bool(
+                    s.get('last_action') == 'split'
+                    and s.get('last_bj_hand')
+                    and re.search(
+                        r'(?:tidak\s+bisa|nggak\s+bisa|gak\s+bisa|gagal|hanya\s+bisa|can\'?t|cannot|not\s+allowed)[^\n]{0,30}split'
+                        r'|split[^\n]{0,30}(?:tidak\s+bisa|gagal|dilarang|tidak\s+tersedia|invalid)',
+                        text or '',
+                        re.IGNORECASE,
+                    )
+                )
+                if tolak_double or tolak_split:
                     prev_h = s['last_bj_hand']
                     s['cooldown_hits'] = 0
                     s['parse_errors'] = 0
                     s['waiting_since'] = None
+                    if tolak_split:
+                        s['bj_in_split'] = False
+                        s['bj_split_idx'] = 0
+                    elif s.get('bj_in_split') and int(s.get('bj_split_doubles') or 0) > 0:
+                        s['bj_split_doubles'] = int(s['bj_split_doubles']) - 1
                     dec_fb = keputusan_blackjack(
                         prev_h['player_total'],
                         prev_h['dealer_upcard'],
                         is_soft=prev_h['is_soft'],
                         num_cards=prev_h['num_cards'],
-                        can_double=False,
+                        can_double=False if tolak_double else bool(prev_h.get('can_double_prompt', True) and s['saldo'] >= s['current_bet'] * 2),
+                        can_split=False,
                         hit_soft_17=False,
                         player_cards=prev_h.get('raw_player_cards') or None,
+                        extra_removed_cards=prev_h.get('extra_removed_cards') or None,
                         dealer_peek=True,
                         db=self.db,
                         chat_id=s['sumber_chat_id'] or s['chat_id'],
@@ -3087,10 +3455,12 @@ class GameAutoManager:
                         cmd_hit=s['cmd_hit'],
                         cmd_stand=s['cmd_stand'],
                         cmd_double=s['cmd_double'],
+                        cmd_split=s.get('cmd_split', 'split'),
                     )
                     s['last_action'] = dec_fb['aksi']
                     s['hand_steps'] += 1
-                    s['last_decision_note'] = f'{dec_fb["command"]} (fallback setelah /double ditolak)'
+                    aksi_ditolak = '/split' if tolak_split else '/double'
+                    s['last_decision_note'] = f'{dec_fb["command"]} (fallback setelah {aksi_ditolak} ditolak)'
                     s['state'] = 'QUEUED_BJ_ACTION'
                     s['pending_action'] = {
                         'chat_id': s['chat_id'],
@@ -3459,6 +3829,7 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'cmd_mines': (kv.get('mines_cmd') or kv.get('cmd_mines') or '').lstrip('/.!#'),
         'cmd_buka': (kv.get('buka_cmd') or kv.get('cmd_buka') or '').lstrip('/.!#'),
         'cmd_cashout': (kv.get('cashout_cmd') or kv.get('cmd_cashout') or '').lstrip('/.!#'),
+        'cmd_split': (kv.get('split_cmd') or kv.get('cmd_split') or '').lstrip('/.!#'),
         'cmd_saldo': (kv.get('saldo_cmd') or kv.get('cmd_saldo') or '').lstrip('/.!#'),
         'togel_mode': kv.get('togel_mode') or kv.get('mode') or '',
         'togel_arg_order': kv.get('arg_order') or kv.get('urutan') or '',
@@ -3478,7 +3849,8 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'reply': True if kv.get('reply', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('reply', '').lower() in ('0', 'false', 'no', 'off') else None),
         'frenzy': True if kv.get('frenzy', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('frenzy', '').lower() in ('0', 'false', 'no', 'off') else None),
         'auto_spin_delay': float(kv['spin_delay']) if kv.get('spin_delay') else None,
-        'bet_mode': (kv.get('bet_mode') or kv.get('gaya') or '').strip().lower(),
+        'bet_mode': (kv.get('strategi') or kv.get('strategy') or kv.get('bet_mode') or kv.get('gaya') or '').strip().lower(),
+        'bet_pct': None,
         'kunci_untung': True if kv.get('kunci', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('kunci', '').lower() in ('0', 'false', 'no', 'off') else None),
         'dry': kv.get('dry', '').lower() in ('1', 'true', 'yes', 'ya', 'on'),
         'delay_min': float(kv['delay_min']) if kv.get('delay_min') else None,
@@ -3486,6 +3858,16 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'timeout': float(kv['timeout']) if kv.get('timeout', '').replace('.', '', 1).isdigit() else None,
         'resend': float(kv['resend']) if kv.get('resend', '').replace('.', '', 1).isdigit() else None,
     }
+    raw_pct_kv = (kv.get('pct') or kv.get('bet_pct') or kv.get('persen') or '').strip().rstrip('%').replace(',', '.')
+    if raw_pct_kv:
+        try:
+            pv_kv = float(raw_pct_kv)
+            if 1.0 <= pv_kv <= 50.0:
+                opsi['bet_pct'] = pv_kv
+                if not opsi['bet_mode']:
+                    opsi['bet_mode'] = 'pct'
+        except ValueError:
+            pass
 
     angka_polos = []
     kata_sisa = []
@@ -3506,10 +3888,34 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             opsi['bet_mode'] = 'flat'
             i += 1
             continue
-        if low in ('adaptif', 'dinamis', 'auto_bet'):
-            opsi['bet_mode'] = 'adaptif'
+        if low in ('paroli', 'adaptif', 'dinamis', 'auto_bet'):
+            opsi['bet_mode'] = 'paroli'
             i += 1
             continue
+        if low in ('bold', 'boldplay', 'bold_play', 'agresif', 'gas', 'allin', 'yolo'):
+            opsi['bet_mode'] = 'bold'
+            i += 1
+            continue
+        if low in ('pct', 'persen', 'percent', 'percentage', 'proporsional', 'prop'):
+            opsi['bet_mode'] = 'pct'
+            if i + 1 < len(pos):
+                m_pn = re.fullmatch(r'(\d{1,2}(?:[.,]\d+)?)%?', pos[i + 1].strip())
+                if m_pn:
+                    pv = float(m_pn.group(1).replace(',', '.'))
+                    if 1.0 <= pv <= 50.0:
+                        opsi['bet_pct'] = pv
+                        i += 2
+                        continue
+            i += 1
+            continue
+        m_pct_tok = re.fullmatch(r'(?:pct|persen)(\d{1,2}(?:[.,]\d+)?)%?|(\d{1,2}(?:[.,]\d+)?)%', low)
+        if m_pct_tok:
+            pv = float((m_pct_tok.group(1) or m_pct_tok.group(2)).replace(',', '.'))
+            if 1.0 <= pv <= 50.0:
+                opsi['bet_mode'] = 'pct'
+                opsi['bet_pct'] = pv
+                i += 1
+                continue
         if low in ('nokunci', 'nolock', 'tanpakunci'):
             opsi['kunci_untung'] = False
             i += 1
@@ -3745,11 +4151,12 @@ def jalankan_perintah_game_lokal(
                 '🚀 *Mulai Auto-Play LIVE:*\n'
                 '• `/gm rl` — *Roulette* normal (merah/hitam/ganjil/genap/dozen; tunggu lobby 20d)\n'
                 '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
-                '• `/gm bj` — *Blackjack* (52-Dek Eksak + Peek + `/double` Sadar Target + bet adaptif & kunci untung)\n'
-                '• `/gm mines` — *Mines 5×5* (langsung `/buka n1 n2 n3` sekaligus -> `/cashout` + bet compounding `1.43^n` khusus Mines & kunci untung; opsional `4kotak`, `3bom`)\n'
+                '• `/gm bj` — *Blackjack* (52-Dek Eksak + Peek + `/double` + `/split` DAS + Kunci Untung)\n'
+                '• `/gm mines` — *Mines 5×5* (langsung `/buka n1 n2 n3` sekaligus -> `/cashout` + bet compounding `1.43^n`; opsional `4kotak`, `3bom`)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
-                '• Opsi bebas urutan: `dry` (simulasi), `flat` (bet tetap), `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
-                '  _Contoh: `/gm bj 200-2000 +5rb -2rb` · `/gm mines 200-2000 +5rb -2rb` · `/gm frenzy 100-1000 30x`_\n'
+                '• *Pilih Strategi Bet:* `paroli` *(default)* · `bold` *(Bold Play agresif kejar TP)* · `pct` / `pct10` / `10%` *(% saldo)* · `flat` *(tetap)*\n'
+                '• Opsi lain: `dry`, `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
+                '  _Contoh: `/gm bj +10rb -4rb bold` · `/gm mines +7rb -4rb pct10` · `/gm mines 500-4000 +7rb -4rb paroli`_\n'
                 '• `/gm status` — pantau ronde, saldo live, streak, & P/L\n'
                 '• `/gm stop` atau `/stopgame` — hentikan sesi seketika\n\n'
                 '📡 *Ekstrak Info Grup Otomatis (Roulette, BJ, Togel, Slot, Mines, Plinko):*\n'
@@ -4068,7 +4475,9 @@ def jalankan_perintah_game_lokal(
             if opsi['frenzy'] is not None:
                 pref['frenzy'] = opsi['frenzy']
             if opsi['bet_mode']:
-                pref['bet_mode'] = opsi['bet_mode']
+                pref['bet_mode'] = _normalisasi_mode_bet(opsi['bet_mode'])
+            if opsi['bet_pct'] is not None:
+                pref['bet_pct'] = float(opsi['bet_pct'])
             if opsi['kunci_untung'] is not None:
                 pref['kunci_untung'] = opsi['kunci_untung']
             if opsi['mines_bom'] is not None:
@@ -4081,6 +4490,8 @@ def jalankan_perintah_game_lokal(
                 pref['cmd_buka'] = opsi['cmd_buka']
             if opsi['cmd_cashout']:
                 pref['cmd_cashout'] = opsi['cmd_cashout']
+            if opsi['cmd_split']:
+                pref['cmd_split'] = opsi['cmd_split']
             if hasattr(db, 'simpan_pref_game'):
                 db.simpan_pref_game(cid_t, pref)
             return {'ok': True, 'teks': f'✅ Pengaturan grup *{nm_t or cid_t}* disimpan! Ketik `/gm set` untuk melihat detail.'}
@@ -4194,7 +4605,7 @@ def jalankan_perintah_game_lokal(
     # Helper menjalankan saran Blackjack manual
     def _jalankan_saran_bj(arg_kartu):
         kv, _ = _parse_kv_tokens(arg_kartu)
-        teks_kartu = re.sub(r'\b(?:grup|chat|bot|double)\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '', arg_kartu, flags=re.IGNORECASE).strip()
+        teks_kartu = re.sub(r'\b(?:grup|chat|bot|double|split)\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '', arg_kartu, flags=re.IGNORECASE).strip()
         p_tot, is_soft, num_c, d_up, p_cards = parse_input_manual_bj_detail(teks_kartu)
         cid_t = ''
         if kv.get('grup') or kv.get('chat'):
@@ -4208,12 +4619,15 @@ def jalankan_perintah_game_lokal(
                 cid_t = ''
         pref = db.baca_pref_game(cid_t) if (cid_t and hasattr(db, 'baca_pref_game')) else {}
         can_dbl = kv.get('double', 'true').lower() not in ('0', 'false', 'no', 'off')
+        can_spl = kv.get('split', 'true').lower() not in ('0', 'false', 'no', 'off')
         dec = keputusan_blackjack(
             p_tot,
             d_up,
             is_soft=is_soft,
             num_cards=num_c,
             can_double=can_dbl,
+            can_split=can_spl,
+            can_das=True,
             hit_soft_17=False,
             player_cards=p_cards or None,
             dealer_peek=True,
@@ -4330,6 +4744,7 @@ def jalankan_perintah_game_lokal(
                 frenzy=frenzy_flag,
                 auto_spin_delay=opsi['auto_spin_delay'],
                 bet_mode=opsi['bet_mode'],
+                bet_pct=opsi['bet_pct'],
                 kunci_untung=opsi['kunci_untung'],
                 mines_bom=opsi['mines_bom'],
                 mines_target_buka=opsi['mines_target_buka'],
@@ -4342,6 +4757,7 @@ def jalankan_perintah_game_lokal(
                 mode='dry_run' if opsi['dry'] else 'auto',
                 prefix_cmd=opsi['prefix'],
                 cmd_spin=opsi['cmd_spin'],
+                cmd_split=opsi['cmd_split'],
                 cmd_togel=opsi['cmd_togel'],
                 cmd_undi=opsi['cmd_undi'],
                 cmd_mines=opsi['cmd_mines'],

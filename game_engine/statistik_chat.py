@@ -109,7 +109,8 @@ _POLA_KONTEKS_BJ = re.compile(
     re.IGNORECASE,
 )
 _POLA_BJ_TENGAH_RONDE = re.compile(
-    r'(?:\+\s*1\s*tertutup|\btertutup\b|[/.!#]hit\s*[•·/|]\s*[/.!#]stand\b|ketik\s+hit\s+atau\s+stand)',
+    r'(?:\+\s*1\s*tertutup|\btertutup\b|[/.!#]hit\s*[•·/|]\s*[/.!#]stand\b|ketik\s+hit\s+atau\s+stand'
+    r'|\bgiliran\s+tangan\s*[12]\b|👉\s*tangan\s*[12]\s*:)',
     re.IGNORECASE,
 )
 _POLA_BJ_DEALER_BJ = re.compile(r'\b(?:dealer|bandar|bot)\b[^\n]{0,25}\bblackjack\b', re.IGNORECASE)
@@ -122,10 +123,10 @@ _POLA_BJ_NATURAL = re.compile(
     re.IGNORECASE,
 )
 _POLA_BJ_SERI = re.compile(
-    r'(?:(?:hasil|result|status)\s*[:=\-]?\s*[*_]{0,2}(?:seri|imbang|draw|push|tie)\b'
-    r'|\b(?:seri|imbang|push|draw|tie)\b\s*[!🤝⚖️]'
-    r'|(?:🤝|⚖️)\s*[*_]{0,2}(?:seri|imbang|draw|push|tie)\b'
-    r'|\b(?:kamu|anda|you|permainan|game|ronde|round)\s+(?:seri|imbang|draw|push|tie)\b'
+    r'(?:(?:hasil|result|status)\s*[:=\-]?\s*[*_]{0,2}(?:seri|imbang|impas|draw|push|tie)\b'
+    r'|\b(?:seri|imbang|impas|push|draw|tie)\b\s*[.!🤝⚖️]'
+    r'|(?:🤝|⚖️)\s*[*_]{0,2}(?:seri|imbang|impas|draw|push|tie)\b'
+    r'|\b(?:kamu|anda|you|permainan|game|ronde|round)\s+(?:seri|imbang|impas|draw|push|tie)\b'
     r'|\bit\'?s\s+a\s+(?:tie|draw|push)\b)',
     re.IGNORECASE,
 )
@@ -848,14 +849,54 @@ def _ekstrak_ronde_blackjack(teks, custom_re=None):
             hasil = 'menang'
         elif any(k in tok for k in ('kalah', 'lose', 'lost', 'bust')):
             hasil = 'kalah'
-        elif any(k in tok for k in ('seri', 'draw', 'push', 'tie', 'imbang')):
+        elif any(k in tok for k in ('seri', 'draw', 'push', 'tie', 'imbang', 'impas')):
             hasil = 'seri'
         else:
             return None
     else:
-        if not _POLA_KONTEKS_BJ.search(s):
+        tangan_lines = [b.strip() for b in s.splitlines() if re.match(r'^tangan\s*[12]\s*:', b.strip(), re.IGNORECASE)]
+        is_split_result = len(tangan_lines) >= 2 and (
+            skor_d is not None
+            or bool(re.search(r'(?:dealer|kredit|saldo|bust|menang|kalah|impas|seri)', s, re.IGNORECASE))
+        )
+        if not _POLA_KONTEKS_BJ.search(s) and not is_split_result:
             return None
-        if _POLA_BJ_DEALER_BJ.search(s):
+
+        if is_split_result:
+            # Hasil akhir ronde /split Sunday (Tangan 1 + Tangan 2 + Dealer):
+            # Prioritaskan header sebelum Tangan 1 atau baris net kredit (+0 / +N / -N), fallback hitung jumlah menang vs kalah
+            idx_t1 = s.lower().find('tangan 1')
+            header_sp = s[:idx_t1] if idx_t1 > 0 else ''
+            m_net = re.search(r'(?:^|\n)\s*([+\-])\s*([0-9][0-9.,]*)\s*(?:kredit|koin|coin|chips?)?', s, re.IGNORECASE)
+            if _POLA_BJ_SERI.search(header_sp):
+                hasil = 'seri'
+            elif _POLA_BJ_MENANG.search(header_sp) and not _POLA_BJ_KALAH.search(header_sp):
+                hasil = 'menang'
+            elif _POLA_BJ_KALAH.search(header_sp) and not _POLA_BJ_MENANG.search(header_sp):
+                hasil = 'kalah'
+            elif m_net:
+                net_d = re.sub(r'\D', '', m_net.group(2))
+                net_val = int(net_d) if net_d else 0
+                if net_val == 0:
+                    hasil = 'seri'
+                elif m_net.group(1) == '+':
+                    hasil = 'menang'
+                else:
+                    hasil = 'kalah'
+            else:
+                n_w_sp = sum(1 for tl in tangan_lines if re.search(r'(?:✅|🎉|🏆|\bmenang\b|\bwin\b|\bblackjack\b)', tl, re.IGNORECASE))
+                n_l_sp = sum(1 for tl in tangan_lines if re.search(r'(?:💥|❌|💀|\bbust\b|\bkalah\b|\blose\b)', tl, re.IGNORECASE))
+                if n_w_sp > n_l_sp:
+                    hasil = 'menang'
+                elif n_l_sp > n_w_sp:
+                    hasil = 'kalah'
+                else:
+                    hasil = 'seri'
+            if skor_p is None:
+                m_tp1 = _POLA_BJ_TOTAL_EKSPLISIT.search(tangan_lines[0])
+                if m_tp1:
+                    skor_p = int(m_tp1.group(1) or m_tp1.group(2) or m_tp1.group(3))
+        elif _POLA_BJ_DEALER_BJ.search(s):
             hasil = 'kalah'
         elif _POLA_BJ_NATURAL.search(s) and not _POLA_BJ_KALAH.search(s):
             hasil = 'blackjack'
