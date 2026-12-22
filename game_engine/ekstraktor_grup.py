@@ -218,26 +218,34 @@ def ekstrak_saldo_teks(teks):
     if not s:
         return None
 
-    # Cek per baris agar baris "Taruhan / Bet" atau "+500" tidak ketukar dengan saldo
+    # Cek per baris agar baris "Taruhan / Bet", "Tabungan", atau "+500" tidak ketukar dengan saldo aktif
     kandidat = []
+    kandidat_total = []
     for baris in s.splitlines():
         b = baris.strip()
         if not b:
             continue
+        if re.search(r'\b(?:tabungan|simpanan|brankas|vault)\b', b, re.IGNORECASE) and not re.search(r'\b(?:saldo|dompet|wallet)\b', b, re.IGNORECASE):
+            continue
         for m in _POLA_SALDO_LABEL.finditer(b):
             sebelum = b[max(0, m.start() - 12): m.start()].lower()
-            if re.search(r'\b(?:min|max|bet|taruhan|butuh|kurang|minimal)\s*$', sebelum):
+            if re.search(r'\b(?:min|max|bet|taruhan|butuh|kurang|minimal|tabungan|simpanan)\s*$', sebelum):
                 continue
             val = parse_nominal_koin(m.group(1), m.group(2))
             if val is not None:
-                kandidat.append(val)
+                if re.match(r'^total\b', m.group(0).strip(), re.IGNORECASE):
+                    kandidat_total.append(val)
+                else:
+                    kandidat.append(val)
     if kandidat:
         return kandidat[-1]
+    if kandidat_total:
+        return kandidat_total[-1]
 
-    # Fallback emoji saldo (💰 / 🪙 / 💵) bila barisnya bukan pengumuman taruhan/hadiah
+    # Fallback emoji saldo (💰 / 🪙 / 💵) bila barisnya bukan pengumuman taruhan/hadiah/tabungan
     for baris in s.splitlines():
         b = baris.strip()
-        if not b or re.search(r'\b(?:bet|taruhan|menang|kalah|win|lose|hadiah|profit|rugi)\b', b, re.IGNORECASE):
+        if not b or re.search(r'\b(?:bet|taruhan|menang|kalah|win|lose|hadiah|profit|rugi|tabungan|simpanan)\b', b, re.IGNORECASE):
             continue
         if re.search(r'[+\-]\s*\d', b):
             continue
