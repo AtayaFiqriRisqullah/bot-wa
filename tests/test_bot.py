@@ -2608,6 +2608,172 @@ class TestBotWA(unittest.TestCase):
             self.assertTrue(pr2['actions'][0]['text'].startswith('/roulette 400 '))
             mgr.hentikan_sesi(cid_rl)
 
+    def test_blackjack_advanced_52deck_peek_goal_aware_dan_joker_skin(self):
+        from game_engine import arsip_db, game_agent, statistik_chat
+
+        # 1. Verifikasi Sunday JOKER skin (emoji suit 10❤️ Q♦️, 🤝 Seri, 💸 Kalah)
+        joker_seri = (
+            '★ 🃏 *J O K E R* 🎩 ★\n\n'
+            '🤝 *Seri*, taruhan balik.\n'
+            '@Akira: 10❤️ Q♦️ (20)\n'
+            'Dealer: A♦️ 5♦️ 4♦️ (20)\n\n'
+            '+0 kredit • Saldo: *6.556*'
+        )
+        joker_kalah = (
+            '★ 🃏 *J O K E R* 🎩 ★\n\n'
+            '💸 *Kalah.*\n'
+            '@Akira: 3♠️ 10❤️ (13)\n'
+            'Dealer: 6♦️ A♦️ (17)\n\n'
+            '-320 kredit • Saldo: *6.026*'
+        )
+        joker_aktif = (
+            '★ 🃏 *J O K E R* 🎩 ★\n\n'
+            '@Akira: 5❤️ 6♦️ 5♣️ (16)\n'
+            'Dealer: 10♠️ ?\n'
+            '/hit • /stand'
+        )
+        rec_s = statistik_chat._ekstrak_ronde_blackjack(joker_seri)
+        self.assertIsNotNone(rec_s)
+        self.assertEqual(rec_s['hasil'], 'seri')
+        self.assertEqual(rec_s['skor_player'], 20)
+        self.assertEqual(rec_s['skor_dealer'], 20)
+
+        rec_k = statistik_chat._ekstrak_ronde_blackjack(joker_kalah)
+        self.assertIsNotNone(rec_k)
+        self.assertEqual(rec_k['hasil'], 'kalah')
+        self.assertEqual(rec_k['skor_player'], 13)
+        self.assertEqual(rec_k['skor_dealer'], 17)
+
+        hand_j = game_agent.parse_blackjack_hand_aktif(joker_aktif)
+        self.assertIsNotNone(hand_j)
+        self.assertEqual(hand_j['player_total'], 16)
+        self.assertEqual(hand_j['num_cards'], 3)
+        self.assertEqual(hand_j['dealer_upcard'], 10)
+        self.assertEqual(hand_j['raw_player_cards'], [5, 6, 5])
+
+        # 2. 52-Card Composition-Dependent Exact DP (S17 + Dealer-Peek)
+        # 5+6+5 (16 3-card) & 3+4+5+4 (16 4-card) vs 10 -> STAND, sedangkan 10+6 vs 10 -> HIT!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(16, 10, num_cards=3, can_double=False, player_cards=[5, 6, 5])['aksi'],
+            'stand',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(16, 10, num_cards=4, can_double=False, player_cards=[3, 4, 5, 4])['aksi'],
+            'stand',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(16, 10, num_cards=2, can_double=False, player_cards=[10, 6])['aksi'],
+            'hit',
+        )
+        # 10+2 vs 4 -> HIT, sedangkan 7+5 vs 4 -> STAND!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(12, 4, num_cards=2, can_double=True, player_cards=[10, 2])['aksi'],
+            'hit',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(12, 4, num_cards=2, can_double=True, player_cards=[7, 5])['aksi'],
+            'stand',
+        )
+        # 4+5 (9) vs 2 -> DOUBLE di 52-dek S17!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(9, 2, num_cards=2, can_double=True, player_cards=[4, 5])['aksi'],
+            'double',
+        )
+
+        # 3. Dealer-Peek Conditioning: 11 vs 10 & 11 vs A -> DOUBLE!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(11, 10, num_cards=2, can_double=True, player_cards=[5, 6], dealer_peek=True)['aksi'],
+            'double',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(11, 11, num_cards=2, can_double=True, player_cards=[5, 6], dealer_peek=True)['aksi'],
+            'double',
+        )
+
+        # 4. Goal-Aware /double Control (dekat TP & dekat SL)
+        # Dekat TP (sisa_tp=400, bet=400): 11 vs 10 pilih HIT karena 1 menang biasa sudah tembus TP!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(
+                11, 10, num_cards=2, can_double=True, player_cards=[5, 6], sisa_tp=400, current_bet=400
+            )['aksi'],
+            'hit',
+        )
+        # Dekat TP (sisa_tp=600, bet=400): 11 vs 6 tetap DOUBLE (monster edge), tapi 9 vs 2 pilih HIT (terlalu tipis)!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(
+                11, 6, num_cards=2, can_double=True, player_cards=[5, 6], sisa_tp=600, current_bet=400
+            )['aksi'],
+            'double',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(
+                9, 2, num_cards=2, can_double=True, player_cards=[4, 5], sisa_tp=600, current_bet=400
+            )['aksi'],
+            'hit',
+        )
+        # Dekat SL (sisa_sl=400, bet=400): 9 vs 2 skip double tipis, tapi 11 vs 6 tetap DOUBLE!
+        self.assertEqual(
+            game_agent.keputusan_blackjack(
+                9, 2, num_cards=2, can_double=True, player_cards=[4, 5], sisa_sl=400, current_bet=400
+            )['aksi'],
+            'hit',
+        )
+        self.assertEqual(
+            game_agent.keputusan_blackjack(
+                11, 6, num_cards=2, can_double=True, player_cards=[5, 6], sisa_sl=400, current_bet=400
+            )['aksi'],
+            'double',
+        )
+
+        # 5. End-to-End Live Auto-Play + `/gm bj 5 6 5 vs 10` manual command
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'bj_adv.db'))
+            mgr = game_agent.GameAutoManager(db)
+            cid = '120363888000111222@g.us'
+
+            # Manual `/gm bj 5 6 5 vs 10` -> pakai 52-Dek Eksak -> /stand
+            res_m = game_agent.jalankan_perintah_game_lokal(mgr, db, '/gm bj 5 6 5 vs 10', chat_id=cid, is_group=True)
+            self.assertTrue(res_m['ok'])
+            self.assertEqual(res_m['decision']['aksi'], 'stand')
+            self.assertIn('52-Dek Eksak', res_m['teks'])
+
+            # Live Auto-Play: tangan 5❤️ 6♦️ 5♣️ (16) vs 10♠️ -> bot memilih `/stand`!
+            t = 6000.0
+            mgr.mulai_sesi(
+                cid,
+                game='bj',
+                modal_awal=10000,
+                min_bet=400,
+                max_bet=2000,
+                stop_loss=2000,
+                take_profit=4000,
+                bot_sender='Sunday',
+                sekarang_mono=t,
+            )
+            mgr.poll_aksi(sekarang_mono=t + 10.0)
+            ev1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='adv_h1',
+                sender_name='Sunday',
+                text=joker_aktif,
+                sekarang_mono=t + 11.0,
+            )
+            self.assertEqual(ev1['decision'], '/stand')
+
+            # Simulasikan posisi tinggal 400 lagi ke TP (+3.600 dari +4.000), bet 400, dapat 5❤️ 6♦️ (11) vs 10♠️ -> Goal-Aware tahan jadi `/hit`!
+            mgr._sesi[cid]['saldo'] = 13600
+            mgr._sesi[cid]['hand_steps'] = 0
+            mgr._sesi[cid]['state'] = 'WAITING_BJ_DEAL'
+            ev2 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='adv_h2',
+                sender_name='Sunday',
+                text='★ 🃏 *J O K E R* 🎩 ★\n\n@Akira: 5❤️ 6♦️ (11)\nDealer: 10♠️ ?\n/hit • /stand',
+                sekarang_mono=t + 20.0,
+            )
+            self.assertEqual(ev2['decision'], '/hit')
+            mgr.hentikan_sesi(cid)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

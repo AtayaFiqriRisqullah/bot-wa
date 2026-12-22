@@ -99,7 +99,7 @@ _PELUANG_KARTU_BJ = (
 )
 
 _POLA_KARTU_SUIT = re.compile(
-    r'(?:(10|[2-9]|[AJQK])\s*[♠♥♦♣♤♡♢♧]|[♠♥♦♣♤♡♢♧]\s*(10|[2-9]|[AJQK]))',
+    r'(?:(10|[2-9]|[AJQK])\s*[♠♥♦♣♤♡♢♧❤]\ufe0f?|[♠♥♦♣♤♡♢♧❤]\ufe0f?\s*(10|[2-9]|[AJQK]))',
     re.IGNORECASE,
 )
 _POLA_KARTU_POLOS = re.compile(r'\b(10|[2-9]|[AJQK])\b', re.IGNORECASE)
@@ -137,8 +137,11 @@ _POLA_COMMAND_SINGKAT = re.compile(r'^[/.!#][a-zA-Z0-9_]+(?:\s|$)')
 
 
 # ---------------------------------------------------------------------------
-# 1. Blackjack Exact Local DP EV Solver (Pure Python stdlib, < 2 ms)
+# 1. Blackjack Exact Local DP EV Solver (52-Card Composition + Peek + Goal-Aware, < 1 ms)
 # ---------------------------------------------------------------------------
+_NILAI_KARTU_DEK = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+
+
 def _tambah_kartu_bj(total, is_soft, nilai_kartu):
     """Tambahkan kartu (2..11) ke state (total, is_soft) dan kembalikan state baru."""
     t = total + nilai_kartu
@@ -153,27 +156,77 @@ def _tambah_kartu_bj(total, is_soft, nilai_kartu):
     return t, s
 
 
-@lru_cache(maxsize=128)
-def _distribusi_dealer_teori(upcard, hit_soft_17=False):
-    """Distribusi probabilitas eksak skor akhir dealer (17..21, bust) dari kartu terbuka 2..11."""
-    @lru_cache(maxsize=512)
+def _peluang_kartu_dari_dek(kartu_terlihat=None, jumlah_dek=1):
+    """Hitung bobot peluang sisa kartu 52-dek setelah mengeluarkan kartu yang sudah terlihat di meja."""
+    if not kartu_terlihat:
+        return _PELUANG_KARTU_BJ
+    n_dek = max(1, int(jumlah_dek or 1))
+    sisa = {v: (16 if v == 10 else 4) * n_dek for v in _NILAI_KARTU_DEK}
+    for c in kartu_terlihat:
+        try:
+            ci = int(c)
+        except (TypeError, ValueError):
+            continue
+        cv = 11 if ci in (1, 11) else max(2, min(10, ci))
+        if sisa.get(cv, 0) > 0:
+            sisa[cv] -= 1
+    total_sisa = sum(sisa.values())
+    if total_sisa <= 0:
+        return _PELUANG_KARTU_BJ
+    return tuple((v, sisa[v] / float(total_sisa)) for v in _NILAI_KARTU_DEK if sisa[v] > 0)
+
+
+def _distribusi_dealer_komposisi(upcard, probs_kartu, hit_soft_17=False, dealer_peek=True):
+    """Distribusi probabilitas eksak skor akhir dealer (17..21, bust) memakai bobot dek & koreksi Dealer-Peek."""
+    up = max(2, min(11, int(upcard)))
+    memo_d = {}
+
     def _rec(total, is_soft):
+        k = (total, bool(is_soft))
+        if k in memo_d:
+            return memo_d[k]
         if total > 21:
             return (0.0, 0.0, 0.0, 0.0, 0.0, 1.0)  # (17, 18, 19, 20, 21, bust)
         if total > 17 or (total == 17 and (not is_soft or not hit_soft_17)):
             idx = total - 17
             res = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             res[idx] = 1.0
-            return tuple(res)
+            tup = tuple(res)
+            memo_d[k] = tup
+            return tup
         acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        for c, prob in _PELUANG_KARTU_BJ:
+        for c, prob in probs_kartu:
             nt, ns = _tambah_kartu_bj(total, is_soft, c)
             sub = _rec(nt, ns)
             for i in range(6):
                 acc[i] += prob * sub[i]
-        return tuple(acc)
+        tup = tuple(acc)
+        memo_d[k] = tup
+        return tup
 
-    return _rec(int(upcard), int(upcard) == 11)
+    # Dealer-Peek Conditioning: jika bot mengecek Blackjack dealer di awal ronde & ronde masih berlanjut,
+    # kartu tertutup dealer pada upcard 10 dipastikan BUKAN Ace (11), dan pada upcard A dipastikan BUKAN 10.
+    if dealer_peek and up in (10, 11):
+        larang = 11 if up == 10 else 10
+        boleh = [(c, p) for c, p in probs_kartu if c != larang]
+        tot_p = sum(p for _, p in boleh)
+        if tot_p > 1e-9:
+            acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for c, p in boleh:
+                nt, ns = _tambah_kartu_bj(up, up == 11, c)
+                sub = _rec(nt, ns)
+                w = p / tot_p
+                for i in range(6):
+                    acc[i] += w * sub[i]
+            return tuple(acc)
+
+    return _rec(up, up == 11)
+
+
+@lru_cache(maxsize=256)
+def _distribusi_dealer_teori(upcard, hit_soft_17=False, dealer_peek=True):
+    """Distribusi probabilitas eksak skor akhir dealer (17..21, bust) dari kartu terbuka 2..11."""
+    return _distribusi_dealer_komposisi(upcard, _PELUANG_KARTU_BJ, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)
 
 
 def _kalibrasi_distribusi_dealer(dist_teori, bust_scale=1.0):
@@ -228,10 +281,31 @@ def _peluang_stand_dari_dist(total, dist_dealer):
     return pw, pp, pl
 
 
-def _hitung_ev_blackjack(player_total, is_soft, dealer_upcard, *, can_double=True, hit_soft_17=False, bust_scale=1.0):
-    """Hitung EV eksak untuk Stand, Hit, dan Double menggunakan DP lokal."""
+def _hitung_ev_blackjack(
+    player_total,
+    is_soft,
+    dealer_upcard,
+    *,
+    can_double=True,
+    hit_soft_17=False,
+    bust_scale=1.0,
+    player_cards=None,
+    dealer_peek=True,
+    sisa_tp=None,
+    sisa_sl=None,
+    current_bet=None,
+):
+    """Hitung EV eksak untuk Stand, Hit, dan Double memakai 52-Card Composition DP, Dealer-Peek, & Goal-Aware Guard."""
     up = max(2, min(11, int(dealer_upcard)))
-    dist_d = _kalibrasi_distribusi_dealer(_distribusi_dealer_teori(up, hit_soft_17=hit_soft_17), bust_scale=bust_scale)
+    kartu_p = [int(c) for c in (player_cards or []) if c is not None]
+    comp_dep = bool(kartu_p)
+    if comp_dep:
+        probs_kartu = _peluang_kartu_dari_dek(kartu_p + [up], jumlah_dek=1)
+        dist_teori = _distribusi_dealer_komposisi(up, probs_kartu, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)
+    else:
+        probs_kartu = _PELUANG_KARTU_BJ
+        dist_teori = _distribusi_dealer_teori(up, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)
+    dist_d = _kalibrasi_distribusi_dealer(dist_teori, bust_scale=bust_scale)
 
     memo = {}
 
@@ -243,7 +317,7 @@ def _hitung_ev_blackjack(player_total, is_soft, dealer_upcard, *, can_double=Tru
         if kunci in memo:
             return memo[kunci]
         ev = 0.0
-        for c, prob in _PELUANG_KARTU_BJ:
+        for c, prob in probs_kartu:
             nt, ns = _tambah_kartu_bj(t, soft, c)
             if nt > 21:
                 ev += prob * (-1.0)
@@ -255,29 +329,62 @@ def _hitung_ev_blackjack(player_total, is_soft, dealer_upcard, *, can_double=Tru
     ev_s = _ev_stand(player_total)
     ev_h = _ev_hit(player_total, is_soft) if player_total < 21 else -1.0
     ev_d = None
+    ev_d_eff = None
+    double_goal_adjusted = False
     if can_double and player_total < 21:
-        ev_double_raw = 0.0
-        for c, prob in _PELUANG_KARTU_BJ:
+        pw_d = 0.0
+        pl_d = 0.0
+        for c, prob in probs_kartu:
             nt, _ = _tambah_kartu_bj(player_total, is_soft, c)
-            ev_double_raw += prob * (_ev_stand(nt) if nt <= 21 else -1.0)
-        ev_d = 2.0 * ev_double_raw
+            if nt > 21:
+                pl_d += prob
+            else:
+                pw_c, _, pl_c = _peluang_stand_dari_dist(nt, dist_d)
+                pw_d += prob * pw_c
+                pl_d += prob * pl_c
+        ev_d = 2.0 * (pw_d - pl_d)
+        ev_d_eff = ev_d
+
+        # Goal-Aware Double Control:
+        # - Dekat Take-Profit (sisa_tp < 2*bet): batasi utilitas upside di sisa_tp/bet agar tidak double berisiko
+        #   saat 1 kemenangan biasa sudah langsung menembus target TP!
+        # - Dekat Stop-Loss (sisa_sl < 2*bet): beri penalti overshoot SL 1.5x sehingga double tipis (9 vs 2, 11 vs A)
+        #   dilewati, namun double monster (11 vs 6, 10 vs 6) tetap diambil!
+        if current_bet is not None and float(current_bet) > 0:
+            cb = float(current_bet)
+            win_u = 2.0
+            loss_u = 2.0
+            if sisa_tp is not None and 0 < float(sisa_tp) < cb * 2.0:
+                win_u = min(2.0, float(sisa_tp) / cb)
+                double_goal_adjusted = True
+            if sisa_sl is not None and 0 < float(sisa_sl) < cb * 2.0:
+                rasio_sl = float(sisa_sl) / cb
+                loss_u = rasio_sl + 1.5 * max(0.0, 2.0 - rasio_sl)
+                double_goal_adjusted = True
+            if double_goal_adjusted:
+                ev_d_eff = (pw_d * win_u) - (pl_d * loss_u)
 
     p_bust_hit = sum(
-        prob for c, prob in _PELUANG_KARTU_BJ
+        prob for c, prob in probs_kartu
         if _tambah_kartu_bj(player_total, is_soft, c)[0] > 21
     )
     pw_s, pp_s, pl_s = _peluang_stand_dari_dist(player_total, dist_d)
 
     kandidat = [('stand', ev_s), ('hit', ev_h)]
-    if ev_d is not None:
-        kandidat.append(('double', ev_d))
-    aksi_terbaik, ev_terbaik = max(kandidat, key=lambda kv: kv[1])
+    if ev_d_eff is not None:
+        kandidat.append(('double', ev_d_eff))
+    aksi_terbaik, ev_skor = max(kandidat, key=lambda kv: kv[1])
+    ev_terbaik = ev_d if aksi_terbaik == 'double' else ev_skor
     return {
         'aksi': aksi_terbaik,
         'ev_terbaik': ev_terbaik,
         'ev_stand': ev_s,
         'ev_hit': ev_h,
         'ev_double': ev_d,
+        'ev_double_goal': ev_d_eff,
+        'double_goal_adjusted': double_goal_adjusted,
+        'composition_dependent': comp_dep,
+        'dealer_peek': bool(dealer_peek),
         'p_bust_hit': p_bust_hit,
         'p_dealer_bust': dist_d[5],
         'stand_probs': {'win': pw_s, 'push': pp_s, 'lose': pl_s},
@@ -447,8 +554,8 @@ def parse_blackjack_hand_aktif(teks):
     }
 
 
-def parse_input_manual_bj(teks_arg):
-    """Parse input singkat user mis. 'A 6 vs 10', '16 lawan 10', 'soft 17 vs 6', '10♠ 6♥ vs A'."""
+def parse_input_manual_bj_detail(teks_arg):
+    """Parse input singkat user -> (total, is_soft, num_cards, dealer_up, player_cards)."""
     s = _bersihkan_format_wa(teks_arg or '').strip()
     if not s:
         raise ValueError('Format kartu kosong. Contoh: `A 6 vs 6` atau `16 vs 10`.')
@@ -467,23 +574,29 @@ def parse_input_manual_bj(teks_arg):
     if dealer_up is None:
         raise ValueError(f'Kartu terbuka dealer tidak dikenali: "{kanan}". Gunakan 2-10, J, Q, K, atau A.')
 
-    # Parse kartu pemain (bisa daftar kartu "A 6" / "10♠ 6♥" atau total langsung "16" / "soft 17")
+    # Parse kartu pemain (bisa daftar kartu "A 6" / "5 6 5" / "10♠ 6♥" atau total langsung "16" / "soft 17")
     is_soft_manual = bool(re.search(r'\bsoft\b', kiri, re.IGNORECASE))
     suit_hits = [m.group(1) or m.group(2) for m in _POLA_KARTU_SUIT.finditer(kiri)]
     if suit_hits:
         p_info = evaluasi_daftar_kartu(suit_hits)
-        return p_info['total'], p_info['is_soft'], p_info['num_cards'], dealer_up
+        return p_info['total'], p_info['is_soft'], p_info['num_cards'], dealer_up, list(p_info.get('cards') or [])
 
     tokens_kiri = re.findall(r'\b(2[0-1]|1[0-9]|[2-9]|[AJQK]|as|ace)\b', kiri, re.IGNORECASE)
     if not tokens_kiri:
         raise ValueError(f'Kartu/total pemain tidak dikenali: "{kiri}".')
     if len(tokens_kiri) == 1 and tokens_kiri[0].isdigit() and 4 <= int(tokens_kiri[0]) <= 21:
         tot = int(tokens_kiri[0])
-        return tot, is_soft_manual, 2, dealer_up
+        return tot, is_soft_manual, 2, dealer_up, []
     p_info = evaluasi_daftar_kartu(tokens_kiri)
     if not p_info or not (2 <= p_info['total'] <= 21):
         raise ValueError(f'Total kartu pemain tidak valid: "{kiri}".')
-    return p_info['total'], (p_info['is_soft'] or is_soft_manual), p_info['num_cards'], dealer_up
+    return p_info['total'], (p_info['is_soft'] or is_soft_manual), p_info['num_cards'], dealer_up, list(p_info.get('cards') or [])
+
+
+def parse_input_manual_bj(teks_arg):
+    """Parse input singkat user mis. 'A 6 vs 10', '16 lawan 10', 'soft 17 vs 6', '10♠ 6♥ vs A'."""
+    tot, is_soft, num_c, dealer_up, _ = parse_input_manual_bj_detail(teks_arg)
+    return tot, is_soft, num_c, dealer_up
 
 
 def ekstrak_profil_blackjack_arsip(db, chat_id, pengirim='', batas=50000):
@@ -548,6 +661,11 @@ def keputusan_blackjack(
     num_cards=2,
     can_double=True,
     hit_soft_17=False,
+    player_cards=None,
+    dealer_peek=True,
+    sisa_tp=None,
+    sisa_sl=None,
+    current_bet=None,
     db=None,
     chat_id='',
     pengirim='',
@@ -557,7 +675,7 @@ def keputusan_blackjack(
     cmd_stand='stand',
     cmd_double='double',
 ):
-    """Hitung keputusan lokal eksak Blackjack (/hit, /stand, atau /double) + alasan lengkap."""
+    """Hitung keputusan lokal eksak Blackjack (/hit, /stand, atau /double) dengan 52-Card DP, Dealer-Peek, & Goal-Aware."""
     p_tot = int(player_total)
     d_up = int(dealer_upcard)
     if p_tot >= 21:
@@ -568,8 +686,12 @@ def keputusan_blackjack(
             'ev_stand': 1.0 if p_tot == 21 else -1.0,
             'ev_hit': -1.0,
             'ev_double': None,
+            'ev_double_goal': None,
+            'double_goal_adjusted': False,
+            'composition_dependent': bool(player_cards),
+            'dealer_peek': bool(dealer_peek),
             'p_bust_hit': 1.0,
-            'p_dealer_bust': _distribusi_dealer_teori(d_up, hit_soft_17=hit_soft_17)[5],
+            'p_dealer_bust': _distribusi_dealer_teori(d_up, hit_soft_17=hit_soft_17, dealer_peek=dealer_peek)[5],
             'stand_probs': {'win': 1.0 if p_tot == 21 else 0.0, 'push': 0.0, 'lose': 0.0 if p_tot == 21 else 1.0},
         }
         profil = profil_arsip or {'n': 0, 'bust_scale': 1.0, 'dealer_bust_rate': None, 'dealer_bust_p': 1.0}
@@ -583,6 +705,11 @@ def keputusan_blackjack(
             can_double=boleh_double,
             hit_soft_17=hit_soft_17,
             bust_scale=float(profil.get('bust_scale', 1.0)),
+            player_cards=player_cards,
+            dealer_peek=dealer_peek,
+            sisa_tp=sisa_tp,
+            sisa_sl=sisa_sl,
+            current_bet=current_bet,
         )
         aksi = ev_info['aksi']
 
@@ -590,6 +717,15 @@ def keputusan_blackjack(
     cmd_siap = f'{prefix_cmd}{peta_cmd[aksi]}'
     label_hand = f'Soft {p_tot}' if is_soft else f'Hard {p_tot}'
     label_dealer = 'A' if d_up == 11 else str(d_up)
+
+    tag_solver = []
+    if ev_info.get('composition_dependent'):
+        tag_solver.append('52-Dek Eksak')
+    if ev_info.get('dealer_peek') and d_up in (10, 11):
+        tag_solver.append('Peek')
+    if ev_info.get('double_goal_adjusted') and ev_info.get('ev_double') is not None:
+        tag_solver.append('Sadar Target')
+    prefix_tag = f' [{" + ".join(tag_solver)}]' if tag_solver else ''
 
     catatan_kalib = ''
     if profil.get('n', 0) >= 40 and abs(float(profil.get('bust_scale', 1.0)) - 1.0) > 1e-3:
@@ -605,7 +741,7 @@ def keputusan_blackjack(
         ev_str += f' | Double {ev_info["ev_double"]:+.3f}'
 
     ringkasan = (
-        f'Decision Lokal Blackjack ({label_hand} vs Dealer {label_dealer}):\n'
+        f'Decision Lokal Blackjack ({label_hand} vs Dealer {label_dealer}){prefix_tag}:\n'
         f'- Rekomendasi: `{cmd_siap}` (EV {ev_info["ev_terbaik"]:+.3f}){catatan_kalib}\n'
         f'- Perbandingan EV: {ev_str}\n'
         f'- Peluang bust jika Hit: {ev_info["p_bust_hit"] * 100:.1f}% | Est. dealer bust: {ev_info["p_dealer_bust"] * 100:.1f}%'
@@ -2483,12 +2619,21 @@ class GameAutoManager:
                         and s['hand_steps'] == 0
                         and s['saldo'] >= s['current_bet'] * 2
                     )
+                    profit_now = s['saldo'] - s['modal_awal']
+                    sisa_tp_eff = max(0, s['take_profit'] - profit_now) if s.get('saldo_tersinkron', True) else None
+                    sisa_sl_eff = max(0, s['stop_loss'] + profit_now) if s.get('saldo_tersinkron', True) else None
                     dec_bj = keputusan_blackjack(
                         hand['player_total'],
                         hand['dealer_upcard'],
                         is_soft=hand['is_soft'],
                         num_cards=hand['num_cards'],
                         can_double=can_dbl,
+                        hit_soft_17=False,
+                        player_cards=hand.get('raw_player_cards') or None,
+                        dealer_peek=True,
+                        sisa_tp=sisa_tp_eff,
+                        sisa_sl=sisa_sl_eff,
+                        current_bet=s['current_bet'],
                         db=self.db,
                         chat_id=s['sumber_chat_id'] or s['chat_id'],
                         pengirim=s['bot_sender'],
@@ -2542,6 +2687,9 @@ class GameAutoManager:
                         is_soft=prev_h['is_soft'],
                         num_cards=prev_h['num_cards'],
                         can_double=False,
+                        hit_soft_17=False,
+                        player_cards=prev_h.get('raw_player_cards') or None,
+                        dealer_peek=True,
                         db=self.db,
                         chat_id=s['sumber_chat_id'] or s['chat_id'],
                         pengirim=s['bot_sender'],
@@ -2886,7 +3034,7 @@ def jalankan_perintah_game_lokal(
                 '🚀 *Mulai Auto-Play LIVE:*\n'
                 '• `/gm rl` — *Roulette* normal (merah/hitam/ganjil/genap/dozen; tunggu lobby 20d)\n'
                 '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
-                '• `/gm bj` — *Blackjack* (Exact Basic Strategy + `/double` otomatis + bet adaptif & kunci untung)\n'
+                '• `/gm bj` — *Blackjack* (52-Dek Eksak + Peek + `/double` Sadar Target + bet adaptif & kunci untung)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
                 '• Opsi bebas urutan: `dry` (simulasi), `flat` (bet tetap), `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
                 '  _Contoh: `/gm bj 200-2000 +5rb -2rb` · `/gm frenzy 100-1000 30x` · `/gm togel frenzy colok 50`_\n'
@@ -3325,7 +3473,7 @@ def jalankan_perintah_game_lokal(
     def _jalankan_saran_bj(arg_kartu):
         kv, _ = _parse_kv_tokens(arg_kartu)
         teks_kartu = re.sub(r'\b(?:grup|chat|bot|double)\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '', arg_kartu, flags=re.IGNORECASE).strip()
-        p_tot, is_soft, num_c, d_up = parse_input_manual_bj(teks_kartu)
+        p_tot, is_soft, num_c, d_up, p_cards = parse_input_manual_bj_detail(teks_kartu)
         cid_t = ''
         if kv.get('grup') or kv.get('chat'):
             cid_t, _ = _pilih_cid(kv.get('grup') or kv.get('chat'))
@@ -3344,6 +3492,9 @@ def jalankan_perintah_game_lokal(
             is_soft=is_soft,
             num_cards=num_c,
             can_double=can_dbl,
+            hit_soft_17=False,
+            player_cards=p_cards or None,
+            dealer_peek=True,
             db=db,
             chat_id=cid_t,
             pengirim=kv.get('bot') or str(pref.get('bot_sender') or ''),

@@ -124,6 +124,7 @@ _POLA_BJ_NATURAL = re.compile(
 _POLA_BJ_SERI = re.compile(
     r'(?:(?:hasil|result|status)\s*[:=\-]?\s*[*_]{0,2}(?:seri|imbang|draw|push|tie)\b'
     r'|\b(?:seri|imbang|push|draw|tie)\b\s*[!🤝⚖️]'
+    r'|(?:🤝|⚖️)\s*[*_]{0,2}(?:seri|imbang|draw|push|tie)\b'
     r'|\b(?:kamu|anda|you|permainan|game|ronde|round)\s+(?:seri|imbang|draw|push|tie)\b'
     r'|\bit\'?s\s+a\s+(?:tie|draw|push)\b)',
     re.IGNORECASE,
@@ -139,7 +140,7 @@ _POLA_BJ_KALAH = re.compile(
     r'(?:(?:hasil|result|status)\s*[:=\-]?\s*[*_]{0,2}(?:kalah|lose|lost|bust(?:ed)?|rungkad)\b'
     r'|\b(?:kamu|anda|player|you)\s+(?:kalah|lose|lost|bust(?:ed)?|hangus|melebihi\s+21|lewat\s+dari\s+21)\b'
     r'|\b(?:dealer|bandar|bot)\s+(?:menang|win|won)\b'
-    r'|(?:💀|❌|💥)\s*[*_]{0,2}(?:kamu\s+|anda\s+|you\s+)?(?:kalah|lose|lost|bust(?:ed)?)\b'
+    r'|(?:💀|❌|💥|💸|😢|😭)\s*[*_]{0,2}(?:kamu\s+|anda\s+|you\s+)?(?:kalah|lose|lost|bust(?:ed)?)\b'
     r'|\bbust!\s*(?:lewat\s+dari\s+21|melebihi\s+21))',
     re.IGNORECASE,
 )
