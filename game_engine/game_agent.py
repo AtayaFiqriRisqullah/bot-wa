@@ -770,6 +770,8 @@ def hitung_bet_adaptif(
     stop_loss=None,
     sisakan_double=False,
     genapkan=False,
+    profit_mult=1.0,
+    kelipatan_bulat=0,
     mode_bet='adaptif',
 ):
     """Hitung nominal taruhan adaptif otomatis dalam rentang [min_bet, max_bet].
@@ -813,12 +815,15 @@ def hitung_bet_adaptif(
         bet = max(mn, s // 2)
         catatan_cap.append('cadangan /double')
 
-    # Anti-overbet saat tinggal sedikit lagi menyentuh Take-Profit
+    # Anti-overbet saat tinggal sedikit lagi menyentuh Take-Profit (hitung sesuai rasio profit per menang)
     if take_profit is not None and int(take_profit) > 0:
         sisa_tp = int(take_profit) - profit
-        if sisa_tp > 0 and bet > max(mn, sisa_tp):
-            bet = max(mn, sisa_tp)
-            catatan_cap.append('pas target TP')
+        if sisa_tp > 0:
+            pm = max(0.05, float(profit_mult or 1.0))
+            butuh_bet = int(math.ceil(sisa_tp / pm)) if pm < 0.999 else sisa_tp
+            if bet > max(mn, butuh_bet):
+                bet = max(mn, butuh_bet)
+                catatan_cap.append('pas target TP')
 
     # Jaga agar 1 ronde tidak melampaui sisa batas Stop-Loss
     if stop_loss is not None and int(stop_loss) > 0:
@@ -827,8 +832,13 @@ def hitung_bet_adaptif(
             bet = max(mn, sisa_sl)
             catatan_cap.append('jaga SL')
 
-    # Genapkan bet untuk Blackjack agar payout 3:2 (1.5x) tidak terpotong pembulatan ke bawah
-    if genapkan and bet > mn:
+    # Pembulatan rapi (kelipatan khusus Mines 50/100 agar hemat pembulatan floor, atau genap BJ 3:2)
+    kel = max(0, int(kelipatan_bulat or 0))
+    if kel >= 2 and bet > mn and bet >= kel:
+        bet_k = (bet // kel) * kel
+        if bet_k >= mn:
+            bet = bet_k
+    elif genapkan and bet > mn:
         if bet >= 20:
             bet_r = (bet // 10) * 10
             if bet_r >= mn:
@@ -893,6 +903,171 @@ def hitung_bet_blackjack(
         genapkan=True,
         mode_bet=mode_bet,
     )
+
+
+# ---------------------------------------------------------------------------
+# 1b. Mines 5x5 Adaptive Engine (Buka N Kotak Acak -> /cashout)
+# ---------------------------------------------------------------------------
+_POLA_MULT_MINES = re.compile(r'(?:\bx\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*x\b)', re.IGNORECASE)
+_POLA_MINES_SUDAH_BUKA = re.compile(
+    r'(?:sudah\s+(?:dibuka|terbuka|dipilih)|already\s+open(?:ed)?|kotak\s+(?:itu|tersebut|ini)\s+sudah'
+    r'|nomor\s+(?:tidak\s+valid|harus\s+1)|pilih\s+(?:kotak|nomor)\s+lain)',
+    re.IGNORECASE,
+)
+_POLA_MINES_PROMPT_BUKA = re.compile(
+    r'(?:[/.!#]buka\b|\bketik\s+[/.!#]?buka\b|\bpilih\s+(?:kotak|nomor)\b)',
+    re.IGNORECASE,
+)
+_POLA_MINES_KALAH = re.compile(
+    r'(?:\b(?:kena\s*bom|bom\s*meledak|meledak|boom|ranjau\s*meledak|kalah|hangus|lost|lose)\b'
+    r'|\bx0(?:\.0+)?\b|❌|💥|💸|💀)',
+    re.IGNORECASE,
+)
+_POLA_MINES_MENANG = re.compile(
+    r'(?:\bcash\s*out\b[^\n]{0,30}\b(?:berhasil|sukses|menang|selesai|diambil|ditarik|cair)\b'
+    r'|\b(?:berhasil|sukses)\s+cash\s*out\b'
+    r'|(?:✅|🎉|🏆)\s*[*_]{0,2}(?:cash\s*out|menang|berhasil|mines\s+selesai|aman\s+semua)'
+    r'|\bmines\s*✅|\bmenang\b)',
+    re.IGNORECASE,
+)
+
+
+def estimasi_mult_mines(bom=3, buka=3):
+    """Hitung pengali teoritis Mines 5x5 (25 kotak, house edge 4% dibulatkan ke bawah 2 desimal seperti Sunday)."""
+    b = max(1, min(24, int(bom or 3)))
+    k = max(1, min(25 - b, int(buka or 3)))
+    p = 1.0
+    for i in range(k):
+        p *= float(25 - b - i) / float(25 - i)
+    if p <= 0:
+        return 1.0
+    return max(1.0, math.floor((0.96 / p) * 100.0) / 100.0)
+
+
+def hitung_bet_mines(
+    saldo,
+    min_bet,
+    max_bet,
+    *,
+    bom=3,
+    target_buka=3,
+    modal_awal=None,
+    win_streak=0,
+    lose_streak=0,
+    take_profit=None,
+    stop_loss=None,
+    mode_bet='adaptif',
+):
+    """Hitung nominal taruhan /mines <bet> memakai algoritma bet adaptif yang sama dengan Blackjack."""
+    mult_est = estimasi_mult_mines(bom=bom, buka=target_buka)
+    profit_m = max(0.05, mult_est - 1.0)
+    # Bulatkan ke kelipatan 50 (untuk bet >= 100) agar meminimalkan kerugian pembulatan floor() Sunday
+    kel = 50 if int(max_bet or 0) >= 100 else 10
+    return hitung_bet_adaptif(
+        saldo,
+        min_bet,
+        max_bet,
+        modal_awal=modal_awal,
+        win_streak=win_streak,
+        lose_streak=lose_streak,
+        take_profit=take_profit,
+        stop_loss=stop_loss,
+        sisakan_double=False,
+        genapkan=True,
+        profit_mult=profit_m,
+        kelipatan_bulat=kel,
+        mode_bet=mode_bet,
+    )
+
+
+def parse_event_mines(teks, *, state='', custom_re_saldo=None):
+    """Parse pesan live bot teman untuk Mines 5x5 -> dict(tipe: stiker|kotak_sudah_buka|kalah|menang|aktif)."""
+    raw = str(teks or '').strip()
+    if not raw:
+        return None
+    if raw == '[STICKER]':
+        return {'tipe': 'stiker'}
+    s = _bersihkan_format_wa(raw).strip()
+    if not s:
+        return None
+    if _POLA_COMMAND_SINGKAT.match(s) and '\n' not in s and len(s) < 80:
+        return None
+
+    if _POLA_MINES_SUDAH_BUKA.search(s):
+        return {'tipe': 'kotak_sudah_buka'}
+
+    saldo = _ekstrak_saldo_dari_teks(raw, custom_re=custom_re_saldo)
+    mult = None
+    m_mul = _POLA_MULT_MINES.search(s)
+    if m_mul:
+        tok_m = (m_mul.group(1) or m_mul.group(2) or '').replace(',', '.')
+        try:
+            mult = float(tok_m)
+        except ValueError:
+            mult = None
+
+    ada_prompt_buka = bool(_POLA_MINES_PROMPT_BUKA.search(s))
+    delta_kalah = ekstrak_delta_koin(raw, outcome='kalah')
+    delta_menang = ekstrak_delta_koin(raw, outcome='menang')
+
+    # 1. Cek kena bom / kalah (prioritas tertinggi saat bukan pesan prompt lanjut /buka)
+    if not ada_prompt_buka:
+        is_bom_loss = bool(_POLA_MINES_KALAH.search(s))
+        if not is_bom_loss and '💣' in s and (saldo is not None or (delta_kalah is not None and delta_kalah < 0)):
+            is_bom_loss = True
+        if not is_bom_loss and delta_kalah is not None and delta_kalah < 0 and (
+            saldo is not None or re.search(r'\b(?:mines?|bom|kredit|koin)\b', s, re.IGNORECASE)
+        ):
+            is_bom_loss = True
+        if is_bom_loss:
+            return {
+                'tipe': 'kalah',
+                'saldo': saldo,
+                'delta': delta_kalah if (delta_kalah is not None and delta_kalah < 0) else None,
+                'mult': 0.0,
+            }
+
+    # 2. Cek cashout selesai / menang
+    if state == 'WAITING_MINES_CASHOUT' and not ada_prompt_buka:
+        if (
+            _POLA_MINES_MENANG.search(s)
+            or saldo is not None
+            or (delta_menang is not None and delta_menang > 0)
+            or re.search(r'\b(?:cash\s*out|ambil|berhasil|sukses|kredit|koin)\b|✅|🎉|🏆', s, re.IGNORECASE)
+        ):
+            return {
+                'tipe': 'menang',
+                'saldo': saldo,
+                'delta': delta_menang if (delta_menang is not None and delta_menang > 0) else None,
+                'mult': mult,
+            }
+
+    if not ada_prompt_buka and (
+        _POLA_MINES_MENANG.search(s)
+        or (state == 'IN_MINES_ROUND' and saldo is not None and delta_menang is not None and delta_menang > 0)
+    ):
+        return {
+            'tipe': 'menang',
+            'saldo': saldo,
+            'delta': delta_menang if (delta_menang is not None and delta_menang > 0) else None,
+            'mult': mult,
+        }
+
+    # 3. Cek papan Mines aktif / kotak berhasil dibuka dengan aman
+    if ada_prompt_buka or (
+        state in ('WAITING_MINES_START', 'IN_MINES_ROUND', 'QUEUED_MINES_ACTION')
+        and (
+            mult is not None
+            or re.search(
+                r'(?:\b(?:mines?|ranjau|papan|5x5|kotak|aman|berlian|diamond|gem|cash\s*out|bom|lanjut)\b|💎|✨|⭐|💣)',
+                s,
+                re.IGNORECASE,
+            )
+        )
+    ):
+        return {'tipe': 'aktif', 'mult': mult, 'saldo': saldo}
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1303,6 +1478,9 @@ class GameAutoManager:
                 game_lbl += f' ({s["togel_mode"].upper()})'
             if s.get('frenzy'):
                 game_lbl += f' ⚡FRENZY ({s["prefix_cmd"]}{s["cmd_undi"]} instan)'
+        elif s['game'] == 'mines':
+            m_est = estimasi_mult_mines(bom=s.get('mines_bom', 3), buka=s.get('mines_target_buka', 3))
+            game_lbl += f' ({s.get("mines_bom", 3)} bom • buka {s.get("mines_target_buka", 3)} acak -> cashout ~x{m_est:.2f})'
         baris = [
             f'🎮 *{judul}*',
             f'• Grup: {nama} | Bot target: `{bot_lbl}`',
@@ -1349,7 +1527,7 @@ class GameAutoManager:
         if s.get('max_bet_auto'):
             s['max_bet'] = max(s['min_bet'], min(sb, max(s['min_bet'] * 8, int(sb * 0.10))))
         else:
-            s['max_bet'] = max(s['min_bet'], min(sb, s['max_bet']))
+            s['max_bet'] = max(s['min_bet'], s['max_bet'])
         if s.get('sl_auto'):
             s['stop_loss'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb * 0.25)))
         if s.get('tp_auto'):
@@ -1373,6 +1551,8 @@ class GameAutoManager:
         auto_spin_delay=None,
         bet_mode='',
         kunci_untung=None,
+        mines_bom=None,
+        mines_target_buka=None,
         bot_sender='',
         reply_to_bot=None,
         delay_min=None,
@@ -1388,6 +1568,9 @@ class GameAutoManager:
         cmd_double='',
         cmd_togel='',
         cmd_undi='',
+        cmd_mines='',
+        cmd_buka='',
+        cmd_cashout='',
         cmd_saldo='',
         togel_mode='',
         togel_arg_order='',
@@ -1412,8 +1595,10 @@ class GameAutoManager:
             g = 'roulette'
         elif g in ('tg', 'tebak', 'tebakangka', 'angka', 'lotre', 'lottery'):
             g = 'togel'
-        if g not in ('roulette', 'blackjack', 'togel'):
-            raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), atau `togel` (`tebak`).')
+        elif g in ('mine', 'mines', 'ranjau', 'bom'):
+            g = 'mines'
+        if g not in ('roulette', 'blackjack', 'togel', 'mines'):
+            raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), `mines`, atau `togel` (`tebak`).')
 
         # Auto-muat profil grup tersimpan & intel cepat dari arsip SQLite (0 ms, tanpa AI)
         pref = self.db.baca_pref_game(cid) if hasattr(self.db, 'baca_pref_game') else {}
@@ -1439,9 +1624,14 @@ class GameAutoManager:
         cmd_double_eff = str(cmd_double or '').strip() or str(pref.get('cmd_double') or '').strip() or 'double'
         cmd_togel_eff = str(cmd_togel or '').strip() or str(pref.get('cmd_togel') or '').strip() or pref_info.get('cmd_togel') or 'togel'
         cmd_undi_eff = str(cmd_undi or '').strip() or str(pref.get('cmd_undi') or '').strip() or pref_info.get('cmd_undi') or 'undi'
+        cmd_mines_eff = str(cmd_mines or '').strip() or str(pref.get('cmd_mines') or '').strip() or 'mines'
+        cmd_buka_eff = str(cmd_buka or '').strip() or str(pref.get('cmd_buka') or '').strip() or 'buka'
+        cmd_cashout_eff = str(cmd_cashout or '').strip() or str(pref.get('cmd_cashout') or '').strip() or 'cashout'
         cmd_saldo_eff = str(cmd_saldo or '').strip() or str(pref.get('cmd_saldo') or '').strip() or pref_info.get('cmd_saldo') or ''
         togel_mode_eff = str(togel_mode or '').strip() or str(pref.get('togel_mode') or '').strip()
         togel_order_eff = str(togel_arg_order or '').strip() or str(pref.get('togel_arg_order') or '').strip()
+        mines_bom_eff = max(1, min(24, int(mines_bom if mines_bom is not None else (pref.get('mines_bom') or 3))))
+        mines_buka_eff = max(1, min(25 - mines_bom_eff, int(mines_target_buka if mines_target_buka is not None else (pref.get('mines_target_buka') or 3))))
         reply_eff = bool(pref.get('reply_to_bot', False)) if reply_to_bot is None else bool(reply_to_bot)
         bias_eff = bool(pref.get('hanya_saat_bias', False)) if hanya_saat_bias is None else bool(hanya_saat_bias)
         frenzy_eff = (bool(pref.get('frenzy', False)) if frenzy is None else bool(frenzy)) if g in ('roulette', 'togel') else False
@@ -1471,7 +1661,9 @@ class GameAutoManager:
         b_min_raw = min_bet if min_bet is not None else (pref.get('min_bet') or _hitung_bet_otomatis(m_awal))
         b_min = max(1, min(m_awal, int(b_min_raw)))
         b_max_raw = max_bet if max_bet is not None else (pref.get('max_bet') or min(m_awal, max(b_min * 8, int(m_awal * 0.10))))
-        b_max = max(b_min, min(m_awal, int(b_max_raw)))
+        # Pertahankan max_bet eksplisit meski di atas modal_awal (agar tetap bisa naik saat saldo tumbuh);
+        # hitung_bet_adaptif selalu membatasi bet aktual <= saldo berjalan!
+        b_max = max(b_min, min(m_awal, int(b_max_raw)) if max_bet_auto else int(b_max_raw))
         sl = max(b_min, int(stop_loss if stop_loss is not None else max(b_min * 5, int(m_awal * 0.25))))
         tp = max(b_min, int(take_profit if take_profit is not None else max(b_min * 5, int(m_awal * 0.50))))
         r_max = max(1, min(500, int(max_ronde if max_ronde is not None else (pref.get('max_ronde') or 20))))
@@ -1524,10 +1716,20 @@ class GameAutoManager:
                 'cmd_double': cmd_double_eff,
                 'cmd_togel': cmd_togel_eff,
                 'cmd_undi': cmd_undi_eff,
+                'cmd_mines': cmd_mines_eff,
+                'cmd_buka': cmd_buka_eff,
+                'cmd_cashout': cmd_cashout_eff,
                 'cmd_saldo': cmd_saldo_eff,
                 'togel_mode': togel_mode_eff,
                 'togel_arg_order': togel_order_eff,
                 'togel_payout': 70.0,
+                'mines_bom': mines_bom_eff,
+                'mines_target_buka': mines_buka_eff,
+                'mines_plan': [],
+                'mines_opened': [],
+                'mines_steps': 0,
+                'mines_last_tile': None,
+                'mines_last_mult': 1.0,
                 'regex_roulette': _kompilasi_regex_opsional(pref.get('regex_roulette')),
                 'regex_bj': _kompilasi_regex_opsional(pref.get('regex_bj')),
                 'regex_togel': _kompilasi_regex_opsional(pref.get('regex_togel')),
@@ -1762,6 +1964,52 @@ class GameAutoManager:
             }
             return
 
+        if s['game'] == 'mines':
+            bom_n = max(1, min(24, int(s.get('mines_bom') or 3)))
+            buka_n = max(1, min(25 - bom_n, int(s.get('mines_target_buka') or 3)))
+            bet_m, alasan_m = hitung_bet_mines(
+                s['saldo'],
+                s['min_bet'],
+                s['max_bet'],
+                bom=bom_n,
+                target_buka=buka_n,
+                modal_awal=s['modal_awal'],
+                win_streak=s.get('win_streak', 0),
+                lose_streak=s.get('lose_streak', 0),
+                take_profit=s['take_profit'],
+                stop_loss=s['stop_loss'],
+                mode_bet=s.get('bet_mode', 'adaptif'),
+            )
+            if bet_m <= 0:
+                self._hentikan_internal(s, 'Saldo tidak cukup untuk memulai ronde Mines.', sekarang_mono)
+                return
+            cmd_mines = (
+                f'{s["prefix_cmd"]}{s["cmd_mines"]} {bet_m}'
+                if bom_n == 3
+                else f'{s["prefix_cmd"]}{s["cmd_mines"]} {bet_m} {bom_n}'
+            )
+            rencana_kotak = random.sample(range(1, 26), buka_n)
+            s['current_bet'] = int(bet_m)
+            s['current_choice'] = ','.join(str(x) for x in rencana_kotak)
+            s['last_action'] = 'mines'
+            s['hand_steps'] = 0
+            s['mines_plan'] = list(rencana_kotak)
+            s['mines_opened'] = []
+            s['mines_steps'] = 0
+            s['mines_last_tile'] = None
+            s['mines_last_mult'] = 1.0
+            s['last_decision_note'] = f'{cmd_mines} (plan buka {rencana_kotak} -> cashout | {alasan_m})'
+            s['state'] = 'QUEUED_BET'
+            s['pending_action'] = {
+                'chat_id': s['chat_id'],
+                'text': cmd_mines,
+                'reply_msg_key': None,
+                'execute_after': sekarang_mono + jeda,
+                'next_state': 'WAITING_MINES_START',
+                'dry_run': s['mode'] == 'dry_run',
+            }
+            return
+
         # Game Blackjack: mulai ronde baru /bj <bet>
         profil = ekstrak_profil_blackjack_arsip(
             self.db,
@@ -1830,6 +2078,14 @@ class GameAutoManager:
                     s['state'] = pa['next_state']
                     if pa.get('is_spin'):
                         s['spin_sent_this_round'] = True
+                    if pa.get('mines_step_on_send') is not None:
+                        s['mines_steps'] = int(pa['mines_step_on_send'])
+                    if pa.get('mines_tile_confirmed') is not None:
+                        tc = int(pa['mines_tile_confirmed'])
+                        if tc not in s['mines_opened']:
+                            s['mines_opened'].append(tc)
+                    if 'mines_next_tile' in pa:
+                        s['mines_last_tile'] = pa['mines_next_tile']
                     s['waiting_since'] = kini
                     s['updated_at'] = kini
                     aksi_siap.append({
@@ -2159,7 +2415,14 @@ class GameAutoManager:
                 'WAITING_TOGEL_CONFIRM',
                 'QUEUED_UNDI',
                 'WAITING_UNDI_RESULT',
+                'WAITING_MINES_START',
+                'IN_MINES_ROUND',
+                'WAITING_MINES_CASHOUT',
+                'QUEUED_MINES_ACTION',
             ):
+                return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+            if str(text or '').strip() == '[STICKER]' and s['game'] != 'mines':
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
             if not self._sender_cocok_bot(
@@ -2735,6 +2998,253 @@ class GameAutoManager:
                             'game_session_active': self.ada_sesi_aktif(),
                         }
 
+            # 6. Proses balasan Mines (5x5: /mines <bet> -> /buka N kotak acak -> /cashout)
+            if s['game'] == 'mines' and s['state'] in (
+                'WAITING_MINES_START',
+                'IN_MINES_ROUND',
+                'WAITING_MINES_CASHOUT',
+                'QUEUED_MINES_ACTION',
+            ):
+                pa_m = s.get('pending_action')
+                sedang_antre_stiker = bool(s['state'] == 'QUEUED_MINES_ACTION' and pa_m and pa_m.get('from_sticker'))
+                if s['state'] == 'QUEUED_MINES_ACTION' and not sedang_antre_stiker:
+                    return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+                state_parse = pa_m.get('origin_state', 'IN_MINES_ROUND') if sedang_antre_stiker else s['state']
+                ev_m = parse_event_mines(text, state=state_parse, custom_re_saldo=s.get('regex_saldo'))
+                if ev_m is None:
+                    if s['bot_sender'] and not sedang_antre_stiker:
+                        s['parse_errors'] += 1
+                        if s['parse_errors'] >= 3:
+                            rekap = self._hentikan_internal(
+                                s,
+                                '3x pesan bot teman untuk Mines tidak dikenali formatnya (fail-safe).',
+                                kini,
+                            )
+                            s['owner_dm_pending'] = ''
+                            return {
+                                'handled': True,
+                                'owner_dm': rekap,
+                                'active_groups': self.grup_aktif(),
+                                'game_session_active': self.ada_sesi_aktif(),
+                            }
+                    return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+                tipe_m = ev_m['tipe']
+
+                def _ambil_kotak_mines_berikutnya():
+                    sudah = set(s.get('mines_opened') or [])
+                    if s.get('mines_last_tile') is not None:
+                        sudah.add(int(s['mines_last_tile']))
+                    for k_plan in (s.get('mines_plan') or []):
+                        ki = int(k_plan)
+                        if ki not in sudah and 1 <= ki <= 25:
+                            return ki
+                    sisa_k = [k for k in range(1, 26) if k not in sudah]
+                    return random.choice(sisa_k) if sisa_k else None
+
+                # 6a. Kena bom (Kalah) -> segera batalkan antrean stiker bila ada!
+                if tipe_m == 'kalah':
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    bet_eff = int(s['current_bet'])
+                    saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+                        s,
+                        text,
+                        outcome='kalah',
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                    )
+                    if saldo_teks is None:
+                        saldo_teks = ev_m.get('saldo')
+                    if delta_teks is None:
+                        delta_teks = ev_m.get('delta')
+                    delta_est = delta_teks if (delta_teks is not None and delta_teks < 0) else -bet_eff
+                    self._perbarui_saldo_ronde(s, saldo_teks, delta_est)
+                    s['kalah'] += 1
+                    s['win_streak'] = 0
+                    s['lose_streak'] = int(s.get('lose_streak') or 0) + 1
+                    s['ronde_selesai'] += 1
+                    s['mines_plan'] = []
+                    s['mines_opened'] = []
+                    s['mines_steps'] = 0
+                    s['mines_last_tile'] = None
+                    s['updated_at'] = kini
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+                    owner_dm = s['owner_dm_pending']
+                    s['owner_dm_pending'] = ''
+                    return {
+                        'handled': True,
+                        'owner_dm': owner_dm,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 6b. Cashout berhasil (Menang)
+                if tipe_m == 'menang':
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    bet_eff = int(s['current_bet'])
+                    mult_eff = float(
+                        ev_m.get('mult')
+                        or (s.get('mines_last_mult') if float(s.get('mines_last_mult') or 1.0) > 1.0 else 0.0)
+                        or estimasi_mult_mines(
+                            bom=s.get('mines_bom', 3),
+                            buka=max(1, int(s.get('mines_steps') or s.get('mines_target_buka', 3))),
+                        )
+                    )
+                    saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+                        s,
+                        text,
+                        outcome='menang',
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                    )
+                    if saldo_teks is None:
+                        saldo_teks = ev_m.get('saldo')
+                    if delta_teks is None:
+                        delta_teks = ev_m.get('delta')
+                    delta_est = (
+                        delta_teks
+                        if (delta_teks is not None and delta_teks > 0)
+                        else max(0, int(math.floor(bet_eff * mult_eff)) - bet_eff)
+                    )
+                    self._perbarui_saldo_ronde(s, saldo_teks, delta_est)
+                    s['menang'] += 1
+                    s['win_streak'] = int(s.get('win_streak') or 0) + 1
+                    s['lose_streak'] = 0
+                    s['ronde_selesai'] += 1
+                    s['mines_plan'] = []
+                    s['mines_opened'] = []
+                    s['mines_steps'] = 0
+                    s['mines_last_tile'] = None
+                    s['updated_at'] = kini
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+                    owner_dm = s['owner_dm_pending']
+                    s['owner_dm_pending'] = ''
+                    return {
+                        'handled': True,
+                        'owner_dm': owner_dm,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 6c. Kotak sudah dibuka / tidak valid -> ganti kotak acak baru
+                if tipe_m == 'kotak_sudah_buka' and state_parse in ('IN_MINES_ROUND', 'WAITING_MINES_START'):
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    if s.get('mines_last_tile') is not None and int(s['mines_last_tile']) not in s['mines_opened']:
+                        s['mines_opened'].append(int(s['mines_last_tile']))
+                    kotak_baru = _ambil_kotak_mines_berikutnya()
+                    if kotak_baru is None:
+                        cmd_m = f'{s["prefix_cmd"]}{s["cmd_cashout"]}'
+                        next_st = 'WAITING_MINES_CASHOUT'
+                    else:
+                        cmd_m = f'{s["prefix_cmd"]}{s["cmd_buka"]} {kotak_baru}'
+                        next_st = 'IN_MINES_ROUND'
+                    s['state'] = 'QUEUED_MINES_ACTION'
+                    s['last_action'] = 'cashout' if kotak_baru is None else 'buka'
+                    s['last_decision_note'] = f'{cmd_m} (ganti kotak acak)'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': cmd_m,
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + 1.2,
+                        'next_state': next_st,
+                        'dry_run': False,
+                        'from_sticker': False,
+                        'mines_next_tile': kotak_baru,
+                    }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'decision': cmd_m,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 6d. Papan Mines aktif / kotak aman (teks nyata atau stiker papan)
+                if tipe_m in ('aktif', 'stiker') and state_parse in ('WAITING_MINES_START', 'IN_MINES_ROUND'):
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    if ev_m.get('mult') and float(ev_m['mult']) > 0:
+                        s['mines_last_mult'] = float(ev_m['mult'])
+
+                    # Jika stiker datang duluan lalu teks 'aktif' menyusul -> cukup konfirmasi tanpa double-step!
+                    if sedang_antre_stiker and tipe_m == 'aktif' and pa_m:
+                        pa_m['from_sticker'] = False
+                        pa_m['execute_after'] = min(float(pa_m['execute_after']), kini + self._jeda_acak(s, skala=0.5))
+                        s['updated_at'] = kini
+                        return {
+                            'handled': True,
+                            'decision': pa_m['text'],
+                            'active_groups': self.grup_aktif(),
+                            'game_session_active': self.ada_sesi_aktif(),
+                        }
+                    if sedang_antre_stiker and tipe_m == 'stiker':
+                        return {'handled': True, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+                    dari_stiker = tipe_m == 'stiker'
+                    if state_parse == 'WAITING_MINES_START':
+                        step_terkonfirmasi = 0
+                        tile_terkonfirmasi = None
+                    else:
+                        step_terkonfirmasi = int(s.get('mines_steps') or 0) + 1
+                        tile_terkonfirmasi = s.get('mines_last_tile')
+
+                    target_buka = max(1, int(s.get('mines_target_buka') or 3))
+                    jeda_m = 2.8 if dari_stiker else self._jeda_acak(s, skala=0.55)
+
+                    if step_terkonfirmasi >= target_buka:
+                        cmd_next = f'{s["prefix_cmd"]}{s["cmd_cashout"]}'
+                        next_st = 'WAITING_MINES_CASHOUT'
+                        next_tile = None
+                        s['last_action'] = 'cashout'
+                        s['last_decision_note'] = f'{cmd_next} ({step_terkonfirmasi}/{target_buka} kotak aman!)'
+                    else:
+                        next_tile = _ambil_kotak_mines_berikutnya()
+                        if next_tile is None:
+                            cmd_next = f'{s["prefix_cmd"]}{s["cmd_cashout"]}'
+                            next_st = 'WAITING_MINES_CASHOUT'
+                            s['last_action'] = 'cashout'
+                        else:
+                            cmd_next = f'{s["prefix_cmd"]}{s["cmd_buka"]} {next_tile}'
+                            next_st = 'IN_MINES_ROUND'
+                            s['last_action'] = 'buka'
+                        s['last_decision_note'] = f'{cmd_next} (kotak acak ke-{step_terkonfirmasi + 1}/{target_buka})'
+
+                    s['state'] = 'QUEUED_MINES_ACTION'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': cmd_next,
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + jeda_m,
+                        'next_state': next_st,
+                        'dry_run': False,
+                        'from_sticker': dari_stiker,
+                        'origin_state': state_parse,
+                        'mines_step_on_send': step_terkonfirmasi,
+                        'mines_tile_confirmed': tile_terkonfirmasi,
+                        'mines_next_tile': next_tile,
+                    }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'decision': cmd_next,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
             return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
 
@@ -2781,9 +3291,18 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'cmd_spin': (kv.get('spin') or kv.get('cmd_spin') or '').lstrip('/.!#'),
         'cmd_togel': (kv.get('togel_cmd') or kv.get('cmd_togel') or '').lstrip('/.!#'),
         'cmd_undi': (kv.get('undi') or kv.get('undi_cmd') or kv.get('cmd_undi') or '').lstrip('/.!#'),
+        'cmd_mines': (kv.get('mines_cmd') or kv.get('cmd_mines') or '').lstrip('/.!#'),
+        'cmd_buka': (kv.get('buka_cmd') or kv.get('cmd_buka') or '').lstrip('/.!#'),
+        'cmd_cashout': (kv.get('cashout_cmd') or kv.get('cmd_cashout') or '').lstrip('/.!#'),
         'cmd_saldo': (kv.get('saldo_cmd') or kv.get('cmd_saldo') or '').lstrip('/.!#'),
         'togel_mode': kv.get('togel_mode') or kv.get('mode') or '',
         'togel_arg_order': kv.get('arg_order') or kv.get('urutan') or '',
+        'mines_bom': int(kv['bom']) if kv.get('bom', '').isdigit() else (int(kv['mines_bom']) if kv.get('mines_bom', '').isdigit() else None),
+        'mines_target_buka': (
+            int(kv['buka']) if kv.get('buka', '').isdigit()
+            else (int(kv['kotak']) if kv.get('kotak', '').isdigit()
+                  else (int(kv['target_buka']) if kv.get('target_buka', '').isdigit() else None))
+        ),
         'modal': _parse_angka_singkat(kv.get('modal') or kv.get('saldo')) if (kv.get('modal') or kv.get('saldo')) else None,
         'min_bet': _parse_angka_singkat(kv.get('min') or kv.get('bet')) if (kv.get('min') or kv.get('bet')) else None,
         'max_bet': _parse_angka_singkat(kv.get('max')) if kv.get('max') else None,
@@ -2865,9 +3384,22 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             i += 1
             continue
 
-        # Pasangan kata kunci tanpa '=' (mis. "sl 2rb", "tp 5rb", "modal 10rb", "bet 200", "bot BotTeman")
+        # Token ringkas Mines: `3kotak` / `4buka` / `3bom`
+        m_mk = re.fullmatch(r'(\d{1,2})(?:kotak|buka|tile|pick)', low)
+        if m_mk:
+            opsi['mines_target_buka'] = int(m_mk.group(1))
+            i += 1
+            continue
+        m_mb = re.fullmatch(r'(\d{1,2})(?:bom|bomb|mines?)', low)
+        if m_mb:
+            opsi['mines_bom'] = int(m_mb.group(1))
+            i += 1
+            continue
+
+        # Pasangan kata kunci tanpa '=' (mis. "sl 2rb", "tp 5rb", "modal 10rb", "bet 200", "buka 3", "bom 3", "bot BotTeman")
         if low in (
             'sl', 'stoploss', 'tp', 'takeprofit', 'modal', 'saldo', 'bet', 'min', 'max', 'ronde',
+            'buka', 'kotak', 'bom', 'bomb', 'mines_cmd', 'buka_cmd', 'cashout_cmd',
             'bot', 'grup', 'sumber', 'prefix', 'saldo_cmd', 'spin', 'spin_cmd', 'togel_cmd', 'undi', 'undi_cmd', 'mode',
         ) and i + 1 < len(pos):
             nxt = pos[i + 1]
@@ -2895,6 +3427,18 @@ def _parse_opsi_autoplay(teks, game_hint=''):
                 m_r = re.fullmatch(r'(\d+)[xr]?', nxt, re.IGNORECASE)
                 if m_r:
                     opsi['ronde'] = int(m_r.group(1))
+            elif low in ('buka', 'kotak'):
+                if nxt.isdigit():
+                    opsi['mines_target_buka'] = int(nxt)
+            elif low in ('bom', 'bomb'):
+                if nxt.isdigit():
+                    opsi['mines_bom'] = int(nxt)
+            elif low == 'mines_cmd':
+                opsi['cmd_mines'] = nxt.lstrip('/.!#')
+            elif low == 'buka_cmd':
+                opsi['cmd_buka'] = nxt.lstrip('/.!#')
+            elif low == 'cashout_cmd':
+                opsi['cmd_cashout'] = nxt.lstrip('/.!#')
             elif low == 'bot':
                 opsi['bot'] = nxt.lstrip('@')
             elif low == 'grup':
@@ -3035,9 +3579,10 @@ def jalankan_perintah_game_lokal(
                 '• `/gm rl` — *Roulette* normal (merah/hitam/ganjil/genap/dozen; tunggu lobby 20d)\n'
                 '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
                 '• `/gm bj` — *Blackjack* (52-Dek Eksak + Peek + `/double` Sadar Target + bet adaptif & kunci untung)\n'
+                '• `/gm mines` — *Mines 5×5* (otomatis `/buka` 3 kotak acak -> `/cashout` + bet adaptif & kunci untung; opsional `4kotak`, `3bom`)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
                 '• Opsi bebas urutan: `dry` (simulasi), `flat` (bet tetap), `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
-                '  _Contoh: `/gm bj 200-2000 +5rb -2rb` · `/gm frenzy 100-1000 30x` · `/gm togel frenzy colok 50`_\n'
+                '  _Contoh: `/gm bj 200-2000 +5rb -2rb` · `/gm mines 200-2000 +5rb -2rb` · `/gm frenzy 100-1000 30x`_\n'
                 '• `/gm status` — pantau ronde, saldo live, streak, & P/L\n'
                 '• `/gm stop` atau `/stopgame` — hentikan sesi seketika\n\n'
                 '📡 *Ekstrak Info Grup Otomatis (Roulette, BJ, Togel, Slot, Mines, Plinko):*\n'
@@ -3359,6 +3904,16 @@ def jalankan_perintah_game_lokal(
                 pref['bet_mode'] = opsi['bet_mode']
             if opsi['kunci_untung'] is not None:
                 pref['kunci_untung'] = opsi['kunci_untung']
+            if opsi['mines_bom'] is not None:
+                pref['mines_bom'] = opsi['mines_bom']
+            if opsi['mines_target_buka'] is not None:
+                pref['mines_target_buka'] = opsi['mines_target_buka']
+            if opsi['cmd_mines']:
+                pref['cmd_mines'] = opsi['cmd_mines']
+            if opsi['cmd_buka']:
+                pref['cmd_buka'] = opsi['cmd_buka']
+            if opsi['cmd_cashout']:
+                pref['cmd_cashout'] = opsi['cmd_cashout']
             if hasattr(db, 'simpan_pref_game'):
                 db.simpan_pref_game(cid_t, pref)
             return {'ok': True, 'teks': f'✅ Pengaturan grup *{nm_t or cid_t}* disimpan! Ketik `/gm set` untuk melihat detail.'}
@@ -3562,11 +4117,11 @@ def jalankan_perintah_game_lokal(
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 
-    # 8. Mulai Auto-Play langsung via `/gm rl`, `/gm frenzy`, `/gm bj`, `/gm togel`, atau `/gm start ...`
-    if sub in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'bj', 'blackjack', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'start', 'mulai', 'auto'):
+    # 8. Mulai Auto-Play langsung via `/gm rl`, `/gm frenzy`, `/gm bj`, `/gm mines`, `/gm togel`, atau `/gm start ...`
+    if sub in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'bj', 'blackjack', 'mines', 'mine', 'ranjau', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'start', 'mulai', 'auto'):
         if sub in ('start', 'mulai', 'auto'):
             if not rest:
-                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette), `/gm frenzy` (Roulette Frenzy), `/gm bj` (Blackjack), atau `/gm togel` (Tebak Angka)!'}
+                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette), `/gm frenzy` (Roulette Frenzy), `/gm bj` (Blackjack), `/gm mines` (Mines 5×5), atau `/gm togel` (Tebak Angka)!'}
             sp = rest.split(None, 1)
             jenis = sp[0].lower()
             arg_play = sp[1].strip() if len(sp) > 1 else ''
@@ -3581,7 +4136,7 @@ def jalankan_perintah_game_lokal(
             except ValueError as e:
                 return {'ok': False, 'teks': f'⚠️ {e}'}
 
-        g_hint = 'togel' if jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka') else 'roulette'
+        g_hint = 'togel' if jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka') else ('mines' if jenis in ('mines', 'mine', 'ranjau', 'bom') else 'roulette')
         opsi = _parse_opsi_autoplay(arg_play, game_hint=g_hint)
         frenzy_flag = True if jenis in ('frenzy', 'rlfrenzy') else opsi['frenzy']
         try:
@@ -3609,6 +4164,8 @@ def jalankan_perintah_game_lokal(
                 auto_spin_delay=opsi['auto_spin_delay'],
                 bet_mode=opsi['bet_mode'],
                 kunci_untung=opsi['kunci_untung'],
+                mines_bom=opsi['mines_bom'],
+                mines_target_buka=opsi['mines_target_buka'],
                 bot_sender=opsi['bot'],
                 reply_to_bot=opsi['reply'],
                 delay_min=opsi['delay_min'],
@@ -3618,6 +4175,9 @@ def jalankan_perintah_game_lokal(
                 cmd_spin=opsi['cmd_spin'],
                 cmd_togel=opsi['cmd_togel'],
                 cmd_undi=opsi['cmd_undi'],
+                cmd_mines=opsi['cmd_mines'],
+                cmd_buka=opsi['cmd_buka'],
+                cmd_cashout=opsi['cmd_cashout'],
                 cmd_saldo=opsi['cmd_saldo'],
                 togel_mode=opsi['togel_mode'],
                 togel_arg_order=opsi['togel_arg_order'],

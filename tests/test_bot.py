@@ -2774,6 +2774,174 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(ev2['decision'], '/hit')
             mgr.hentikan_sesi(cid)
 
+    def test_mines_autoplay_3_kotak_cashout_stiker_dan_bet_adaptif(self):
+        from game_engine import arsip_db, game_agent
+
+        # 1. Verifikasi rumus pengali Sunday Mines 5x5 (3 bom) cocok persis 100%
+        expected_sunday = {1: 1.09, 2: 1.24, 3: 1.43, 4: 1.66, 5: 1.93, 7: 2.70, 8: 3.24, 10: 4.85}
+        for k_step, mult_exp in expected_sunday.items():
+            self.assertAlmostEqual(game_agent.estimasi_mult_mines(bom=3, buka=k_step), mult_exp, places=2)
+
+        # 2. Verifikasi hitung_bet_mines (sama seperti BJ adaptif, kelipatan rapi, TP cap berbasis profit_mult 0.43)
+        bm0, _ = game_agent.hitung_bet_mines(10000, 200, 2000, modal_awal=10000, win_streak=0, take_profit=5000, stop_loss=2500)
+        bm1, _ = game_agent.hitung_bet_mines(10086, 200, 2000, modal_awal=10000, win_streak=1, take_profit=5000, stop_loss=2500)
+        bm2, _ = game_agent.hitung_bet_mines(10258, 200, 2000, modal_awal=10000, win_streak=2, take_profit=5000, stop_loss=2500)
+        bm3, _ = game_agent.hitung_bet_mines(10602, 200, 2000, modal_awal=10000, win_streak=3, take_profit=5000, stop_loss=2500)
+        bm4, _ = game_agent.hitung_bet_mines(11290, 200, 2000, modal_awal=10000, win_streak=4, take_profit=5000, stop_loss=2500)
+        bm_loss, _ = game_agent.hitung_bet_mines(9600, 200, 2000, modal_awal=10000, win_streak=0, lose_streak=1, take_profit=5000, stop_loss=2500)
+        bm_near_tp, _ = game_agent.hitung_bet_mines(14570, 200, 2000, modal_awal=10000, win_streak=3, take_profit=5000, stop_loss=2500)
+        self.assertEqual(bm0, 200)
+        self.assertEqual(bm1, 400)
+        self.assertEqual(bm2, 800)
+        self.assertGreaterEqual(bm3, 1600)
+        self.assertLessEqual(bm3, 2000)
+        self.assertEqual(bm3 % 50, 0)
+        self.assertLess(bm4, bm3)
+        self.assertEqual(bm_loss, 200)
+        # Sisa TP = 430, profit_mult = 0.43 -> butuh_bet = 1000 (tidak overbet ke 1600!)
+        self.assertEqual(bm_near_tp, 1000)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'mines_auto.db'))
+            mgr = game_agent.GameAutoManager(db)
+            cid = '120363777000111222@g.us'
+
+            # 3. Verifikasi max_bet eksplisit di atas modal_awal tidak lagi terpotong ke modal_awal!
+            r_big = game_agent.jalankan_perintah_game_lokal(
+                mgr, db, '/gm mines 10rb 2rb-50rb +90rb -10rb 50x nokunci dry', chat_id=cid, is_group=True
+            )
+            self.assertTrue(r_big['ok'])
+            self.assertEqual(mgr._sesi[cid]['max_bet'], 50000)
+            mgr.hentikan_sesi(cid)
+
+            # 4. Verifikasi opsi kustom `4kotak 5bom`
+            r_cust = game_agent.jalankan_perintah_game_lokal(
+                mgr, db, '/gm mines 10rb 200-1000 4kotak 5bom dry', chat_id=cid, is_group=True
+            )
+            self.assertTrue(r_cust['ok'])
+            self.assertEqual(mgr._sesi[cid]['mines_target_buka'], 4)
+            self.assertEqual(mgr._sesi[cid]['mines_bom'], 5)
+            self.assertEqual(r_cust['next_command'], '/mines 200 5')
+            mgr.hentikan_sesi(cid)
+
+            # 5. End-to-End Mines Auto-Play: /mines -> /buka 3 random unik -> /cashout -> adaptif naik 2x -> BOOM batal & reset!
+            t = 7000.0
+            res_start = game_agent.jalankan_perintah_game_lokal(
+                mgr, db, '/gm mines 10rb 200-2000 +5rb -2rb 20x @Sunday', chat_id=cid, is_group=True
+            )
+            self.assertTrue(res_start['ok'])
+            self.assertEqual(mgr._sesi[cid]['mines_bom'], 3)
+            self.assertEqual(mgr._sesi[cid]['mines_target_buka'], 3)
+            # Sesuaikan waktu ke t agar deterministik
+            mgr._sesi[cid]['pending_action']['execute_after'] = t + 2.0
+
+            # Ronde 1: kirim `/mines 200`
+            p_m1 = mgr.poll_aksi(sekarang_mono=t + 3.0)
+            self.assertEqual(p_m1['actions'][0]['text'], '/mines 200')
+
+            # Sunday kirim stiker papan dulu, lalu 0.3s kemudian teks prompt `/buka` -> tidak boleh double-step!
+            mgr.proses_event_grup(chat_id=cid, msg_id='st0', sender_name='Sunday', text='[STICKER]', sekarang_mono=t + 4.0)
+            ev_s0 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tx0',
+                sender_name='Sunday',
+                text='★ 🃏 *J O K E R* 🎩 ★\n\n💣 Mines 3 bom siap!\nKetik /buka <1-25>',
+                sekarang_mono=t + 4.3,
+            )
+            self.assertTrue(ev_s0['handled'])
+            self.assertTrue(ev_s0['decision'].startswith('/buka '))
+            p_b1 = mgr.poll_aksi(sekarang_mono=t + 12.0)
+            cmd_b1 = p_b1['actions'][0]['text']
+            self.assertTrue(cmd_b1.startswith('/buka '))
+            tile1 = int(cmd_b1.split()[1])
+            self.assertTrue(1 <= tile1 <= 25)
+
+            # Kotak 1 aman -> kirim `/buka <tile2>` (unik != tile1)
+            ev_b1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tx1',
+                sender_name='Sunday',
+                text='💎 Aman! x1.09 (218)\nKetik /buka <nomor> atau /cashout',
+                sekarang_mono=t + 13.0,
+            )
+            self.assertTrue(ev_b1['decision'].startswith('/buka '))
+            p_b2 = mgr.poll_aksi(sekarang_mono=t + 20.0)
+            tile2 = int(p_b2['actions'][0]['text'].split()[1])
+            self.assertNotEqual(tile2, tile1)
+
+            # Simulasikan kotak sudah dibuka -> otomatis ganti kotak unik lain!
+            ev_dup = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tx_dup',
+                sender_name='Sunday',
+                text='⚠️ Kotak tersebut sudah dibuka! Pilih nomor lain.',
+                sekarang_mono=t + 21.0,
+            )
+            self.assertTrue(ev_dup['handled'])
+            p_b2b = mgr.poll_aksi(sekarang_mono=t + 23.0)
+            tile2b = int(p_b2b['actions'][0]['text'].split()[1])
+            self.assertNotIn(tile2b, (tile1, tile2))
+
+            # Kotak 2 aman -> kirim `/buka <tile3>` (unik)
+            mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tx2',
+                sender_name='Sunday',
+                text='💎 Aman! x1.24 (248)\nKetik /buka <nomor> atau /cashout',
+                sekarang_mono=t + 24.0,
+            )
+            p_b3 = mgr.poll_aksi(sekarang_mono=t + 31.0)
+            tile3 = int(p_b3['actions'][0]['text'].split()[1])
+            self.assertNotIn(tile3, (tile1, tile2, tile2b))
+
+            # Kotak 3 aman via STIKER SAJA (tanpa teks) -> setelah 3 detik otomatis kirim `/cashout`!
+            ev_b3_st = mgr.proses_event_grup(chat_id=cid, msg_id='st3', sender_name='Sunday', text='[STICKER]', sekarang_mono=t + 32.0)
+            self.assertEqual(ev_b3_st['decision'], '/cashout')
+            p_co = mgr.poll_aksi(sekarang_mono=t + 35.5)
+            self.assertEqual(p_co['actions'][0]['text'], '/cashout')
+
+            # Sunday balas Cashout sukses -> Menang (+86), win_streak=1, Ronde 2 bet adaptif NAIK ke `/mines 400`!
+            ev_win = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='tx_co',
+                sender_name='Sunday',
+                text='★ 🃏 *J O K E R* 🎩 ★\n\n✅ *Cashout berhasil!* x1.43\n+86 kredit • Saldo: *10.086*',
+                sekarang_mono=t + 36.5,
+            )
+            self.assertTrue(ev_win['handled'])
+            self.assertEqual(mgr._sesi[cid]['menang'], 1)
+            self.assertEqual(mgr._sesi[cid]['win_streak'], 1)
+            self.assertEqual(mgr._sesi[cid]['saldo'], 10086)
+
+            # Ronde 2: kirim `/mines 400` (naik 2x!)
+            p_m2 = mgr.poll_aksi(sekarang_mono=t + 50.0)
+            self.assertEqual(p_m2['actions'][0]['text'], '/mines 400')
+            mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='r2_start',
+                sender_name='Sunday',
+                text='💣 Mines 3 bom siap! Ketik /buka <1-25>',
+                sekarang_mono=t + 51.0,
+            )
+            mgr.poll_aksi(sekarang_mono=t + 58.0)  # kirim /buka tile1 ronde 2
+            # Simulasikan BOOM: stiker datang dulu, lalu 0.4s kemudian teks `💣 Kena bom!` -> HARUS batalkan antrean stiker!
+            mgr.proses_event_grup(chat_id=cid, msg_id='r2_st_boom', sender_name='Sunday', text='[STICKER]', sekarang_mono=t + 59.0)
+            ev_boom = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='r2_tx_boom',
+                sender_name='Sunday',
+                text='✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n💣 *Kena bom!* Mines meledak.\n@Ataya: Mines ❌\n   -400  •  Saldo: *9.686*',
+                sekarang_mono=t + 59.4,
+            )
+            self.assertTrue(ev_boom['handled'])
+            self.assertEqual(mgr._sesi[cid]['kalah'], 1)
+            self.assertEqual(mgr._sesi[cid]['win_streak'], 0)
+            self.assertEqual(mgr._sesi[cid]['saldo'], 9686)
+            # Ronde 3 langsung kembali ke bet aman `/mines 200` (bukan `/buka` bekas stiker!)
+            p_m3 = mgr.poll_aksi(sekarang_mono=t + 75.0)
+            self.assertEqual(p_m3['actions'][0]['text'], '/mines 200')
+            mgr.hentikan_sesi(cid)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

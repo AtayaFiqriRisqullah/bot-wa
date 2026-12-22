@@ -938,38 +938,39 @@ async function connectToWhatsApp() {
                     }, 10000).catch((err) => {
                         console.warn('[Arsip Record]', err.message);
                     });
+                }
 
-                    // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event ke mesin keputusan
-                    if (sesiGameGrupAktif.has(from)) {
-                        postApiJson('/game/event', {
-                            chat_id: from,
-                            msg_id: msg.key.id || '',
-                            sender_jid: senderJid,
-                            sender_name: senderName,
-                            sender_phone: senderPhone,
-                            text: teks,
-                            quoted_stanza_id: contextInfo?.stanzaId || '',
-                            mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
-                            bot_phone: botIds.phoneDigits,
-                            bot_lid: botIds.lidBase,
-                            msg_key: msg.key || null
-                        }, 15000)
-                            .then(async (resEvt) => {
-                                if (resEvt?.owner_dm) {
-                                    await kirimLaporanGameOwner(sock, resEvt.owner_dm);
-                                }
-                                sinkronGrupGameAktif(sock, resEvt?.active_groups, Boolean(resEvt?.game_session_active));
-                                if (resEvt?.trigger_poll_ms && Number(resEvt.trigger_poll_ms) > 0) {
-                                    const jedaP = Math.max(150, Math.min(3500, Number(resEvt.trigger_poll_ms)));
-                                    setTimeout(() => {
-                                        eksekusiPollGame(sock).catch(() => {});
-                                    }, jedaP);
-                                }
-                            })
-                            .catch((errEvt) => {
-                                console.warn('[AutoGame Event]', errEvt.message);
-                            });
-                    }
+                // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event (termasuk stiker Mines) ke mesin keputusan
+                const teksEventGame = teks || (isiPesan.stickerMessage ? '[STICKER]' : '');
+                if (isGroup && teksEventGame && sesiGameGrupAktif.has(from)) {
+                    postApiJson('/game/event', {
+                        chat_id: from,
+                        msg_id: msg.key.id || '',
+                        sender_jid: senderJid,
+                        sender_name: senderName,
+                        sender_phone: senderPhone,
+                        text: teksEventGame,
+                        quoted_stanza_id: contextInfo?.stanzaId || '',
+                        mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
+                        bot_phone: botIds.phoneDigits,
+                        bot_lid: botIds.lidBase,
+                        msg_key: msg.key || null
+                    }, 15000)
+                        .then(async (resEvt) => {
+                            if (resEvt?.owner_dm) {
+                                await kirimLaporanGameOwner(sock, resEvt.owner_dm);
+                            }
+                            sinkronGrupGameAktif(sock, resEvt?.active_groups, Boolean(resEvt?.game_session_active));
+                            if (resEvt?.trigger_poll_ms && Number(resEvt.trigger_poll_ms) > 0) {
+                                const jedaP = Math.max(150, Math.min(3500, Number(resEvt.trigger_poll_ms)));
+                                setTimeout(() => {
+                                    eksekusiPollGame(sock).catch(() => {});
+                                }, jedaP);
+                            }
+                        })
+                        .catch((errEvt) => {
+                            console.warn('[AutoGame Event]', errEvt.message);
+                        });
                 }
 
                 // 2. Impor file .txt Export Chat WhatsApp di DM Owner -> langsung masuk arsip SQLite
