@@ -2180,13 +2180,13 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(rec_rl['warna'], 'Merah')
             self.assertEqual(rec_rl['menang'], False)
 
-            # BJ active hand: bukan hasil akhir, namun terbaca sempurna oleh parse_blackjack_hand_aktif (tanpa /double!)
+            # BJ active hand: bukan hasil akhir, terbaca sempurna & /double tetap diizinkan pada 2 kartu awal Sunday!
             self.assertIsNone(statistik_chat._ekstrak_ronde_blackjack(bj_active))
             hand_s = game_agent.parse_blackjack_hand_aktif(bj_active)
             self.assertIsNotNone(hand_s)
             self.assertEqual(hand_s['player_total'], 13)
             self.assertEqual(hand_s['dealer_upcard'], 8)
-            self.assertFalse(hand_s['can_double_prompt'])
+            self.assertTrue(hand_s['can_double_prompt'])
 
             # BJ Bust: terbaca kalah, skor 23 vs 18, delta -500
             rec_bj = statistik_chat._ekstrak_ronde_blackjack(bj_bust)
@@ -2430,6 +2430,183 @@ class TestBotWA(unittest.TestCase):
             lb_names = {p['nama'] for p in intel_clean['leaderboard']}
             self.assertNotIn('Pemain', lb_names)
             self.assertIn('K', lb_names)
+
+    def test_blackjack_double_fix_bust_scale_adaptif_dan_kunci_untung(self):
+        from game_engine import arsip_db, game_agent
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'bj_upgrade.db'))
+            mgr = game_agent.GameAutoManager(db)
+            cid = '120363999000111222@g.us'
+
+            # 1. Proteksi bug bust_scale: arsip RNG murni Sunday dengan banyak Player Bust tidak boleh
+            #    merusak Basic Strategy (Hard 15 vs Dealer 6 WAJIB tetap STAND, bukan HIT!)
+            arsip_rng = []
+            # 25 ronde player bust (dealer tidak bermain, skor 18) + 5 natural BJ + 50 showdown (14 dealer bust = 28.0%)
+            for i in range(25):
+                arsip_rng.append({
+                    'msg_id': f'pb_{i}',
+                    'sender_name': 'Sunday',
+                    'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n💥 *Bust!* Lewat dari 21.\n@Ataya: Q♣ 3♥ J♥ (23)\nDealer: 8♦ K♦ (18)\n-500 kredit',
+                    'ts': f'2026-12-20T10:{i % 60:02d}:00+07:00',
+                })
+            for i in range(5):
+                arsip_rng.append({
+                    'msg_id': f'nbj_{i}',
+                    'sender_name': 'Sunday',
+                    'text': '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🎉 *BLACKJACK!*\n@Ataya: A♠ K♥ (21)\nDealer: 9♦ 8♣ (17)\n+750 kredit',
+                    'ts': f'2026-12-20T11:{i % 60:02d}:00+07:00',
+                })
+            for i in range(50):
+                if i < 14:
+                    txt = '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🎉 *Menang!* Dealer bust.\n@Ataya: 10♠ 8♥ (18)\nDealer: 6♦ K♣ 8♠ (24)\n+500 kredit'
+                else:
+                    txt = '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n😢 *Kalah!*\n@Ataya: 10♠ 7♥ (17)\nDealer: 10♦ 9♣ (19)\n-500 kredit'
+                arsip_rng.append({
+                    'msg_id': f'sd_{i}',
+                    'sender_name': 'Sunday',
+                    'text': txt,
+                    'ts': f'2026-12-20T12:{i % 60:02d}:00+07:00',
+                })
+            db.rekam_pesan_batch(cid, arsip_rng, chat_name='Grup Sunday RNG')
+
+            profil = game_agent.ekstrak_profil_blackjack_arsip(db, cid, pengirim='Sunday')
+            self.assertEqual(profil['n_dealer_played'], 50)
+            self.assertAlmostEqual(profil['bust_scale'], 1.0, places=3)
+            dec_15v6 = game_agent.keputusan_blackjack(15, 6, is_soft=False, db=db, chat_id=cid, pengirim='Sunday')
+            self.assertEqual(dec_15v6['aksi'], 'stand')
+            dec_13v6 = game_agent.keputusan_blackjack(13, 6, is_soft=False, db=db, chat_id=cid, pengirim='Sunday')
+            self.assertEqual(dec_13v6['aksi'], 'stand')
+
+            # 2. Parser nama ber-badge `@Ataya 🃏:` + can_double_prompt True (Sunday) vs larangan eksplisit
+            hand_badge = game_agent.parse_blackjack_hand_aktif(
+                '✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n@Ataya 🃏: 5♣ 6♥ (11)\nDealer: 6♦ ?\n/hit • /stand'
+            )
+            self.assertIsNotNone(hand_badge)
+            self.assertEqual(hand_badge['player_total'], 11)
+            self.assertEqual(hand_badge['dealer_upcard'], 6)
+            self.assertTrue(hand_badge['can_double_prompt'])
+
+            hand_nodbl = game_agent.parse_blackjack_hand_aktif(
+                '🃏 BLACKJACK\nKamu: 5♣ 6♥ (11)\nDealer: 6♦ ?\nTidak bisa double di mode ini.'
+            )
+            self.assertIsNotNone(hand_nodbl)
+            self.assertFalse(hand_nodbl['can_double_prompt'])
+
+            # 3. Uji hitung_bet_adaptif: naik 2x->4x->8x saat menang, reset di ke-4 & saat kalah, cadangan /double, pas TP, & flat
+            b0, _ = game_agent.hitung_bet_blackjack(10000, 200, 2000, modal_awal=10000, win_streak=0, take_profit=5000, stop_loss=2500)
+            b1, _ = game_agent.hitung_bet_blackjack(10200, 200, 2000, modal_awal=10000, win_streak=1, take_profit=5000, stop_loss=2500)
+            b2, _ = game_agent.hitung_bet_blackjack(10600, 200, 2000, modal_awal=10000, win_streak=2, take_profit=5000, stop_loss=2500)
+            b3, _ = game_agent.hitung_bet_blackjack(11400, 200, 2000, modal_awal=10000, win_streak=3, take_profit=5000, stop_loss=2500)
+            b4, _ = game_agent.hitung_bet_blackjack(13000, 200, 2000, modal_awal=10000, win_streak=4, take_profit=5000, stop_loss=2500)
+            b_loss, _ = game_agent.hitung_bet_blackjack(9600, 200, 2000, modal_awal=10000, win_streak=0, lose_streak=2, take_profit=5000, stop_loss=2500)
+            b_near_tp, _ = game_agent.hitung_bet_blackjack(14700, 200, 2000, modal_awal=10000, win_streak=2, take_profit=5000, stop_loss=2500)
+            b_dbl_res, _ = game_agent.hitung_bet_blackjack(1000, 200, 2000, modal_awal=1000, win_streak=3, take_profit=5000, stop_loss=1000)
+            b_flat, _ = game_agent.hitung_bet_blackjack(12000, 200, 2000, modal_awal=10000, win_streak=3, mode_bet='flat')
+            self.assertEqual(b0, 200)
+            self.assertEqual(b1, 400)
+            self.assertEqual(b2, 800)
+            self.assertGreaterEqual(b3, 1600)
+            self.assertLessEqual(b3, 2000)
+            self.assertLess(b4, b3)           # Siklus 4x menang reset ke base (kunci untung)
+            self.assertEqual(b_loss, 200)     # Kalah langsung balik min_bet (bukan Martingale)
+            self.assertEqual(b_near_tp, 300)  # Sisa ke TP = 300 -> tidak overbet!
+            self.assertLessEqual(b_dbl_res, 500)  # Sisakan minimal 50% saldo untuk /double
+            self.assertEqual(b_flat, 200)
+
+            # 4. End-to-End Auto-Play BJ: /double aktif -> fallback saat /double ditolak -> bet naik saat menang -> Kunci Untung otomatis!
+            t = 5000.0
+            mgr.mulai_sesi(
+                cid,
+                game='bj',
+                modal_awal=10000,
+                min_bet=200,
+                max_bet=2000,
+                stop_loss=2500,
+                take_profit=4000,
+                max_ronde=20,
+                bot_sender='Sunday',
+                sekarang_mono=t,
+            )
+            # Ronde 1: mulai di /bj 200
+            p1 = mgr.poll_aksi(sekarang_mono=t + 10.0)
+            self.assertEqual(p1['actions'][0]['text'], '/bj 200')
+            # Sunday kasih 11 vs 6 tanpa menulis `/double` -> bot WAJIB kirim `/double`!
+            ev_h1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='h1',
+                sender_name='Sunday',
+                text='✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n@Ataya: 5♣ 6♥ (11)\nDealer: 6♦ ?\n/hit • /stand',
+                sekarang_mono=t + 11.0,
+            )
+            self.assertEqual(ev_h1['decision'], '/double')
+            p_dbl = mgr.poll_aksi(sekarang_mono=t + 20.0)
+            self.assertEqual(p_dbl['actions'][0]['text'], '/double')
+            # Simulasikan bot menolak `/double` -> bot otomatis fallback ke `/hit`!
+            ev_rej = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='rej1',
+                sender_name='Sunday',
+                text='⚠️ Tidak bisa double di ronde ini.',
+                sekarang_mono=t + 21.0,
+            )
+            self.assertTrue(ev_rej['handled'])
+            self.assertEqual(ev_rej['decision'], '/hit')
+            mgr.poll_aksi(sekarang_mono=t + 23.0)
+            # Ronde 1 menang besar -> saldo 13.000 (profit +3.000 >= 65% dari TP 4.000 -> Kunci Untung aktif di batas +1.500!)
+            ev_w1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='w1',
+                sender_name='Sunday',
+                text='✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🎉 *Menang!*\n@Ataya: 5♣ 6♥ K♠ (21)\nDealer: 6♦ 10♣ 9♠ (25)\n+3.000 kredit • Saldo: *13.000*',
+                sekarang_mono=t + 25.0,
+            )
+            self.assertTrue(ev_w1['game_session_active'])
+            # Ronde 2: karena menang 1x + surplus profit -> bet otomatis NAIK di atas min_bet 200!
+            p2 = mgr.poll_aksi(sekarang_mono=t + 40.0)
+            cmd_r2 = p2['actions'][0]['text']
+            self.assertTrue(cmd_r2.startswith('/bj '))
+            bet_r2 = int(cmd_r2.split()[1])
+            self.assertGreater(bet_r2, 200)
+            self.assertLessEqual(bet_r2, 1000)  # Sisa ke TP = 1.000 -> anti-overbet!
+            # Ronde 2 kalah turun ke saldo 11.400 (profit +1.400 <= batas aman +1.500) -> Kunci Untung otomatis STOP sambil UNTUNG!
+            ev_l2 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='l2',
+                sender_name='Sunday',
+                text='✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n💥 *Bust!* Lewat dari 21.\n@Ataya: Q♣ 4♥ K♥ (24)\nDealer: 9♦ 10♦ (19)\n-1.600 kredit • Saldo: *11.400*',
+                sekarang_mono=t + 42.0,
+            )
+            self.assertFalse(ev_l2['game_session_active'])
+            self.assertIn('Kunci Untung otomatis', ev_l2['owner_dm'])
+
+            # 5. Roulette adaptif: menang 1x otomatis menaikkan bet di dalam [min_bet, max_bet]
+            cid_rl = '120363999000111333@g.us'
+            mgr.mulai_sesi(
+                cid_rl,
+                game='rl',
+                modal_awal=10000,
+                min_bet=200,
+                max_bet=1600,
+                stop_loss=2500,
+                take_profit=5000,
+                frenzy=False,
+                bot_sender='Sunday',
+                sekarang_mono=t + 100.0,
+            )
+            pr1 = mgr.poll_aksi(sekarang_mono=t + 115.0)
+            self.assertTrue(pr1['actions'][0]['text'].startswith('/roulette 200 '))
+            mgr._sesi[cid_rl]['current_choice'] = 'merah'
+            mgr.proses_event_grup(
+                chat_id=cid_rl,
+                msg_id='rlw1',
+                sender_name='Sunday',
+                text='✧ 🃏 *M Y S T E R I E S* 🃏 ✧\n\n🔴 *18 MERAH*\n\n@Ataya: merah ✅\n   +200  •  Saldo: *10.200*',
+                sekarang_mono=t + 117.0,
+            )
+            pr2 = mgr.poll_aksi(sekarang_mono=t + 135.0)
+            self.assertTrue(pr2['actions'][0]['text'].startswith('/roulette 400 '))
+            mgr.hentikan_sesi(cid_rl)
 
 
 if __name__ == '__main__':

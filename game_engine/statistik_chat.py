@@ -116,6 +116,8 @@ _POLA_BJ_DEALER_BJ = re.compile(r'\b(?:dealer|bandar|bot)\b[^\n]{0,25}\bblackjac
 _POLA_BJ_NATURAL = re.compile(
     r'(?:\b(?:natural\s+)?blackjack\b[^\n]{0,30}\b(?:menang|win|won|21|instant|🎉|🏆)\b'
     r'|\b(?:kamu|anda|player|you)\b[^\n]{0,25}\bblackjack\b'
+    r'|(?:🎉|🏆|✨|⚡|🔥)\s*[*_]{0,2}(?:natural\s+)?blackjack\b'
+    r'|\b(?:natural\s+)?blackjack!'
     r'|(?:hasil|result|status)\s*[:=\-]?\s*[*_]{0,2}blackjack\b)',
     re.IGNORECASE,
 )

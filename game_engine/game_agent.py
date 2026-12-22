@@ -394,9 +394,9 @@ def parse_blackjack_hand_aktif(teks):
                             }
 
         m_d_line = _POLA_BARIS_DEALER.search(baris)
-        # Format bot Sunday: "@Ataya: Q♣ 3♥ (13)" tanpa label "Player:" / "Kamu:"
+        # Format bot Sunday: "@Ataya: Q♣ 3♥ (13)" atau "@Ataya 🃏: Q♣ 3♥ (13)" tanpa label "Player:" / "Kamu:"
         if not m_p_line and not m_d_line and not player_has_suit:
-            m_at_bj = re.match(r'^\s*@[0-9A-Za-z_.-]{1,35}\s*:\s*(.+)$', baris.strip())
+            m_at_bj = re.match(r'^\s*@[^:\n]{1,40}\s*:\s*(.+)$', baris.strip())
             if m_at_bj and _POLA_KARTU_SUIT.search(m_at_bj.group(1)):
                 info_at = parse_kartu_dari_segmen(m_at_bj.group(1))
                 if info_at and 2 <= info_at['total'] <= 21:
@@ -425,10 +425,17 @@ def parse_blackjack_hand_aktif(teks):
     if not (_POLA_PROMPT_AKSI_BJ.search(s) or re.search(r'(?:blackjack|\bbj\b|dealer|bandar|♠|♥|♦|♣|🃏)', s, re.IGNORECASE)):
         return None
 
-    # Cek apakah bot secara eksplisit hanya menawarkan `/hit • /stand` tanpa `/double`
-    ada_prompt_hs = bool(re.search(r'[/.!#]hit\b[^\n]{0,25}[/.!#]stand\b', s, re.IGNORECASE))
-    ada_prompt_dbl = bool(re.search(r'(?:[/.!#](?:double|dbl)\b|\bdouble\b)', s, re.IGNORECASE))
-    can_double_prompt = not (ada_prompt_hs and not ada_prompt_dbl)
+    # Bot seperti Sunday mendukung `/double` pada 2 kartu awal meski teks prompt hanya menampilkan `/hit • /stand`.
+    # Hanya matikan `/double` jika pesan bot secara eksplisit melarang double.
+    double_dilarang = bool(
+        re.search(
+            r'(?:tidak\s+bisa|nggak\s+bisa|gak\s+bisa|tanpa|no|not\s+allowed|disabled)\s+double\b'
+            r'|\bdouble\s+(?:tidak\s+tersedia|dilarang|nonaktif|disabled|off)\b',
+            s,
+            re.IGNORECASE,
+        )
+    )
+    can_double_prompt = not double_dilarang
 
     return {
         'player_total': int(player_info['total']),
@@ -496,25 +503,34 @@ def ekstrak_profil_blackjack_arsip(db, chat_id, pengirim='', batas=50000):
     n_menang = sum(1 for r in ronde if r['hasil'] in ('menang', 'blackjack'))
     n_kalah = sum(1 for r in ronde if r['hasil'] == 'kalah')
     n_dec = n_menang + n_kalah
-    n_dbust = sum(1 for r in ronde if r['dealer_bust'])
-    n_ada_skor_d = sum(1 for r in ronde if r['skor_dealer'] is not None or r['dealer_bust'])
+    # Hanya hitung ronde showdown di mana dealer benar-benar bermain (kecualikan player bust & natural blackjack,
+    # karena saat player bust dealer tidak menarik kartu lagi — sebelumnya ikut masuk penyebut dan memicu false bust_scale ~0.60!)
+    ronde_dealer_main = [
+        r for r in ronde
+        if not r.get('player_bust')
+        and r.get('hasil') != 'blackjack'
+        and (r.get('skor_dealer') is not None or r.get('dealer_bust'))
+    ]
+    n_dealer_main = len(ronde_dealer_main)
+    n_dbust = sum(1 for r in ronde_dealer_main if r.get('dealer_bust'))
 
     wr_dec = (n_menang / n_dec) if n_dec > 0 else None
     _, wr_p = binomial_z_p_value(n_menang, n_dec, 0.463) if n_dec >= 20 else (0.0, 1.0)
 
-    # Hanya kalibrasi dealer bust bila arsip benar-benar mencatat info bust/skor dealer & signifikan (p < 0.05)
-    bust_rate = (n_dbust / n) if (n_ada_skor_d >= max(15, n // 3)) else None
+    # Hanya kalibrasi dealer bust bila sampel showdown cukup (>= 40) & deviasi sangat signifikan (p < 0.01)
+    bust_rate = (n_dbust / n_dealer_main) if (n_dealer_main >= max(15, n // 4)) else None
     bust_p = 1.0
     bust_scale = 1.0
-    if bust_rate is not None and n >= 40:
-        _, bust_p = binomial_z_p_value(n_dbust, n, 0.282)
-        if bust_p < 0.05:
+    if bust_rate is not None and n_dealer_main >= 40:
+        _, bust_p = binomial_z_p_value(n_dbust, n_dealer_main, 0.282)
+        if bust_p < 0.01:
             # Bayesian shrinkage agar kalibrasi halus dan tidak ekstrem
-            post_bust = (n_dbust + 40.0 * 0.282) / (n + 40.0)
+            post_bust = (n_dbust + 40.0 * 0.282) / (n_dealer_main + 40.0)
             bust_scale = max(0.55, min(1.75, post_bust / 0.282))
 
     return {
         'n': n,
+        'n_dealer_played': n_dealer_main,
         'dealer_bust_rate': bust_rate,
         'dealer_bust_p': bust_p,
         'bust_scale': bust_scale,
@@ -606,8 +622,110 @@ def keputusan_blackjack(
     }
 
 
-def hitung_bet_blackjack(saldo, min_bet, max_bet, profil_arsip=None):
-    """Hitung nominal taruhan /bj <bet> (Quarter-Kelly bila arsip membuktikan edge positif, else flat min_bet)."""
+def hitung_bet_adaptif(
+    saldo,
+    min_bet,
+    max_bet,
+    *,
+    modal_awal=None,
+    win_streak=0,
+    lose_streak=0,
+    take_profit=None,
+    stop_loss=None,
+    sisakan_double=False,
+    genapkan=False,
+    mode_bet='adaptif',
+):
+    """Hitung nominal taruhan adaptif otomatis dalam rentang [min_bet, max_bet].
+
+    - Saat kalah / awal sesi: tetap aman di `min_bet` (bukan Martingale!).
+    - Saat menang beruntun: naik otomatis 2x -> 4x -> 8x (maks 3 langkah pakai profit), lalu reset mengunci untung.
+    - Saat profit surplus tebal: menaikkan base bet halus dari sebagian kecil profit saja.
+    - Pengaman otomatis: sisakan cadangan `/double`, anti-overbet dekat TP, & jaga batas SL.
+    """
+    s = max(0, int(saldo))
+    mn = max(1, int(min_bet))
+    mx = max(mn, int(max_bet))
+    if s < mn:
+        return 0, 'Saldo di bawah min_bet.'
+
+    mode_norm = str(mode_bet or 'adaptif').strip().lower()
+    if mode_norm in ('flat', 'tetap', 'konservatif') or mx <= mn:
+        return min(mn, s), 'Bet tetap (min_bet)'
+
+    profit = (s - int(modal_awal)) if modal_awal is not None else 0
+    ws = max(0, int(win_streak or 0))
+    ls = max(0, int(lose_streak or 0))
+
+    # Base bet naik halus hanya ketika sudah ada surplus profit di atas modal awal
+    base = mn
+    pakai_surplus = False
+    if profit > mn * 3 and ls == 0:
+        base_surplus = min(max(mn, mx // 2), mn + int(profit * 0.08))
+        if base_surplus > mn:
+            base = base_surplus
+            pakai_surplus = True
+
+    # Naikkan bet saat menang beruntun (siklus 4 langkah: 1x -> 2x -> 4x -> 8x, lalu reset kunci untung)
+    step = ws % 4 if ws > 0 else 0
+    kunci_siklus = ws > 0 and step == 0
+    bet = max(mn, min(mx, base * (1 << step)))
+
+    catatan_cap = []
+    # Cadangan /double khusus Blackjack: jangan pasang > 50% saldo bila saldo >= 2*min_bet
+    if sisakan_double and s >= mn * 2 and bet > s // 2:
+        bet = max(mn, s // 2)
+        catatan_cap.append('cadangan /double')
+
+    # Anti-overbet saat tinggal sedikit lagi menyentuh Take-Profit
+    if take_profit is not None and int(take_profit) > 0:
+        sisa_tp = int(take_profit) - profit
+        if sisa_tp > 0 and bet > max(mn, sisa_tp):
+            bet = max(mn, sisa_tp)
+            catatan_cap.append('pas target TP')
+
+    # Jaga agar 1 ronde tidak melampaui sisa batas Stop-Loss
+    if stop_loss is not None and int(stop_loss) > 0:
+        sisa_sl = int(stop_loss) + profit
+        if sisa_sl > 0 and bet > max(mn, sisa_sl):
+            bet = max(mn, sisa_sl)
+            catatan_cap.append('jaga SL')
+
+    # Genapkan bet untuk Blackjack agar payout 3:2 (1.5x) tidak terpotong pembulatan ke bawah
+    if genapkan and bet > mn:
+        if bet >= 20:
+            bet_r = (bet // 10) * 10
+            if bet_r >= mn:
+                bet = bet_r
+        if bet % 2 == 1 and bet - 1 >= mn:
+            bet -= 1
+
+    bet = max(min(mn, s), min(mx, s, int(bet)))
+    suf_cap = f' [{", ".join(catatan_cap)}]' if catatan_cap else ''
+
+    if step > 0 and bet > mn:
+        return bet, f'Adaptif naik {1 << step}x (menang beruntun {ws}x){suf_cap}'
+    if kunci_siklus:
+        return bet, f'Adaptif kunci untung siklus {ws}x menang -> balik base{suf_cap}'
+    if pakai_surplus and bet > mn:
+        return bet, f'Adaptif surplus profit (+{profit:,}){suf_cap}'
+    return bet, f'Adaptif aman (min_bet){suf_cap}'
+
+
+def hitung_bet_blackjack(
+    saldo,
+    min_bet,
+    max_bet,
+    profil_arsip=None,
+    *,
+    modal_awal=None,
+    win_streak=0,
+    lose_streak=0,
+    take_profit=None,
+    stop_loss=None,
+    mode_bet='adaptif',
+):
+    """Hitung nominal taruhan /bj <bet> (Quarter-Kelly bila arsip ada edge positif, selain itu bet adaptif otomatis)."""
     s = max(0, int(saldo))
     mn = max(1, int(min_bet))
     mx = max(mn, int(max_bet))
@@ -622,8 +740,23 @@ def hitung_bet_blackjack(saldo, min_bet, max_bet, profil_arsip=None):
         edge = (2.0 * wr) - 1.0
         f_kelly = min(0.05, 0.25 * edge)
         bet = max(mn, min(mx, s, int(round(s * f_kelly))))
+        if s >= mn * 2:
+            bet = min(bet, max(mn, s // 2))
         return bet, f'Quarter-Kelly (winrate arsip {wr * 100:.1f}%, p={wr_p:.4f})'
-    return min(mn, s), 'Flat min_bet (konservatif / RNG normal)'
+
+    return hitung_bet_adaptif(
+        s,
+        mn,
+        mx,
+        modal_awal=modal_awal,
+        win_streak=win_streak,
+        lose_streak=lose_streak,
+        take_profit=take_profit,
+        stop_loss=stop_loss,
+        sisakan_double=True,
+        genapkan=True,
+        mode_bet=mode_bet,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1040,8 +1173,25 @@ class GameAutoManager:
             f'• Game: {game_lbl} | Mode: {s["mode"]} | State: {s["state"]}',
             f'• Ronde: {total_r}/{s["max_ronde"]} (Menang: {s["menang"]}, Kalah: {s["kalah"]}, Seri: {s["seri"]} | WR: {wr:.1f}%)',
             f'• Saldo: {s["saldo"]:,} (Modal: {s["modal_awal"]:,} | P/L: {tanda}{profit:,}){ket_saldo}',
-            f'• Guardrails: Bet {s["min_bet"]:,}–{s["max_bet"]:,} | SL -{s["stop_loss"]:,} | TP +{s["take_profit"]:,}',
         ]
+        bet_lbl = 'tetap' if s.get('bet_mode') == 'flat' else 'adaptif'
+        baris.append(
+            f'• Guardrails: Bet {s["min_bet"]:,}–{s["max_bet"]:,} ({bet_lbl}) | SL -{s["stop_loss"]:,} | TP +{s["take_profit"]:,}'
+        )
+        info_extra = []
+        if s.get('win_streak', 0) > 0:
+            info_extra.append(f'Streak menang: {s["win_streak"]}x')
+        elif s.get('lose_streak', 0) > 0:
+            info_extra.append(f'Streak kalah: {s["lose_streak"]}x')
+        peak_p = int(s.get('peak_profit') or 0)
+        if peak_p > 0:
+            info_extra.append(f'Puncak P/L: +{peak_p:,}')
+            ambang_k = max(s['min_bet'] * 4, int(s['take_profit'] * 0.65))
+            if s.get('kunci_untung', True) and ambang_k < s['take_profit'] and peak_p >= ambang_k:
+                batas_k = max(s['min_bet'], int(peak_p * 0.50))
+                info_extra.append(f'🔒 Kunci untung aktif (min +{batas_k:,})')
+        if info_extra:
+            baris.append('• Momentum: ' + ' | '.join(info_extra))
         if s.get('alasan_berhenti'):
             baris.append(f'• Alasan berhenti: {s["alasan_berhenti"]}')
         elif s.get('last_decision_note'):
@@ -1061,7 +1211,7 @@ class GameAutoManager:
         else:
             s['min_bet'] = min(sb, s['min_bet'])
         if s.get('max_bet_auto'):
-            s['max_bet'] = max(s['min_bet'], min(sb, s['min_bet'] * 5))
+            s['max_bet'] = max(s['min_bet'], min(sb, max(s['min_bet'] * 8, int(sb * 0.10))))
         else:
             s['max_bet'] = max(s['min_bet'], min(sb, s['max_bet']))
         if s.get('sl_auto'):
@@ -1085,6 +1235,8 @@ class GameAutoManager:
         hanya_saat_bias=None,
         frenzy=None,
         auto_spin_delay=None,
+        bet_mode='',
+        kunci_untung=None,
         bot_sender='',
         reply_to_bot=None,
         delay_min=None,
@@ -1157,6 +1309,9 @@ class GameAutoManager:
         reply_eff = bool(pref.get('reply_to_bot', False)) if reply_to_bot is None else bool(reply_to_bot)
         bias_eff = bool(pref.get('hanya_saat_bias', False)) if hanya_saat_bias is None else bool(hanya_saat_bias)
         frenzy_eff = (bool(pref.get('frenzy', False)) if frenzy is None else bool(frenzy)) if g in ('roulette', 'togel') else False
+        bet_mode_raw = str(bet_mode or pref.get('bet_mode') or 'adaptif').strip().lower()
+        bet_mode_eff = 'flat' if bet_mode_raw in ('flat', 'tetap', 'konservatif') else 'adaptif'
+        kunci_untung_eff = bool(pref.get('kunci_untung', True)) if kunci_untung is None else bool(kunci_untung)
         m_mode = 'dry_run' if str(mode or 'auto').strip().lower() in ('dry_run', 'dry', 'simulasi', 'tes') else 'auto'
 
         # Penentuan saldo awal otomatis (explicit > saldo BotKita di chat > cek saldo otomatis > default 10000 + auto-rebase)
@@ -1179,7 +1334,7 @@ class GameAutoManager:
 
         b_min_raw = min_bet if min_bet is not None else (pref.get('min_bet') or _hitung_bet_otomatis(m_awal))
         b_min = max(1, min(m_awal, int(b_min_raw)))
-        b_max_raw = max_bet if max_bet is not None else (pref.get('max_bet') or min(m_awal, b_min * 5))
+        b_max_raw = max_bet if max_bet is not None else (pref.get('max_bet') or min(m_awal, max(b_min * 8, int(m_awal * 0.10))))
         b_max = max(b_min, min(m_awal, int(b_max_raw)))
         sl = max(b_min, int(stop_loss if stop_loss is not None else max(b_min * 5, int(m_awal * 0.25))))
         tp = max(b_min, int(take_profit if take_profit is not None else max(b_min * 5, int(m_awal * 0.50))))
@@ -1200,6 +1355,8 @@ class GameAutoManager:
                 'game': g,
                 'mode': m_mode,
                 'frenzy': frenzy_eff,
+                'bet_mode': bet_mode_eff,
+                'kunci_untung': kunci_untung_eff,
                 'auto_spin_delay': float(auto_spin_delay) if auto_spin_delay is not None else None,
                 'spin_sent_this_round': False,
                 'aktif': True,
@@ -1244,9 +1401,13 @@ class GameAutoManager:
                 'menang': 0,
                 'kalah': 0,
                 'seri': 0,
+                'win_streak': 0,
+                'lose_streak': 0,
+                'peak_profit': 0,
                 'current_bet': 0,
                 'current_choice': '',
                 'last_action': '',
+                'last_bj_hand': None,
                 'hand_steps': 0,
                 'last_sent_msg_ids': [],
                 'waiting_since': None,
@@ -1338,6 +1499,19 @@ class GameAutoManager:
             return self._hentikan_internal(s, f'Stop-Loss tercapai (P/L {profit:,} <= -{s["stop_loss"]:,}).', kini)
         if profit >= s['take_profit']:
             return self._hentikan_internal(s, f'Take-Profit tercapai! (P/L +{profit:,} >= +{s["take_profit"]:,}).', kini)
+        # Kunci Untung otomatis (Trailing Profit Lock): jika sempat profit tinggi (>= 65% TP) lalu turun
+        # kembali ke <= 50% puncak profit, langsung berhenti saat masih untung agar tidak berbalik jadi rugi!
+        if s.get('kunci_untung', True) and s.get('saldo_tersinkron', True) and s['ronde_selesai'] >= 2:
+            peak_p = int(s.get('peak_profit') or 0)
+            ambang_kunci = max(s['min_bet'] * 4, int(s['take_profit'] * 0.65))
+            if ambang_kunci < s['take_profit'] and peak_p >= ambang_kunci:
+                batas_aman = max(s['min_bet'], int(peak_p * 0.50))
+                if profit <= batas_aman:
+                    return self._hentikan_internal(
+                        s,
+                        f'Kunci Untung otomatis! Puncak profit +{peak_p:,}, diamankan di +{profit:,} agar tidak balik rugi.',
+                        kini,
+                    )
         if s['saldo'] < s['min_bet']:
             return self._hentikan_internal(s, f'Saldo tersisa ({s["saldo"]:,}) di bawah min_bet ({s["min_bet"]:,}).', kini)
         return ''
@@ -1372,16 +1546,38 @@ class GameAutoManager:
             if dec['aksi'] != 'bet' or not dec['command']:
                 self._hentikan_internal(s, dec['ringkasan'].splitlines()[0], sekarang_mono)
                 return
-            s['current_bet'] = int(dec['bet'])
+            bet_rl = int(dec['bet'])
+            cmd_rl = dec['command']
+            catatan_rl = dec['mode']
+            if dec['mode'] == 'konservatif_rng_adil' and s.get('bet_mode', 'adaptif') != 'flat' and s['max_bet'] > s['min_bet']:
+                bet_adp, alasan_adp = hitung_bet_adaptif(
+                    s['saldo'],
+                    s['min_bet'],
+                    s['max_bet'],
+                    modal_awal=s['modal_awal'],
+                    win_streak=s.get('win_streak', 0),
+                    lose_streak=s.get('lose_streak', 0),
+                    take_profit=s['take_profit'],
+                    stop_loss=s['stop_loss'],
+                    sisakan_double=False,
+                    genapkan=False,
+                    mode_bet=s.get('bet_mode', 'adaptif'),
+                )
+                if bet_adp > 0:
+                    bet_rl = int(bet_adp)
+                    choice_out = dec.get('choice_cmd') or dec['choice']
+                    cmd_rl = f'{s["prefix_cmd"]}{s["cmd_roulette"]} {bet_rl} {choice_out}'
+                    catatan_rl = alasan_adp
+            s['current_bet'] = bet_rl
             s['current_choice'] = dec['choice']
             s['last_action'] = 'roulette'
             s['hand_steps'] = 0
             s['spin_sent_this_round'] = False
-            s['last_decision_note'] = f'{dec["command"]} ({dec["mode"]})'
+            s['last_decision_note'] = f'{cmd_rl} ({catatan_rl})'
             s['state'] = 'QUEUED_BET'
             s['pending_action'] = {
                 'chat_id': s['chat_id'],
-                'text': dec['command'],
+                'text': cmd_rl,
                 'reply_msg_key': None,
                 'execute_after': sekarang_mono + jeda,
                 'next_state': 'WAITING_BET_CONFIRM' if s.get('frenzy') else 'WAITING_RESULT',
@@ -1436,7 +1632,18 @@ class GameAutoManager:
             s['sumber_chat_id'] or s['chat_id'],
             pengirim=s['bot_sender'],
         )
-        bet, alasan_b = hitung_bet_blackjack(s['saldo'], s['min_bet'], s['max_bet'], profil_arsip=profil)
+        bet, alasan_b = hitung_bet_blackjack(
+            s['saldo'],
+            s['min_bet'],
+            s['max_bet'],
+            profil_arsip=profil,
+            modal_awal=s['modal_awal'],
+            win_streak=s.get('win_streak', 0),
+            lose_streak=s.get('lose_streak', 0),
+            take_profit=s['take_profit'],
+            stop_loss=s['stop_loss'],
+            mode_bet=s.get('bet_mode', 'adaptif'),
+        )
         if bet <= 0:
             self._hentikan_internal(s, 'Saldo tidak cukup untuk memulai ronde Blackjack.', sekarang_mono)
             return
@@ -1444,6 +1651,7 @@ class GameAutoManager:
         s['current_bet'] = int(bet)
         s['current_choice'] = ''
         s['last_action'] = 'bj'
+        s['last_bj_hand'] = None
         s['hand_steps'] = 0
         s['last_decision_note'] = f'{cmd_bj} ({alasan_b})'
         s['state'] = 'QUEUED_BET'
@@ -1579,14 +1787,26 @@ class GameAutoManager:
         return True
 
     def _perbarui_saldo_ronde(self, s, saldo_teks, delta_est):
-        """Perbarui saldo sesi + auto-rebase modal awal jika ronde pertama baru menyinkronkan saldo asli."""
+        """Perbarui saldo sesi, lacak puncak profit, & auto-rebase guardrails jika ronde pertama menyinkronkan saldo asli."""
         if saldo_teks is not None:
             if not s.get('saldo_tersinkron', True):
-                s['modal_awal'] = max(0, int(saldo_teks) - int(delta_est))
+                sb_awal = max(0, int(saldo_teks) - int(delta_est))
+                s['modal_awal'] = sb_awal
                 s['saldo_tersinkron'] = True
+                if sb_awal > 0:
+                    if s.get('max_bet_auto'):
+                        s['max_bet'] = max(s['min_bet'], min(sb_awal, max(s['min_bet'] * 8, int(sb_awal * 0.10))))
+                    if s.get('sl_auto'):
+                        s['stop_loss'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb_awal * 0.25)))
+                    if s.get('tp_auto'):
+                        s['take_profit'] = max(s['min_bet'], max(s['min_bet'] * 5, int(sb_awal * 0.50)))
             s['saldo'] = int(saldo_teks)
         else:
             s['saldo'] = max(0, int(s['saldo']) + int(delta_est))
+        if s.get('saldo_tersinkron', True):
+            prof = s['saldo'] - s['modal_awal']
+            if prof > int(s.get('peak_profit') or 0):
+                s['peak_profit'] = prof
 
     def _kunci_bot_sender_jika_kosong(self, s, sender_name):
         if not s['bot_sender'] and sender_name and str(sender_name).strip().lower() != 'botkita':
@@ -1689,8 +1909,12 @@ class GameAutoManager:
 
         if cocok:
             s['menang'] += 1
+            s['win_streak'] = int(s.get('win_streak') or 0) + 1
+            s['lose_streak'] = 0
         else:
             s['kalah'] += 1
+            s['win_streak'] = 0
+            s['lose_streak'] = int(s.get('lose_streak') or 0) + 1
         s['ronde_selesai'] += 1
         s['updated_at'] = kini
 
@@ -1746,8 +1970,12 @@ class GameAutoManager:
 
         if cocok:
             s['menang'] += 1
+            s['win_streak'] = int(s.get('win_streak') or 0) + 1
+            s['lose_streak'] = 0
         else:
             s['kalah'] += 1
+            s['win_streak'] = 0
+            s['lose_streak'] = int(s.get('lose_streak') or 0) + 1
         s['ronde_selesai'] += 1
         s['updated_at'] = kini
 
@@ -2201,6 +2429,7 @@ class GameAutoManager:
                     s['cooldown_hits'] = 0
                     s['parse_errors'] = 0
                     s['waiting_since'] = None
+                    s['last_bj_hand'] = None
                     bet_eff = int(s['current_bet'] * (2 if s['last_action'] == 'double' else 1))
                     saldo_teks = _ekstrak_saldo_dari_teks(text, custom_re=s.get('regex_saldo'))
                     if saldo_teks is None:
@@ -2220,9 +2449,14 @@ class GameAutoManager:
 
                     if rec_bj['hasil'] in ('menang', 'blackjack'):
                         s['menang'] += 1
+                        s['win_streak'] = int(s.get('win_streak') or 0) + 1
+                        s['lose_streak'] = 0
                     elif rec_bj['hasil'] == 'kalah':
                         s['kalah'] += 1
+                        s['win_streak'] = 0
+                        s['lose_streak'] = int(s.get('lose_streak') or 0) + 1
                     else:
+                        # Push/seri: pertahankan win_streak agar momentum tidak rusak oleh seri
                         s['seri'] += 1
                     s['ronde_selesai'] += 1
                     s['updated_at'] = kini
@@ -2264,6 +2498,7 @@ class GameAutoManager:
                         cmd_double=s['cmd_double'],
                     )
                     s['last_action'] = dec_bj['aksi']
+                    s['last_bj_hand'] = dict(hand)
                     s['hand_steps'] += 1
                     s['last_decision_note'] = (
                         f'{dec_bj["command"]} ({"Soft" if hand["is_soft"] else "Hard"} '
@@ -2282,6 +2517,55 @@ class GameAutoManager:
                     return {
                         'handled': True,
                         'decision': dec_bj['command'],
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 5c. Fail-safe: jika bot teman menolak `/double` tanpa mengakhiri ronde -> langsung fallback ke `/hit` atau `/stand`
+                if (
+                    s.get('last_action') == 'double'
+                    and s.get('last_bj_hand')
+                    and re.search(
+                        r'(?:tidak\s+bisa|nggak\s+bisa|gak\s+bisa|gagal|hanya\s+bisa|can\'?t|cannot|not\s+allowed)[^\n]{0,30}double'
+                        r'|double[^\n]{0,30}(?:tidak\s+bisa|gagal|dilarang|tidak\s+tersedia|invalid)',
+                        text or '',
+                        re.IGNORECASE,
+                    )
+                ):
+                    prev_h = s['last_bj_hand']
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    dec_fb = keputusan_blackjack(
+                        prev_h['player_total'],
+                        prev_h['dealer_upcard'],
+                        is_soft=prev_h['is_soft'],
+                        num_cards=prev_h['num_cards'],
+                        can_double=False,
+                        db=self.db,
+                        chat_id=s['sumber_chat_id'] or s['chat_id'],
+                        pengirim=s['bot_sender'],
+                        prefix_cmd=s['prefix_cmd'],
+                        cmd_hit=s['cmd_hit'],
+                        cmd_stand=s['cmd_stand'],
+                        cmd_double=s['cmd_double'],
+                    )
+                    s['last_action'] = dec_fb['aksi']
+                    s['hand_steps'] += 1
+                    s['last_decision_note'] = f'{dec_fb["command"]} (fallback setelah /double ditolak)'
+                    s['state'] = 'QUEUED_BJ_ACTION'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': dec_fb['command'],
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + 1.0,
+                        'next_state': 'IN_BJ_HAND',
+                        'dry_run': False,
+                    }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'decision': dec_fb['command'],
                         'active_groups': self.grup_aktif(),
                         'game_session_active': self.ada_sesi_aktif(),
                     }
@@ -2362,6 +2646,8 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'reply': True if kv.get('reply', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('reply', '').lower() in ('0', 'false', 'no', 'off') else None),
         'frenzy': True if kv.get('frenzy', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('frenzy', '').lower() in ('0', 'false', 'no', 'off') else None),
         'auto_spin_delay': float(kv['spin_delay']) if kv.get('spin_delay') else None,
+        'bet_mode': (kv.get('bet_mode') or kv.get('gaya') or '').strip().lower(),
+        'kunci_untung': True if kv.get('kunci', '').lower() in ('1', 'true', 'yes', 'ya', 'on') else (False if kv.get('kunci', '').lower() in ('0', 'false', 'no', 'off') else None),
         'dry': kv.get('dry', '').lower() in ('1', 'true', 'yes', 'ya', 'on'),
         'delay_min': float(kv['delay_min']) if kv.get('delay_min') else None,
         'delay_max': float(kv['delay_max']) if kv.get('delay_max') else None,
@@ -2380,6 +2666,22 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             continue
         if low in ('live', 'asli'):
             opsi['dry'] = False
+            i += 1
+            continue
+        if low in ('flat', 'tetap', 'konservatif'):
+            opsi['bet_mode'] = 'flat'
+            i += 1
+            continue
+        if low in ('adaptif', 'dinamis', 'auto_bet'):
+            opsi['bet_mode'] = 'adaptif'
+            i += 1
+            continue
+        if low in ('nokunci', 'nolock', 'tanpakunci'):
+            opsi['kunci_untung'] = False
+            i += 1
+            continue
+        if low in ('kunci', 'lock'):
+            opsi['kunci_untung'] = True
             i += 1
             continue
         if low in ('bias', 'bias_only'):
@@ -2584,11 +2886,11 @@ def jalankan_perintah_game_lokal(
                 '🚀 *Mulai Auto-Play LIVE:*\n'
                 '• `/gm rl` — *Roulette* normal (merah/hitam/ganjil/genap/dozen; tunggu lobby 20d)\n'
                 '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
-                '• `/gm bj` — *Blackjack* (Exact Basic Strategy + kalibrasi dealer)\n'
+                '• `/gm bj` — *Blackjack* (Exact Basic Strategy + `/double` otomatis + bet adaptif & kunci untung)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
-                '• Opsi bebas urutan: `dry` (simulasi), `bias`, `reply`, `20x` (ronde), `100-500` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
-                '  _Contoh: `/gm frenzy 100-500 30x` · `/gm togel frenzy colok 50` · `/gm bj 200 dry`_\n'
-                '• `/gm status` — pantau ronde, saldo live, & P/L\n'
+                '• Opsi bebas urutan: `dry` (simulasi), `flat` (bet tetap), `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
+                '  _Contoh: `/gm bj 200-2000 +5rb -2rb` · `/gm frenzy 100-1000 30x` · `/gm togel frenzy colok 50`_\n'
+                '• `/gm status` — pantau ronde, saldo live, streak, & P/L\n'
                 '• `/gm stop` atau `/stopgame` — hentikan sesi seketika\n\n'
                 '📡 *Ekstrak Info Grup Otomatis (Roulette, BJ, Togel, Slot, Mines, Plinko):*\n'
                 '• `/gm info` — ringkasan bot game, saldo `/top`, rekor ATH, WR tertinggi, top pemenang, & 5 hasil terakhir\n'
@@ -2905,6 +3207,10 @@ def jalankan_perintah_game_lokal(
                 pref['hanya_saat_bias'] = opsi['bias']
             if opsi['frenzy'] is not None:
                 pref['frenzy'] = opsi['frenzy']
+            if opsi['bet_mode']:
+                pref['bet_mode'] = opsi['bet_mode']
+            if opsi['kunci_untung'] is not None:
+                pref['kunci_untung'] = opsi['kunci_untung']
             if hasattr(db, 'simpan_pref_game'):
                 db.simpan_pref_game(cid_t, pref)
             return {'ok': True, 'teks': f'✅ Pengaturan grup *{nm_t or cid_t}* disimpan! Ketik `/gm set` untuk melihat detail.'}
@@ -3150,6 +3456,8 @@ def jalankan_perintah_game_lokal(
                 hanya_saat_bias=opsi['bias'],
                 frenzy=frenzy_flag,
                 auto_spin_delay=opsi['auto_spin_delay'],
+                bet_mode=opsi['bet_mode'],
+                kunci_untung=opsi['kunci_untung'],
                 bot_sender=opsi['bot'],
                 reply_to_bot=opsi['reply'],
                 delay_min=opsi['delay_min'],
