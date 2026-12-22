@@ -3009,6 +3009,100 @@ class TestBotWA(unittest.TestCase):
             self.assertIn('Stop-Loss tercapai', ev_sl_b['owner_dm'])
             self.assertEqual(mgr._sesi[cid_sl]['pnl_ronde'], -2000)
 
+    def test_timeout_lag_panjang_dan_auto_resend_30_detik(self):
+        from game_engine import arsip_db, game_agent
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = arsip_db.MemoriDB(os.path.join(tmp_dir, 'lag_resend.db'))
+            mgr = game_agent.GameAutoManager(db)
+            cid = '120363999111222333@g.us'
+
+            # 1. Default timeout_balasan = 150 detik (tahan lag 2 menit) & auto-resend tiap 30 detik!
+            t0 = 10000.0
+            r_start = game_agent.jalankan_perintah_game_lokal(
+                mgr, db, '/gm mines 10rb 200-2000 +5rb -2rb @Sunday', chat_id=cid, is_group=True
+            )
+            self.assertTrue(r_start['ok'])
+            self.assertEqual(mgr._sesi[cid]['timeout_balasan'], 150.0)
+            self.assertEqual(mgr._sesi[cid]['resend_interval'], 30.0)
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 1.0
+
+            # t+1: kirim perdana `/mines 200`
+            p0 = mgr.poll_aksi(sekarang_mono=t0 + 1.0)
+            self.assertEqual(p0['actions'][0]['text'], '/mines 200')
+            mgr.catat_command_terkirim(cid, 'MSG_M0')
+
+            # t+29: belum 30 detik -> tidak kirim ulang dan sesi tetap aktif
+            p29 = mgr.poll_aksi(sekarang_mono=t0 + 30.0)
+            self.assertEqual(p29['actions'], [])
+            self.assertTrue(p29['game_session_active'])
+
+            # t+31 (30 detik berlalu sejak t+1): otomatis kirim ulang `/mines 200` (#1)
+            p30 = mgr.poll_aksi(sekarang_mono=t0 + 31.0)
+            self.assertEqual(len(p30['actions']), 1)
+            self.assertEqual(p30['actions'][0]['text'], '/mines 200')
+            self.assertEqual(mgr._sesi[cid]['resend_count'], 1)
+            self.assertTrue(p30['game_session_active'])
+
+            # t+61 (60 detik berlalu): masih tahan lag (bukan timeout 35d!), kirim ulang #2
+            p60 = mgr.poll_aksi(sekarang_mono=t0 + 61.0)
+            self.assertEqual(p60['actions'][0]['text'], '/mines 200')
+            self.assertEqual(mgr._sesi[cid]['resend_count'], 2)
+
+            # t+65: Sunday akhirnya membalas -> langsung lanjut kirim `/buka n1 n2 n3` & reset resend_count!
+            ev_ok = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sunday_late_1',
+                sender_name='Sunday',
+                text='💣 Mines 3 bom siap! Ketik /buka <1-25>',
+                sekarang_mono=t0 + 65.0,
+            )
+            self.assertTrue(ev_ok['handled'])
+            p_buka = mgr.poll_aksi(sekarang_mono=t0 + 72.0)
+            cmd_buka = p_buka['actions'][0]['text']
+            self.assertTrue(cmd_buka.startswith('/buka '))
+            self.assertEqual(mgr._sesi[cid]['resend_count'], 0)
+
+            # Jika lag lagi pada `/buka n1 n2 n3` selama 30 detik -> kirim ulang `/buka n1 n2 n3` (BUKAN `/mines 200`!)
+            p_buka_retry = mgr.poll_aksi(sekarang_mono=t0 + 102.0)
+            self.assertEqual(p_buka_retry['actions'][0]['text'], cmd_buka)
+            self.assertEqual(mgr._sesi[cid]['resend_count'], 1)
+
+            # 120 detik setelah `/buka` (t0+192): masih aktif & resend #4 (tahan lag 2 menit!)
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 132.0)['actions'][0]['text'], cmd_buka)
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 162.0)['actions'][0]['text'], cmd_buka)
+            p_120 = mgr.poll_aksi(sekarang_mono=t0 + 192.0)
+            self.assertEqual(p_120['actions'][0]['text'], cmd_buka)
+            self.assertTrue(p_120['game_session_active'])
+
+            # Melewati 150 detik (t0+223 > t0+72+150): baru berhenti dengan timeout fail-safe!
+            p_to = mgr.poll_aksi(sekarang_mono=t0 + 223.0)
+            self.assertFalse(p_to['game_session_active'])
+            self.assertIn('timeout fail-safe', p_to['owner_dms'][0])
+            self.assertIn('150 detik', p_to['owner_dms'][0])
+
+            # 2. Proteksi lobby Roulette normal: setelah taruhan diterima, JANGAN resend `/roulette` saat menunggu spin!
+            cid_rl = '120363999111222444@g.us'
+            t1 = 20000.0
+            mgr.mulai_sesi(cid_rl, game='roulette', modal_awal=10000, min_bet=200, bot_sender='Sunday', sekarang_mono=t1)
+            p_rl = mgr.poll_aksi(sekarang_mono=t1 + 2.0)
+            self.assertTrue(p_rl['actions'][0]['text'].startswith('/roulette 200 '))
+            mgr.proses_event_grup(
+                chat_id=cid_rl,
+                msg_id='rl_lob',
+                sender_name='Sunday',
+                text='🎡 Taruhan diterima! Menunggu pemain lain 20 detik sebelum spin...',
+                sekarang_mono=t1 + 3.0,
+            )
+            # Lewat 35 detik setelah konfirmasi lobby -> kirim `/spin` cadangan (BUKAN double-bet `/roulette`!)
+            p_lob_spin = mgr.poll_aksi(sekarang_mono=t1 + 25.0)
+            self.assertEqual(p_lob_spin['actions'][0]['text'], '/spin')
+            # Jika setelah `/spin` bot teman lag 30 detik -> kirim ulang `/spin` (tetap bukan `/roulette`!)
+            p_lob_retry = mgr.poll_aksi(sekarang_mono=t1 + 56.0)
+            self.assertEqual(p_lob_retry['actions'][0]['text'], '/spin')
+            self.assertTrue(p_lob_retry['game_session_active'])
+            mgr.hentikan_sesi(cid_rl)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

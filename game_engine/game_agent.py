@@ -1606,7 +1606,8 @@ class GameAutoManager:
         reply_to_bot=None,
         delay_min=None,
         delay_max=None,
-        timeout_balasan=35.0,
+        timeout_balasan=150.0,
+        resend_interval=30.0,
         mode='auto',
         prefix_cmd='',
         cmd_roulette='',
@@ -1763,7 +1764,8 @@ class GameAutoManager:
                 'reply_to_bot': reply_eff,
                 'delay_min': d_min,
                 'delay_max': d_max,
-                'timeout_balasan': max(10.0, min(180.0, float(timeout_balasan))),
+                'timeout_balasan': max(10.0, min(300.0, float(timeout_balasan))),
+                'resend_interval': max(10.0, min(120.0, float(resend_interval))),
                 'prefix_cmd': pref_eff,
                 'cmd_roulette': cmd_rl_eff,
                 'cmd_spin': cmd_spin_eff,
@@ -1807,6 +1809,9 @@ class GameAutoManager:
                 'last_bj_hand': None,
                 'hand_steps': 0,
                 'last_sent_msg_ids': [],
+                'last_sent_action': None,
+                'last_sent_at': None,
+                'resend_count': 0,
                 'waiting_since': None,
                 'parse_errors': 0,
                 'cooldown_hits': 0,
@@ -1866,6 +1871,9 @@ class GameAutoManager:
                 s['state'] = 'STOPPED'
                 s['pending_action'] = None
                 s['waiting_since'] = None
+                s['last_sent_action'] = None
+                s['last_sent_at'] = None
+                s['resend_count'] = 0
                 s['alasan_berhenti'] = alasan
                 s['updated_at'] = kini
                 laporan.append(self._format_rekap_sesi(s, judul='Sesi Auto-Play Dihentikan'))
@@ -1882,6 +1890,9 @@ class GameAutoManager:
         s['state'] = 'STOPPED'
         s['pending_action'] = None
         s['waiting_since'] = None
+        s['last_sent_action'] = None
+        s['last_sent_at'] = None
+        s['resend_count'] = 0
         s['alasan_berhenti'] = alasan
         s['updated_at'] = kini
         rekap = self._format_rekap_sesi(s, judul='Sesi Auto-Play Selesai')
@@ -2159,23 +2170,30 @@ class GameAutoManager:
                         s['mines_last_tile'] = pa['mines_next_tile']
                     if 'mines_next_batch' in pa:
                         s['mines_last_batch'] = list(pa['mines_next_batch'] or [])
-                    s['waiting_since'] = kini
-                    s['updated_at'] = kini
-                    aksi_siap.append({
+                    aksi_kirim = {
                         'chat_id': pa['chat_id'],
                         'text': pa['text'],
                         'reply_msg_key': pa.get('reply_msg_key'),
-                    })
+                    }
+                    s['waiting_since'] = kini
+                    s['last_sent_action'] = dict(aksi_kirim)
+                    s['last_sent_at'] = kini
+                    s['resend_count'] = 0
+                    s['updated_at'] = kini
+                    aksi_siap.append(aksi_kirim)
                     continue
 
                 # 2. Timeout cek saldo awal (10 detik) -> jangan hentikan sesi, lanjut ke ronde 1 otomatis!
                 if s['state'] == 'CHECKING_BALANCE' and s.get('waiting_since') is not None:
                     if (kini - float(s['waiting_since'])) > 10.0:
                         s['waiting_since'] = None
+                        s['last_sent_action'] = None
+                        s['last_sent_at'] = None
+                        s['resend_count'] = 0
                         self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini, jeda_override=1.5)
                         continue
 
-                # 3. Cek timeout balasan bot teman
+                # 3. Cek batas total timeout fail-safe balasan bot teman (default 150 detik / 2.5 menit)
                 if s.get('waiting_since') is not None and (kini - float(s['waiting_since'])) > s['timeout_balasan']:
                     rekap = self._hentikan_internal(
                         s,
@@ -2184,6 +2202,26 @@ class GameAutoManager:
                     )
                     notifikasi_owner.append(rekap)
                     s['owner_dm_pending'] = ''
+                    continue
+
+                # 4. Auto-resend pesan terakhir jika bot teman lag / belum membalas dalam >= 30 detik
+                jeda_ulang = float(s.get('resend_interval') or 30.0)
+                if (
+                    s.get('waiting_since') is not None
+                    and s.get('pending_action') is None
+                    and s.get('last_sent_action') is not None
+                    and s.get('last_sent_at') is not None
+                    and s['state'] != 'CHECKING_BALANCE'
+                    and (kini - float(s['last_sent_at'])) >= jeda_ulang
+                ):
+                    s['last_sent_at'] = kini
+                    s['resend_count'] = int(s.get('resend_count') or 0) + 1
+                    s['updated_at'] = kini
+                    aksi_ulang = dict(s['last_sent_action'])
+                    s['last_decision_note'] = (
+                        f'{aksi_ulang["text"]} (kirim ulang #{s["resend_count"]} karena bot lag >{int(jeda_ulang)}d)'
+                    )
+                    aksi_siap.append(aksi_ulang)
 
         return {
             'ok': True,
@@ -2201,7 +2239,7 @@ class GameAutoManager:
             s = self._sesi.get(chat_id)
             if s:
                 s['last_sent_msg_ids'].append(str(wa_msg_id))
-                del s['last_sent_msg_ids'][:-6]
+                del s['last_sent_msg_ids'][:-10]
 
     def _sender_cocok_bot(self, s, *, sender_jid='', sender_name='', sender_phone='', text=''):
         """Cek cepat apakah pengirim cocok dengan bot_sender dan bukan pesan command singkat pemain."""
@@ -2688,6 +2726,9 @@ class GameAutoManager:
                     s['state'] = 'WAITING_SPIN_RESULT'
                     s['timeout_balasan'] = max(float(s['timeout_balasan']), 55.0)
                     s['waiting_since'] = kini
+                    s['last_sent_action'] = None
+                    s['last_sent_at'] = None
+                    s['resend_count'] = 0
                     m_dtk = re.search(r'\b(\d{1,2})\s*(?:detik|dtk|sec|s\b)', text or '', re.IGNORECASE)
                     tunggu_s = float(m_dtk.group(1)) if m_dtk else 20.0
                     minta_spin = bool(re.search(r'(?:ketik|type)?\s*[/.!#]?spin\b', text or '', re.IGNORECASE))
@@ -2815,6 +2856,9 @@ class GameAutoManager:
                     s['state'] = 'WAITING_UNDI_RESULT'
                     s['timeout_balasan'] = max(float(s['timeout_balasan']), 85.0)
                     s['waiting_since'] = kini
+                    s['last_sent_action'] = None
+                    s['last_sent_at'] = None
+                    s['resend_count'] = 0
                     m_dtk = re.search(r'\b(\d{1,3})\s*(?:detik|dtk|sec|s\b)', text or '', re.IGNORECASE)
                     tunggu_s = float(m_dtk.group(1)) if m_dtk else 60.0
                     minta_undi = bool(re.search(r'[/.!#]?undi\b', text or '', re.IGNORECASE))
@@ -3439,6 +3483,8 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'dry': kv.get('dry', '').lower() in ('1', 'true', 'yes', 'ya', 'on'),
         'delay_min': float(kv['delay_min']) if kv.get('delay_min') else None,
         'delay_max': float(kv['delay_max']) if kv.get('delay_max') else None,
+        'timeout': float(kv['timeout']) if kv.get('timeout', '').replace('.', '', 1).isdigit() else None,
+        'resend': float(kv['resend']) if kv.get('resend', '').replace('.', '', 1).isdigit() else None,
     }
 
     angka_polos = []
@@ -4291,6 +4337,8 @@ def jalankan_perintah_game_lokal(
                 reply_to_bot=opsi['reply'],
                 delay_min=opsi['delay_min'],
                 delay_max=opsi['delay_max'],
+                timeout_balasan=opsi['timeout'] if opsi['timeout'] is not None else 150.0,
+                resend_interval=opsi['resend'] if opsi['resend'] is not None else 30.0,
                 mode='dry_run' if opsi['dry'] else 'auto',
                 prefix_cmd=opsi['prefix'],
                 cmd_spin=opsi['cmd_spin'],
