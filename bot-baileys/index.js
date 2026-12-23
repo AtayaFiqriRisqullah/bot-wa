@@ -593,6 +593,34 @@ function sinkronGrupGameAktif(sock, activeGroups, isActive) {
     }
 }
 
+function apakahSesiGameAktif(msg, activeSet = sesiGameGrupAktif) {
+    if (!activeSet || activeSet.size === 0) return false;
+    const remoteJid = msg?.key?.remoteJid || '';
+    if (!remoteJid || remoteJid === 'status@broadcast') return false;
+    if (remoteJid.endsWith('@g.us')) {
+        return activeSet.has(remoteJid);
+    }
+    const kandidat = [remoteJid, msg?.key?.remoteJidAlt].filter(Boolean);
+    const kandidatNomor = new Set();
+    for (const j of kandidat) {
+        if (activeSet.has(j)) return true;
+        const lidNorm = normalisasiLid(j);
+        if (lidNorm && activeSet.has(lidNorm)) return true;
+        if (!j.endsWith('@lid')) {
+            const num = normalisasiNomor(j);
+            if (num) kandidatNomor.add(num);
+        }
+    }
+    if (kandidatNomor.size > 0) {
+        for (const entri of activeSet) {
+            if (!entri || entri.endsWith('@g.us') || entri.endsWith('@lid')) continue;
+            const numEntri = normalisasiNomor(entri);
+            if (numEntri && kandidatNomor.has(numEntri)) return true;
+        }
+    }
+    return false;
+}
+
 async function eksekusiPollGame(sock) {
     if (!sock || sock !== sockAktif || sedangPollGame) return;
     sedangPollGame = true;
@@ -940,9 +968,10 @@ async function connectToWhatsApp() {
                     });
                 }
 
-                // Jika grup ini sedang dalam sesi Auto-Play aktif, teruskan event (termasuk stiker Mines) ke mesin keputusan
+                // Jika grup ATAU DM bot game ini sedang dalam sesi Auto-Play aktif, teruskan event (termasuk stiker Mines) ke mesin keputusan
                 const teksEventGame = teks || (isiPesan.stickerMessage ? '[STICKER]' : '');
-                if (isGroup && teksEventGame && sesiGameGrupAktif.has(from)) {
+                const dalamSesiGame = Boolean(teksEventGame && apakahSesiGameAktif(msg));
+                if (dalamSesiGame) {
                     postApiJson('/game/event', {
                         chat_id: from,
                         msg_id: msg.key.id || '',
@@ -954,6 +983,7 @@ async function connectToWhatsApp() {
                         mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
                         bot_phone: botIds.phoneDigits,
                         bot_lid: botIds.lidBase,
+                        remote_jid_alt: msg.key?.remoteJidAlt || '',
                         msg_key: msg.key || null
                     }, 15000)
                         .then(async (resEvt) => {
@@ -1106,6 +1136,7 @@ async function connectToWhatsApp() {
                 }
 
                 // 5. Penanganan pesan di DM
+                if (!diizinkanDm && dalamSesiGame) continue;
                 if (jenisSlash === 'bantuan') {
                     try {
                         const dataHelp = await postApiJson('/proses', {
@@ -1192,6 +1223,7 @@ module.exports = {
     apakahOwner,
     pelajariLidOwner,
     apakahDiizinkan,
+    apakahSesiGameAktif,
     identitasBot,
     deteksiBalasanKontekstual,
     ekstrakPerintahBotPrefix,

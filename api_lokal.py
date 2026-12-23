@@ -118,6 +118,7 @@ class GameEventBody(BaseModel):
     mentioned_jids: list[str] = []
     bot_phone: str = ''
     bot_lid: str = ''
+    remote_jid_alt: str = ''
     msg_key: dict[str, Any] | None = None
 
 
@@ -318,6 +319,7 @@ def game_event(body: GameEventBody):
         mentioned_jids=body.mentioned_jids,
         bot_phone=body.bot_phone,
         bot_lid=body.bot_lid,
+        remote_jid_alt=body.remote_jid_alt,
         msg_key=body.msg_key,
     )
 

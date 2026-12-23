@@ -3406,6 +3406,124 @@ class TestBotWA(unittest.TestCase):
             self.assertTrue(res_saran_kj['ok'])
             self.assertIn('/stand', res_saran_kj['teks'])
 
+    def test_autoplay_dm_sunday_pn_lid_dan_simpan_target(self):
+        from game_engine import arsip_db
+        from game_engine.game_agent import GameAutoManager, jalankan_perintah_game_lokal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = arsip_db.MemoriDB(os.path.join(tmp, 'test_dm.db'))
+            mgr = GameAutoManager(db)
+            owner_dm = '628111000222@s.whatsapp.net'
+            grp_cid = '120363777666555444@g.us'
+            t0 = 40000.0
+
+            # 1. `/gm bj dm` tanpa nomor tersimpan -> pesan panduan jelas
+            r_no_dm = jalankan_perintah_game_lokal(mgr, db, '/gm bj dm', chat_id=owner_dm, is_group=False)
+            self.assertFalse(r_no_dm['ok'])
+            self.assertIn('/gm dm', r_no_dm['teks'])
+
+            # 2. Simpan nomor Sunday via `/gm dm 0812-3456-7890` -> normalisasi ke 6281234567890@s.whatsapp.net
+            r_save = jalankan_perintah_game_lokal(mgr, db, '/gm dm 0812-3456-7890', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_save['ok'])
+            self.assertIn('6281234567890@s.whatsapp.net', r_save['teks'])
+            r_info_dm = jalankan_perintah_game_lokal(mgr, db, '/gm dm', chat_id=owner_dm, is_group=False)
+            self.assertIn('6281234567890@s.whatsapp.net', r_info_dm['teks'])
+
+            # 3. Mulai BJ di DM Sunday -> cek /saldo dulu -> Sunday balas via @lid + remote_jid_alt tanpa @mention!
+            r_bj = jalankan_perintah_game_lokal(mgr, db, '/gm bj dm +10rb -4rb bold', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_bj['ok'])
+            self.assertIn('Tujuan DM:', r_bj['teks'])
+            self.assertIn('6281234567890@s.whatsapp.net', r_bj['active_groups'])
+
+            dm_jid = '6281234567890@s.whatsapp.net'
+            mgr._sesi[dm_jid]['pending_action']['execute_after'] = t0 + 1.0
+            p_bal = mgr.poll_aksi(sekarang_mono=t0 + 2.0)
+            self.assertEqual(p_bal['actions'][0]['chat_id'], dm_jid)
+            self.assertEqual(p_bal['actions'][0]['text'], '/saldo')
+
+            ev_bal = mgr.proses_event_grup(
+                chat_id='99887766@lid',
+                remote_jid_alt=dm_jid,
+                msg_id='dm_bal_1',
+                sender_jid='99887766@lid',
+                sender_name='Sunday ORACLE',
+                text='[ 👾 *O R A C L E* 👾 ] >_\n\n💰 Saldo: *10.000*',
+                sekarang_mono=t0 + 3.0,
+            )
+            self.assertTrue(ev_bal['handled'])
+            self.assertEqual(mgr._sesi[dm_jid]['alt_chat_id'], '99887766@lid')
+            self.assertEqual(mgr._sesi[dm_jid]['saldo'], 10000)
+            self.assertEqual(mgr._sesi[dm_jid]['current_bet'], 4000)
+
+            mgr._sesi[dm_jid]['pending_action']['execute_after'] = t0 + 4.0
+            p_bet = mgr.poll_aksi(sekarang_mono=t0 + 5.0)
+            self.assertEqual(p_bet['actions'][0]['chat_id'], dm_jid)
+            self.assertEqual(p_bet['actions'][0]['text'], '/bj 4000')
+
+            # Balasan deal BJ dari @lid tanpa @mention & tanpa remote_jid_alt (karena alt_chat_id sudah terpelajari!)
+            ev_deal = mgr.proses_event_grup(
+                chat_id='99887766@lid',
+                msg_id='dm_bj_1',
+                sender_jid='99887766@lid',
+                sender_name='Sunday ORACLE',
+                text='K♠️ Q❤️ (20)\nKamu: K♠️ Q❤️ (20)\nDealer: 6♣️ (6) + 1 tertutup\n/hit • /stand • /double',
+                mentioned_jids=['11112222@lid'],  # Uji DM tidak terblokir oleh guard mention grup
+                sekarang_mono=t0 + 6.0,
+            )
+            self.assertTrue(ev_deal['handled'])
+            self.assertEqual(ev_deal['decision'], '/stand')
+            mgr._sesi[dm_jid]['pending_action']['execute_after'] = t0 + 7.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 8.0)['actions'][0]['text'], '/stand')
+
+            # Menang ronde 1 -> saldo naik 14.000 & ronde 2 langsung bet 6.000 pas target TP!
+            ev_win = mgr.proses_event_grup(
+                chat_id='99887766@lid',
+                msg_id='dm_bj_win',
+                sender_jid='99887766@lid',
+                sender_name='Sunday ORACLE',
+                text='🎉 *Menang!*\nKamu: K♠️ Q❤️ (20)\nDealer: 6♣️ 10♠️ 9♦️ (25)\n+4.000 kredit • Saldo: *14.000*',
+                sekarang_mono=t0 + 9.0,
+            )
+            self.assertTrue(ev_win['handled'])
+            self.assertEqual(mgr._sesi[dm_jid]['menang'], 1)
+            self.assertEqual(mgr._sesi[dm_jid]['current_bet'], 6000)
+
+            # 4. `/gm stop dm` dari dalam grup HANYA menghentikan sesi DM (sesi grup tetap berjalan!)
+            mgr.mulai_sesi(grp_cid, game='blackjack', modal_awal=10000, min_bet=500, bot_sender='Sunday', sekarang_mono=t0 + 10.0)
+            r_stat_dm = jalankan_perintah_game_lokal(mgr, db, '/gm status dm', chat_id=grp_cid, is_group=True)
+            self.assertIn('Tujuan DM:', r_stat_dm['teks'])
+            r_stop_dm = jalankan_perintah_game_lokal(mgr, db, '/gm stop dm', chat_id=grp_cid, is_group=True)
+            self.assertEqual(r_stop_dm['stopped'], 1)
+            self.assertEqual(mgr.grup_aktif(), [grp_cid])
+            mgr.hentikan_sesi(grp_cid)
+
+            # 5. Pastikan modal 8 digit (10000000) setelah `dm` TIDAK salah dianggap nomor HP!
+            r_modal8 = jalankan_perintah_game_lokal(mgr, db, '/gm bj dm 10000000', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_modal8['ok'])
+            self.assertEqual(mgr._sesi[dm_jid]['modal_awal'], 10000000)
+            mgr.hentikan_sesi(dm_jid)
+
+            # 6. Inline nomor baru di `/gm mines dm 081299998888 +7rb -4rb pct10` langsung menyimpan & memakai target baru
+            r_mines_dm = jalankan_perintah_game_lokal(
+                mgr, db, '/gm mines dm 081299998888 20rb +7rb -4rb pct10', chat_id=owner_dm, is_group=False
+            )
+            self.assertTrue(r_mines_dm['ok'])
+            self.assertIn('6281299998888@s.whatsapp.net', r_mines_dm['active_groups'])
+            self.assertEqual(mgr._sesi['6281299998888@s.whatsapp.net']['current_bet'], 2000)
+            mgr.hentikan_sesi('6281299998888@s.whatsapp.net')
+
+            # 7. Peringatan khusus jika user menjalankan roulette di DM
+            r_rl_dm = jalankan_perintah_game_lokal(mgr, db, '/gm rl dm 10rb', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_rl_dm['ok'])
+            self.assertIn('Catatan DM', r_rl_dm['teks'])
+            mgr.hentikan_sesi('6281299998888@s.whatsapp.net')
+
+            # 8. Reset lewat `/gm set dm reset`
+            r_rst = jalankan_perintah_game_lokal(mgr, db, '/gm set dm reset', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_rst['ok'])
+            r_no_dm2 = jalankan_perintah_game_lokal(mgr, db, '/gm bj dm', chat_id=owner_dm, is_group=False)
+            self.assertFalse(r_no_dm2['ok'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

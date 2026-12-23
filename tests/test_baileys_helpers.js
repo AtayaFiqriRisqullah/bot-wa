@@ -29,6 +29,7 @@ const {
     normalisasiLid,
     apakahOwner,
     pelajariLidOwner,
+    apakahSesiGameAktif,
     identitasBot,
     deteksiBalasanKontekstual,
     ekstrakPerintahBotPrefix,
@@ -202,5 +203,19 @@ assert.strictEqual(
 );
 assert.strictEqual(konversiTimestampKeWibIso(1765774800), '2025-12-15T12:00:00+07:00');
 assert.strictEqual(konversiTimestampKeWibIso({ low: 1765774800, high: 0 }), '2025-12-15T12:00:00+07:00');
+
+// 9. Deteksi sesi Auto-Play aktif untuk Grup maupun Private Chat (DM PN + LID remoteJidAlt)
+const setSesi = new Set(['120363000111@g.us', '6281234567890@s.whatsapp.net', '33445566@lid']);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '120363000111@g.us' } }, setSesi), true);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '120363999999@g.us' } }, setSesi), false);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '6281234567890@s.whatsapp.net' } }, setSesi), true);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '081234567890@s.whatsapp.net' } }, setSesi), true);
+assert.strictEqual(
+    apakahSesiGameAktif({ key: { remoteJid: '77889900@lid', remoteJidAlt: '6281234567890@s.whatsapp.net' } }, setSesi),
+    true
+);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '33445566:5@lid' } }, setSesi), true);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '628999888777@s.whatsapp.net' } }, setSesi), false);
+assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '11223344@lid' } }, setSesi), false);
 
 console.log('ALL BAILEYS HELPER TESTS PASSED');

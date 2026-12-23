@@ -1704,11 +1704,57 @@ def _kompilasi_regex_opsional(pola):
         return None
 
 
+_KUNCI_PREF_DM_GLOBAL = '__dm_default__'
+
+
+def _is_dm_jid(chat_id):
+    cid = str(chat_id or '').strip()
+    return cid.endswith('@s.whatsapp.net') or cid.endswith('@lid')
+
+
+def _ekstrak_digits_dm(chat_id):
+    cid = str(chat_id or '').strip()
+    if not cid or cid.endswith('@g.us') or cid.endswith('@lid'):
+        return ''
+    base = cid.split('@', 1)[0].split(':', 1)[0]
+    digits = re.sub(r'\D', '', base)
+    if digits.startswith('08'):
+        digits = '62' + digits[1:]
+    elif digits.startswith('8') and 9 <= len(digits) <= 13:
+        digits = '62' + digits
+    return digits if 8 <= len(digits) <= 16 else ''
+
+
+def _normalisasi_jid_dm(raw):
+    """Normalisasi nomor WA / JID DM (mis. `0812-3456-789`, `+62812...`, `12345:2@lid`) ke JID DM bersih."""
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    s = s.lstrip('@') if not s.endswith(('@s.whatsapp.net', '@lid', '@g.us')) else s
+    if s.startswith('import:') or s.endswith('@g.us'):
+        return ''
+    if s.endswith('@lid'):
+        base = s.split('@', 1)[0].split(':', 1)[0].strip()
+        return f'{base}@lid' if base and re.fullmatch(r'\d{5,24}', base) else ''
+    if s.endswith('@s.whatsapp.net'):
+        base = s.split('@', 1)[0].split(':', 1)[0].strip()
+        digits = re.sub(r'\D', '', base)
+    else:
+        digits = re.sub(r'\D', '', s)
+    if digits.startswith('08'):
+        digits = '62' + digits[1:]
+    elif digits.startswith('8') and 9 <= len(digits) <= 13:
+        digits = '62' + digits
+    if 8 <= len(digits) <= 16:
+        return f'{digits}@s.whatsapp.net'
+    return ''
+
+
 # ---------------------------------------------------------------------------
 # 3. State Machine Auto-Play Mandiri & Guardrails (`GameAutoManager`)
 # ---------------------------------------------------------------------------
 class GameAutoManager:
-    """Pengelola sesi Auto-Play mandiri (Roulette/Frenzy, Blackjack, & Togel) thread-safe dengan guardrails & hybrid AI fallback."""
+    """Pengelola sesi Auto-Play mandiri (Grup & DM: Roulette/Frenzy, Blackjack, Mines, & Togel) thread-safe dengan guardrails."""
 
     def __init__(self, db):
         self.db = db
@@ -1761,9 +1807,10 @@ class GameAutoManager:
         elif s['game'] == 'mines':
             m_est = estimasi_mult_mines(bom=s.get('mines_bom', 3), buka=s.get('mines_target_buka', 3))
             game_lbl += f' ({s.get("mines_bom", 3)} bom • buka {s.get("mines_target_buka", 3)} sekaligus -> cashout ~x{m_est:.2f})'
+        label_tujuan = 'Tujuan DM' if s.get('is_dm') else 'Grup'
         baris = [
             f'🎮 *{judul}*',
-            f'• Grup: {nama} | Bot target: `{bot_lbl}`',
+            f'• {label_tujuan}: {nama} | Bot target: `{bot_lbl}`',
             f'• Game: {game_lbl} | Mode: {s["mode"]} | State: {s["state"]}',
             f'• Ronde: {total_r}/{s["max_ronde"]} (Menang: {s["menang"]}, Kalah: {s["kalah"]}, Seri: {s["seri"]} | WR: {wr:.1f}%)',
             f'• Saldo: {s["saldo"]:,} (Modal: {s["modal_awal"]:,} | P/L: {tanda}{profit:,}){ket_saldo}',
@@ -1901,11 +1948,16 @@ class GameAutoManager:
         sekarang_mono=None,
     ):
         cid = str(chat_id or '').strip()
-        if not cid or cid.startswith('import:'):
+        is_dm = _is_dm_jid(cid)
+        if not cid or cid.startswith('import:') or (not cid.endswith('@g.us') and not is_dm):
             raise ValueError(
-                'Target grup live WhatsApp (@g.us) wajib valid untuk Auto-Play. '
+                'Target grup live WhatsApp (`@g.us`) atau DM bot game (`628xxx@s.whatsapp.net` / `@lid`) wajib valid untuk Auto-Play. '
                 '(Arsip `import:...` hanya bisa dipakai sebagai `sumber` analisis, bukan tujuan kirim chat.)'
             )
+        if is_dm:
+            cid_norm = _normalisasi_jid_dm(cid)
+            if cid_norm:
+                cid = cid_norm
         g = str(game or 'roulette').strip().lower()
         if g in ('frenzy', 'rlfrenzy', 'roulette_frenzy'):
             g = 'roulette'
@@ -1921,21 +1973,35 @@ class GameAutoManager:
         if g not in ('roulette', 'blackjack', 'togel', 'mines'):
             raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), `mines`, atau `togel` (`tebak`).')
 
-        # Auto-muat profil grup tersimpan & intel cepat dari arsip SQLite (0 ms, tanpa AI)
-        pref = self.db.baca_pref_game(cid) if hasattr(self.db, 'baca_pref_game') else {}
-        sumber_intel = str(sumber_chat_id or '').strip() or cid
-        intel = ekstrak_intel_grup(
-            self.db,
-            sumber_intel,
-            bot_sender=bot_sender,
-            bot_phone=bot_phone,
-            bot_lid=bot_lid,
-            batas=3000,
-            izinkan_ai_fallback=False,
+        # Auto-muat profil grup/DM tersimpan & intel cepat dari arsip SQLite (0 ms, tanpa AI)
+        pref = {}
+        if hasattr(self.db, 'baca_pref_game'):
+            if is_dm:
+                pref_glob = self.db.baca_pref_game(_KUNCI_PREF_DM_GLOBAL) or {}
+                pref_dm = self.db.baca_pref_game(cid) or {}
+                pref = {**pref_glob, **pref_dm}
+            else:
+                pref = self.db.baca_pref_game(cid) or {}
+        sumber_intel = str(sumber_chat_id or '').strip() or ('' if is_dm else cid)
+        intel = (
+            ekstrak_intel_grup(
+                self.db,
+                sumber_intel,
+                bot_sender=bot_sender,
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                batas=3000,
+                izinkan_ai_fallback=False,
+            )
+            if sumber_intel
+            else {}
         )
         pref_info = intel.get('prefix_info') or {}
 
-        bot_eff = str(bot_sender or '').strip() or str(pref.get('bot_sender') or '').strip() or intel.get('bot_terdeteksi') or ''
+        if is_dm:
+            bot_eff = str(bot_sender or '').strip()
+        else:
+            bot_eff = str(bot_sender or '').strip() or str(pref.get('bot_sender') or '').strip() or intel.get('bot_terdeteksi') or ''
         pref_eff = str(prefix_cmd or '').strip() or str(pref.get('prefix') or '').strip() or pref_info.get('prefix') or '/'
         cmd_rl_eff = str(cmd_roulette or '').strip() or str(pref.get('cmd_roulette') or '').strip() or pref_info.get('cmd_roulette') or 'roulette'
         cmd_spin_eff = str(cmd_spin or '').strip() or str(pref.get('cmd_spin') or '').strip() or pref_info.get('cmd_spin') or 'spin'
@@ -1949,7 +2015,7 @@ class GameAutoManager:
         cmd_mines_eff = str(cmd_mines or '').strip() or str(pref.get('cmd_mines') or '').strip() or 'mines'
         cmd_buka_eff = str(cmd_buka or '').strip() or str(pref.get('cmd_buka') or '').strip() or 'buka'
         cmd_cashout_eff = str(cmd_cashout or '').strip() or str(pref.get('cmd_cashout') or '').strip() or 'cashout'
-        cmd_saldo_eff = str(cmd_saldo or '').strip() or str(pref.get('cmd_saldo') or '').strip() or pref_info.get('cmd_saldo') or ''
+        cmd_saldo_eff = str(cmd_saldo or '').strip() or str(pref.get('cmd_saldo') or '').strip() or pref_info.get('cmd_saldo') or ('saldo' if is_dm else '')
         togel_mode_eff = str(togel_mode or '').strip() or str(pref.get('togel_mode') or '').strip()
         togel_order_eff = str(togel_arg_order or '').strip() or str(pref.get('togel_arg_order') or '').strip()
         mines_bom_eff = max(1, min(24, int(mines_bom if mines_bom is not None else (pref.get('mines_bom') or 3))))
@@ -2011,6 +2077,9 @@ class GameAutoManager:
         with self._lock:
             sesi = {
                 'chat_id': cid,
+                'is_dm': is_dm,
+                'dm_phone': _ekstrak_digits_dm(cid) if is_dm else '',
+                'alt_chat_id': '',
                 'chat_name': str(chat_name or '').strip(),
                 'sumber_chat_id': str(sumber_chat_id or '').strip(),
                 'game': g,
@@ -2522,12 +2591,43 @@ class GameAutoManager:
             'game_session_active': self.ada_sesi_aktif(),
         }
 
+    def _cari_sesi_event(self, chat_id, sender_jid='', sender_phone='', remote_jid_alt=''):
+        cid = str(chat_id or '').strip()
+        if cid in self._sesi:
+            return self._sesi[cid]
+        kandidat_jid = []
+        for raw_j in (cid, remote_jid_alt, sender_jid):
+            j = str(raw_j or '').strip()
+            if not j:
+                continue
+            kandidat_jid.append(j)
+            j_norm = _normalisasi_jid_dm(j)
+            if j_norm and j_norm not in kandidat_jid:
+                kandidat_jid.append(j_norm)
+        kandidat_num = set()
+        for raw_p in (sender_phone, cid, remote_jid_alt, sender_jid):
+            num = _ekstrak_digits_dm(raw_p)
+            if num:
+                kandidat_num.add(num)
+        for s in self._sesi.values():
+            if not s.get('is_dm'):
+                continue
+            if s['chat_id'] in kandidat_jid or (s.get('alt_chat_id') and s['alt_chat_id'] in kandidat_jid):
+                if _is_dm_jid(cid) and cid != s['chat_id'] and not s.get('alt_chat_id'):
+                    s['alt_chat_id'] = _normalisasi_jid_dm(cid) or cid
+                return s
+            if s.get('dm_phone') and s['dm_phone'] in kandidat_num:
+                if _is_dm_jid(cid) and cid != s['chat_id'] and not s.get('alt_chat_id'):
+                    s['alt_chat_id'] = _normalisasi_jid_dm(cid) or cid
+                return s
+        return None
+
     def catat_command_terkirim(self, chat_id, wa_msg_id):
         """Simpan msg_id pesan yang baru dikirim bot kita untuk proteksi quote multiplayer."""
         if not chat_id or not wa_msg_id:
             return
         with self._lock:
-            s = self._sesi.get(chat_id)
+            s = self._cari_sesi_event(chat_id)
             if s:
                 s['last_sent_msg_ids'].append(str(wa_msg_id))
                 del s['last_sent_msg_ids'][:-10]
@@ -2536,6 +2636,8 @@ class GameAutoManager:
         """Cek cepat apakah pengirim cocok dengan bot_sender dan bukan pesan command singkat pemain."""
         if _POLA_COMMAND_SINGKAT.match(str(text or '').strip()) and '\n' not in str(text or '') and len(str(text or '')) < 80:
             return False
+        if s.get('is_dm'):
+            return True
         if s['bot_sender']:
             kandidat_s = f'{sender_name} {sender_jid} {sender_phone}'.lower()
             if s['bot_sender'] not in kandidat_s:
@@ -2566,6 +2668,9 @@ class GameAutoManager:
             text=text,
         ):
             return False
+
+        if s.get('is_dm'):
+            return True
 
         # Jika pesan me-reply pesan tertentu: pastikan itu pesan kita (bukan pesan pemain lain!)
         q_id = str(quoted_stanza_id or '').strip()
@@ -2657,7 +2762,7 @@ class GameAutoManager:
             # Pesan multiplayer tapi BotKita tidak punya baris khusus (mis. hanya pemenang yang disebut)
             return None, None
 
-        if ada_kita is False:
+        if ada_kita is False and not s.get('is_dm'):
             # Pesan menyebut pemain lain (bukan kita) -> jangan salin saldo/delta mereka!
             return None, None
 
@@ -2812,13 +2917,19 @@ class GameAutoManager:
         mentioned_jids=(),
         bot_phone='',
         bot_lid='',
+        remote_jid_alt='',
         msg_key=None,
         sekarang_mono=None,
     ):
-        """Proses pesan grup live dari bot teman (regex lokal dulu, AI JSON fallback jika meleset)."""
+        """Proses pesan grup/DM live dari bot teman (regex lokal dulu, AI JSON fallback jika meleset)."""
         kini = time.monotonic() if sekarang_mono is None else float(sekarang_mono)
         with self._lock:
-            s = self._sesi.get(chat_id)
+            s = self._cari_sesi_event(
+                chat_id,
+                sender_jid=sender_jid,
+                sender_phone=sender_phone,
+                remote_jid_alt=remote_jid_alt,
+            )
             if not s or not s.get('aktif'):
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
             if s['state'] not in (
@@ -3821,6 +3932,8 @@ def _parse_opsi_autoplay(teks, game_hint=''):
     opsi = {
         'grup': kv.get('grup') or kv.get('chat') or '',
         'sumber': kv.get('sumber') or '',
+        'dm': bool(kv.get('dm') or kv.get('pc') or kv.get('pm')),
+        'dm_target': (kv.get('dm') or kv.get('pc') or kv.get('pm') or '').strip(),
         'bot': kv.get('bot') or '',
         'prefix': kv.get('prefix') or '',
         'cmd_spin': (kv.get('spin') or kv.get('cmd_spin') or '').lstrip('/.!#'),
@@ -3882,6 +3995,27 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             continue
         if low in ('live', 'asli'):
             opsi['dry'] = False
+            i += 1
+            continue
+        if low in ('dm', 'pc', 'pm', 'private', 'japri'):
+            opsi['dm'] = True
+            if i + 1 < len(pos):
+                nxt_dm = pos[i + 1].strip()
+                nxt_dig = re.sub(r'\D', '', nxt_dm)
+                mirip_hp = (
+                    nxt_dm.endswith(('@s.whatsapp.net', '@lid'))
+                    or (len(nxt_dig) >= 9 and nxt_dig.startswith(('08', '62')))
+                    or len(nxt_dig) >= 10
+                )
+                if mirip_hp and _normalisasi_jid_dm(nxt_dm):
+                    opsi['dm_target'] = nxt_dm
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if (low.endswith('@s.whatsapp.net') or low.endswith('@lid')) and _normalisasi_jid_dm(tok):
+            opsi['dm'] = True
+            opsi['dm_target'] = tok.strip()
             i += 1
             continue
         if low in ('flat', 'tetap', 'konservatif'):
@@ -4155,6 +4289,7 @@ def jalankan_perintah_game_lokal(
                 '• `/gm mines` — *Mines 5×5* (langsung `/buka n1 n2 n3` sekaligus -> `/cashout` + bet compounding `1.43^n`; opsional `4kotak`, `3bom`)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
                 '• *Pilih Strategi Bet:* `paroli` *(default)* · `bold` *(Bold Play agresif kejar TP)* · `pct` / `pct10` / `10%` *(% saldo)* · `flat` *(tetap)*\n'
+                '• *Mode Private Chat (DM Sunday):* `/gm dm 0812xxx` *(simpan sekali)* lalu `/gm bj dm +10rb -4rb bold` atau `/gm mines dm +7rb -4rb pct10`\n'
                 '• Opsi lain: `dry`, `nokunci`, `bias`, `reply`, `20x` (ronde), `200-2000` (bet), `10rb` (modal), `-2rb` (SL), `+5rb` (TP)\n'
                 '  _Contoh: `/gm bj +10rb -4rb bold` · `/gm mines +7rb -4rb pct10` · `/gm mines 500-4000 +7rb -4rb paroli`_\n'
                 '• `/gm status` — pantau ronde, saldo live, streak, & P/L\n'
@@ -4199,9 +4334,12 @@ def jalankan_perintah_game_lokal(
             return chat_id, ''
 
         if target_q:
+            dm_q = _normalisasi_jid_dm(target_q) if ('@s.whatsapp.net' in target_q or '@lid' in target_q) else ''
+            if dm_q:
+                return dm_q, f'DM {dm_q.split("@")[0]}'
             cid_r, nm_r = db.resolusi_chat_id(target_q)
             if cid_r:
-                if not wajib_live or cid_r.endswith('@g.us'):
+                if not wajib_live or cid_r.endswith('@g.us') or _is_dm_jid(cid_r):
                     return cid_r, nm_r
                 raise ValueError(f'"{nm_r or cid_r}" adalah arsip impor, bukan grup live. Jalankan dari grup target atau pilih grup live via `/gm arsip`.')
             if wajib_live and target_q.endswith('@g.us'):
@@ -4216,8 +4354,8 @@ def jalankan_perintah_game_lokal(
             return aktif_g[0], peta_nama.get(aktif_g[0], '')
 
         dm_pref = manager.target_dm_terakhir()
-        if dm_pref and (not wajib_live or dm_pref.endswith('@g.us')):
-            if dm_pref in peta_nama or dm_pref.endswith('@g.us'):
+        if dm_pref and (not wajib_live or dm_pref.endswith('@g.us') or _is_dm_jid(dm_pref)):
+            if dm_pref in peta_nama or dm_pref.endswith('@g.us') or _is_dm_jid(dm_pref):
                 return dm_pref, peta_nama.get(dm_pref, '')
 
         if wajib_live:
@@ -4230,7 +4368,7 @@ def jalankan_perintah_game_lokal(
                         return c['chat_id'], c.get('chat_name') or ''
                 daftar = ', '.join(f'`{c.get("chat_name") or c["chat_id"]}`' for c in live_g[:5])
                 raise ValueError(f'Ada {len(live_g)} grup live ({daftar}). Pilih dulu pakai `/gm pilih <nama>` atau jalankan langsung di grup target.')
-            raise ValueError('Belum ada grup live terekam. Jalankan `/gm rl`, `/gm frenzy`, `/gm bj`, atau `/gm togel` langsung di dalam grup target.')
+            raise ValueError('Belum ada grup live terekam. Jalankan `/gm rl`, `/gm bj`, atau `/gm mines` di grup target, atau pakai `/gm bj dm 0812xxx`.')
 
         grup_list = [c for c in semua if c['chat_id'] != chat_id and (c.get('is_group') or str(c['chat_id']).startswith('import:'))]
         if len(grup_list) == 1:
@@ -4239,7 +4377,7 @@ def jalankan_perintah_game_lokal(
             return grup_list[0]['chat_id'], grup_list[0].get('chat_name') or ''
         return chat_id, ''
 
-    # 1. `/gm arsip` & `/gm pilih <grup>` (khusus DM)
+    # 1. `/gm arsip`, `/gm pilih <grup>`, & `/gm dm [nomor|reset]`
     if sub in ('arsip', 'daftar', 'list'):
         if is_group:
             return {'ok': False, 'teks': '🔒 Daftar semua arsip chat hanya bisa dilihat di DM pribadi Owner.'}
@@ -4261,6 +4399,55 @@ def jalankan_perintah_game_lokal(
             return {'ok': False, 'teks': f'⚠️ Grup "{rest}" tidak ditemukan. Cek `/gm arsip`.'}
         manager.set_target_dm(cid_p)
         return {'ok': True, 'teks': f'✅ Target default DM ditetapkan ke *{nm_p or cid_p}* (`{cid_p}`).'}
+
+    if sub in ('dm', 'pc', 'pm', 'private'):
+        pref_glob = db.baca_pref_game(_KUNCI_PREF_DM_GLOBAL) if hasattr(db, 'baca_pref_game') else {}
+        if not rest:
+            cur_dm = str(pref_glob.get('dm_target') or '').strip()
+            if not cur_dm:
+                return {
+                    'ok': True,
+                    'teks': (
+                        'ℹ️ *Belum ada nomor DM bot game (Sunday) tersimpan.*\n'
+                        '• Simpan sekali: `/gm dm 0812xxxxxxxx` *(atau `62812xxxxxxxx` / `xxx@lid`)*\n'
+                        '• Atau langsung main: `/gm bj dm 0812xxxxxxxx +10rb -4rb bold`\n'
+                        '• Contoh lain: `/gm mines dm 0812xxxxxxxx +7rb -4rb pct10`'
+                    ),
+                }
+            return {
+                'ok': True,
+                'teks': (
+                    f'📩 *Target DM Bot Game Tersimpan:* `{cur_dm}`\n'
+                    '• Mulai BJ di DM: `/gm bj dm +10rb -4rb bold`\n'
+                    '• Mulai Mines di DM: `/gm mines dm +7rb -4rb pct10`\n'
+                    '• Hapus target DM: `/gm dm reset`'
+                ),
+            }
+        if rest.lower() in ('reset', 'hapus', 'clear', 'off'):
+            pref_glob.pop('dm_target', None)
+            if hasattr(db, 'simpan_pref_game'):
+                db.simpan_pref_game(_KUNCI_PREF_DM_GLOBAL, pref_glob)
+            return {'ok': True, 'teks': '✅ Target DM bot game dihapus.'}
+        tok_dm = rest.split()[0].strip()
+        jid_dm = _normalisasi_jid_dm(tok_dm)
+        if not jid_dm:
+            return {
+                'ok': False,
+                'teks': '⚠️ Nomor/JID DM tidak valid. Contoh: `/gm dm 081234567890` atau `/gm dm 6281234567890@s.whatsapp.net`.',
+            }
+        pref_glob['dm_target'] = jid_dm
+        if hasattr(db, 'simpan_pref_game'):
+            db.simpan_pref_game(_KUNCI_PREF_DM_GLOBAL, pref_glob)
+        return {
+            'ok': True,
+            'teks': (
+                f'✅ Target DM bot game disimpan ke `{jid_dm}`!\n'
+                'Sekarang kamu bisa langsung ketik:\n'
+                '• `/gm bj dm +10rb -4rb bold`\n'
+                '• `/gm mines dm +7rb -4rb pct10`\n'
+                '• `/gm status` · `/gm stop`'
+            ),
+        }
 
     # 2. `/gm scan` — Kalibrasi otomatis format bot teman (lokal + AI ringan)
     if sub in ('scan', 'kalibrasi', 'deteksi', 'detect'):
@@ -4418,8 +4605,32 @@ def jalankan_perintah_game_lokal(
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 
-    # 4. `/gm set` — Lihat / ubah / reset preferensi default grup ini
+    # 4. `/gm set` — Lihat / ubah / reset preferensi default grup (atau DM global via `/gm set dm 0812xxx`)
     if sub in ('set', 'cfg', 'config', 'setting'):
+        if rest and re.match(r'^dm(?:\s+|$)', rest, re.IGNORECASE):
+            sisa_dm = rest.split(None, 1)[1].strip() if len(rest.split(None, 1)) > 1 else ''
+            pref_glob = db.baca_pref_game(_KUNCI_PREF_DM_GLOBAL) if hasattr(db, 'baca_pref_game') else {}
+            if not sisa_dm:
+                cur_dm = str(pref_glob.get('dm_target') or '').strip()
+                return {
+                    'ok': True,
+                    'teks': (
+                        f'📩 *Target DM Bot Game:* `{cur_dm}`' if cur_dm
+                        else 'ℹ️ Belum ada target DM. Contoh: `/gm set dm 0812xxxxxxxx`.'
+                    ),
+                }
+            if sisa_dm.lower() in ('reset', 'hapus', 'clear', 'off'):
+                pref_glob.pop('dm_target', None)
+                if hasattr(db, 'simpan_pref_game'):
+                    db.simpan_pref_game(_KUNCI_PREF_DM_GLOBAL, pref_glob)
+                return {'ok': True, 'teks': '✅ Target DM bot game dihapus.'}
+            jid_dm = _normalisasi_jid_dm(sisa_dm.split()[0])
+            if not jid_dm:
+                return {'ok': False, 'teks': '⚠️ Nomor/JID DM tidak valid. Contoh: `/gm set dm 081234567890`.'}
+            pref_glob['dm_target'] = jid_dm
+            if hasattr(db, 'simpan_pref_game'):
+                db.simpan_pref_game(_KUNCI_PREF_DM_GLOBAL, pref_glob)
+            return {'ok': True, 'teks': f'✅ Target DM bot game disimpan ke `{jid_dm}`! Pakai `/gm bj dm` atau `/gm mines dm`.'}
         try:
             cid_t, nm_t = _pilih_cid('')
             pref = db.baca_pref_game(cid_t) if hasattr(db, 'baca_pref_game') else {}
@@ -4592,14 +4803,36 @@ def jalankan_perintah_game_lokal(
 
     # 6. `/gm status` & `/gm stop`
     if sub == 'status':
+        lihat_semua = (not is_group) or rest.strip().lower() in ('dm', 'all', 'semua')
         return {
             'ok': True,
-            'teks': manager.status_ringkas(chat_id=chat_id if is_group else ''),
+            'teks': manager.status_ringkas(chat_id='' if lihat_semua else chat_id),
             'active_groups': manager.grup_aktif(),
             'game_session_active': manager.ada_sesi_aktif(),
         }
 
     if sub in ('stop', 'berhenti', 'off'):
+        r_low = rest.strip().lower()
+        if r_low in ('all', 'semua'):
+            return manager.hentikan_sesi(chat_id='')
+        if r_low in ('dm', 'pc', 'pm', 'private'):
+            dm_cids = [c for c in manager.grup_aktif() if _is_dm_jid(c)]
+            if not dm_cids:
+                return {
+                    'ok': True,
+                    'stopped': 0,
+                    'teks': 'ℹ️ Tidak ada sesi Auto-Play DM aktif untuk dihentikan.',
+                    'active_groups': manager.grup_aktif(),
+                    'game_session_active': manager.ada_sesi_aktif(),
+                }
+            hasil_stop = [manager.hentikan_sesi(chat_id=c) for c in dm_cids]
+            return {
+                'ok': True,
+                'stopped': sum(int(h.get('stopped') or 0) for h in hasil_stop),
+                'teks': '\n\n'.join(h['teks'] for h in hasil_stop if h.get('teks')),
+                'active_groups': manager.grup_aktif(),
+                'game_session_active': manager.ada_sesi_aktif(),
+            }
         return manager.hentikan_sesi(chat_id=chat_id if is_group else '')
 
     # Helper menjalankan saran Blackjack manual
@@ -4721,15 +4954,34 @@ def jalankan_perintah_game_lokal(
         opsi = _parse_opsi_autoplay(arg_play, game_hint=g_hint)
         frenzy_flag = True if jenis in ('frenzy', 'rlfrenzy') else opsi['frenzy']
         try:
-            q_grup = opsi['grup'] or (opsi['grup_kandidat'] if not is_group else '')
-            target_cid, target_name = _pilih_cid(q_grup, wajib_live=True)
+            if opsi['dm'] or opsi['dm_target']:
+                pref_glob = db.baca_pref_game(_KUNCI_PREF_DM_GLOBAL) if hasattr(db, 'baca_pref_game') else {}
+                raw_dm = opsi['dm_target'] or str(pref_glob.get('dm_target') or '').strip()
+                if not raw_dm:
+                    raise ValueError(
+                        'Belum ada nomor DM bot game (Sunday) tersimpan.\n'
+                        'Simpan sekali via `/gm dm 0812xxxxxxxx` atau langsung tulis `/gm bj dm 0812xxxxxxxx +10rb -4rb bold`.'
+                    )
+                target_cid = _normalisasi_jid_dm(raw_dm)
+                if not target_cid:
+                    raise ValueError(
+                        f'Nomor/JID DM "{raw_dm}" tidak valid. Gunakan format `0812xxxxxxxx`, `62812xxxxxxxx`, atau `xxx@lid`.'
+                    )
+                if opsi['dm_target']:
+                    pref_glob['dm_target'] = target_cid
+                    if hasattr(db, 'simpan_pref_game'):
+                        db.simpan_pref_game(_KUNCI_PREF_DM_GLOBAL, pref_glob)
+                target_name = f'DM {target_cid.split("@")[0]}'
+            else:
+                q_grup = opsi['grup'] or (opsi['grup_kandidat'] if not is_group else '')
+                target_cid, target_name = _pilih_cid(q_grup, wajib_live=True)
             sumber_cid = ''
             if opsi['sumber']:
                 s_cid, _ = db.resolusi_chat_id(opsi['sumber'])
                 if s_cid:
                     sumber_cid = s_cid
 
-            return manager.mulai_sesi(
+            hasil_mulai = manager.mulai_sesi(
                 target_cid,
                 game=jenis,
                 chat_name=target_name,
@@ -4769,6 +5021,12 @@ def jalankan_perintah_game_lokal(
                 bot_phone=bot_phone,
                 bot_lid=bot_lid,
             )
+            if _is_dm_jid(target_cid) and jenis in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'togel', 'tebak', 'tebakangka', 'tg', 'angka'):
+                hasil_mulai['teks'] += (
+                    '\n\n_⚠️ Catatan DM: di Sunday, `/spin` roulette & `/undi` togel biasanya khusus grup — '
+                    'yang paling lancar di DM adalah `/gm bj dm` dan `/gm mines dm`._'
+                )
+            return hasil_mulai
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 
