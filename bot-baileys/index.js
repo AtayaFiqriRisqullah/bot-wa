@@ -258,11 +258,16 @@ function catatPesanBotTerkirim(sentMsg) {
     pesanBotTerkirim.add(id);
 }
 
+let botLidTerekam = '';
+
 function identitasBot(sock) {
-    const idRaw = sock?.user?.id || '';
-    const lidRaw = sock?.user?.lid || '';
+    const idRaw = sock?.user?.id || sock?.authState?.creds?.me?.id || '';
+    const lidRaw = sock?.user?.lid || sock?.authState?.creds?.me?.lid || botLidTerekam || '';
     const phoneDigits = normalisasiNomor(idRaw);
-    const lidBase = lidRaw ? lidRaw.split('@')[0].split(':')[0] : '';
+    const lidBase = lidRaw ? String(lidRaw).split('@')[0].split(':')[0] : '';
+    if (lidBase && !botLidTerekam) {
+        botLidTerekam = `${lidBase}@lid`;
+    }
     return { idRaw, lidRaw, phoneDigits, lidBase };
 }
 
@@ -398,6 +403,7 @@ function ambilInfoPesan(isiPesan) {
     const teks = ambilTeksDariIsi(isiPesan);
     const contextInfo =
         isiPesan?.extendedTextMessage?.contextInfo ||
+        isiPesan?.stickerMessage?.contextInfo ||
         isiPesan?.imageMessage?.contextInfo ||
         isiPesan?.documentMessage?.contextInfo ||
         isiPesan?.audioMessage?.contextInfo ||
@@ -424,11 +430,21 @@ async function muatInfoGrup(sock, groupJid, paksa = false) {
         const subject = String(meta?.subject || '').trim();
         const participants = [];
         let ownerLidBerubah = false;
+        const botPhoneOwn = identitasBot(sock).phoneDigits;
 
         for (const p of meta?.participants || []) {
             const jid = String(p?.id || '');
             const lidField = String(p?.lid || '');
             const phone = normalisasiNomor(p?.phoneNumber || (jid.endsWith('@s.whatsapp.net') ? jid : ''));
+            if (phone && botPhoneOwn && phone === botPhoneOwn && !botLidTerekam) {
+                for (const kandBotLid of [jid, lidField]) {
+                    const lnBot = normalisasiLid(kandBotLid);
+                    if (lnBot) {
+                        botLidTerekam = lnBot;
+                        break;
+                    }
+                }
+            }
             if (phone && WHITELIST.nomorSet.has(phone)) {
                 for (const kandLid of [jid, lidField]) {
                     const ln = normalisasiLid(kandLid);
@@ -634,7 +650,7 @@ async function eksekusiPollGame(sock) {
                 const opsi = act.reply_msg_key ? { quoted: { key: act.reply_msg_key } } : {};
                 const sent = await sock.sendMessage(act.chat_id, { text: act.text }, opsi);
                 catatPesanBotTerkirim(sent);
-                postApiJson('/game/sent', {
+                await postApiJson('/game/sent', {
                     chat_id: act.chat_id,
                     wa_msg_id: sent?.key?.id || `auto_${Date.now()}`,
                     text: act.text,
@@ -951,7 +967,7 @@ async function connectToWhatsApp() {
                 );
                 const senderName = msg.pushName || '';
 
-                // 1. Rekam seluruh chat grup secara senyap ke SQLite (termasuk output bot game teman)
+                // 1. Rekam seluruh chat grup secara senyap ke SQLite (termasuk output bot game teman & monitor pengumuman bounty)
                 if (isGroup && teks) {
                     const chatName = ambilNamaGrupCache(sock, from);
                     postApiJson('/game/record', {
@@ -962,16 +978,30 @@ async function connectToWhatsApp() {
                         phone: senderPhone,
                         text: teks,
                         chat_name: chatName,
-                        ts: konversiTimestampKeWibIso(msg.messageTimestamp)
-                    }, 10000).catch((err) => {
-                        console.warn('[Arsip Record]', err.message);
-                    });
+                        ts: konversiTimestampKeWibIso(msg.messageTimestamp),
+                        mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
+                        bot_phone: botIds.phoneDigits,
+                        bot_lid: botIds.lidBase
+                    }, 10000)
+                        .then(async (resRec) => {
+                            if (resRec?.owner_dm) {
+                                await kirimLaporanGameOwner(sock, resRec.owner_dm);
+                                sinkronGrupGameAktif(sock, resRec?.active_groups, Boolean(resRec?.game_session_active));
+                            }
+                        })
+                        .catch((err) => {
+                            console.warn('[Arsip Record]', err.message);
+                        });
                 }
 
-                // Jika grup ATAU DM bot game ini sedang dalam sesi Auto-Play aktif, teruskan event (termasuk stiker Mines) ke mesin keputusan
+                // Jika grup ATAU DM bot game ini sedang dalam sesi Auto-Play aktif, teruskan event (termasuk stiker Mines/Tower) ke mesin keputusan
                 const teksEventGame = teks || (isiPesan.stickerMessage ? '[STICKER]' : '');
                 const dalamSesiGame = Boolean(teksEventGame && apakahSesiGameAktif(msg));
                 if (dalamSesiGame) {
+                    if (isGroup && !botIds.lidBase) {
+                        await muatInfoGrup(sock, from, !cacheMetadataGrup.has(from));
+                    }
+                    const botIdsEvt = identitasBot(sock);
                     postApiJson('/game/event', {
                         chat_id: from,
                         msg_id: msg.key.id || '',
@@ -980,9 +1010,10 @@ async function connectToWhatsApp() {
                         sender_phone: senderPhone,
                         text: teksEventGame,
                         quoted_stanza_id: contextInfo?.stanzaId || '',
+                        quoted_participant: contextInfo?.participant || '',
                         mentioned_jids: Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [],
-                        bot_phone: botIds.phoneDigits,
-                        bot_lid: botIds.lidBase,
+                        bot_phone: botIdsEvt.phoneDigits,
+                        bot_lid: botIdsEvt.lidBase,
                         remote_jid_alt: msg.key?.remoteJidAlt || '',
                         msg_key: msg.key || null
                     }, 15000)

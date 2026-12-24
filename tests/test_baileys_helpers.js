@@ -218,4 +218,21 @@ assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '33445566:5@lid' } },
 assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '628999888777@s.whatsapp.net' } }, setSesi), false);
 assert.strictEqual(apakahSesiGameAktif({ key: { remoteJid: '11223344@lid' } }, setSesi), false);
 
+// 10. Ekstraksi contextInfo dari stickerMessage (anti-baca stiker pemain lain di grup!) & fallback LID creds.me
+const infoStiker = ambilInfoPesan({
+    stickerMessage: {
+        mimetype: 'image/webp',
+        contextInfo: {
+            stanzaId: 'MSG_TOWER_AKIRA_1',
+            participant: '44556677@lid'
+        }
+    }
+});
+assert.strictEqual(infoStiker.teks, '');
+assert.strictEqual(infoStiker.contextInfo.stanzaId, 'MSG_TOWER_AKIRA_1');
+assert.strictEqual(infoStiker.contextInfo.participant, '44556677@lid');
+
+const sockCredsOnly = { user: { id: '628777888999:14@s.whatsapp.net' }, authState: { creds: { me: { lid: '99887766:1@lid' } } } };
+assert.strictEqual(identitasBot(sockCredsOnly).lidBase, '99887766');
+
 console.log('ALL BAILEYS HELPER TESTS PASSED');

@@ -76,6 +76,9 @@ class GameRecordBody(BaseModel):
     text: str = ''
     chat_name: str = ''
     ts: str = ''
+    mentioned_jids: list[str] = []
+    bot_phone: str = ''
+    bot_lid: str = ''
 
 
 class GameRecordBatchBody(BaseModel):
@@ -115,6 +118,7 @@ class GameEventBody(BaseModel):
     sender_phone: str = ''
     text: str = ''
     quoted_stanza_id: str = ''
+    quoted_participant: str = ''
     mentioned_jids: list[str] = []
     bot_phone: str = ''
     bot_lid: str = ''
@@ -173,7 +177,7 @@ def pengingat():
 
 @app.post('/game/record')
 def game_record(body: GameRecordBody):
-    db, _ = get_game_engine()
+    db, mgr = get_game_engine()
     if body.chat_id and body.text:
         db.rekam_pesan(
             body.chat_id,
@@ -185,6 +189,20 @@ def game_record(body: GameRecordBody):
             chat_name=body.chat_name,
             ts=body.ts,
         )
+        if mgr.ada_bounty_aktif():
+            notif = mgr.cek_pengumuman_bounty_eksternal(
+                chat_id=body.chat_id,
+                chat_name=body.chat_name,
+                sender_jid=body.sender_jid,
+                sender_name=body.sender_name,
+                sender_phone=body.phone,
+                text=body.text,
+                mentioned_jids=body.mentioned_jids,
+                bot_phone=body.bot_phone,
+                bot_lid=body.bot_lid,
+            )
+            if notif:
+                return {'ok': True, **notif}
     return {'ok': True}
 
 
@@ -316,6 +334,7 @@ def game_event(body: GameEventBody):
         sender_phone=body.sender_phone,
         text=body.text,
         quoted_stanza_id=body.quoted_stanza_id,
+        quoted_participant=body.quoted_participant,
         mentioned_jids=body.mentioned_jids,
         bot_phone=body.bot_phone,
         bot_lid=body.bot_lid,

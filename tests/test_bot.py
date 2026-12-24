@@ -4031,6 +4031,278 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(mgr._sesi[sunday_dm]['min_bet'], 10)
             mgr.hentikan_sesi(sunday_dm)
 
+    def test_tag_id_grup_ketat_cashout_x1_dan_monitor_bounty_grup(self):
+        """Uji filter tag ID grup ketat (anti-baca game Mei/orang lain), format Sunday Lantai 1: pilih kotak, Cashout x1, & monitor aktif BOUNTY #ID SELESAI."""
+        import api_lokal
+        from game_engine import arsip_db
+        from game_engine.game_agent import (
+            GameAutoManager,
+            parse_event_tower,
+            parse_pengumuman_bounty_selesai,
+        )
+
+        # 1. Uji parser format asli Sunday (Screenshot 1 & Screenshot 3)
+        teks_dt_start_akira = (
+            '★ 🃏 *J O K E R* 🎩 ★\n\n'
+            '@Akira\n'
+            '🐉 *Dragon Tower* Master, 1 telur dari 4 kotak tiap lantai • taruhan *10*\n'
+            'Lantai 1: pilih kotak 1-4, x3.84\n\n'
+            '/naik <kotak> • /naik acak • /cashout'
+        )
+        ev_p_start = parse_event_tower(teks_dt_start_akira, state='IN_TOWER_ROUND')
+        self.assertEqual(ev_p_start['tipe'], 'aktif')
+        self.assertEqual(ev_p_start['floor'], 0)
+
+        ev_p_l4 = parse_event_tower(
+            '@Akira\n🐉 *Dragon Tower* Master\nLantai 4: pilih kotak 1-4, x245.76\n/naik <kotak> • /cashout',
+            state='IN_TOWER_ROUND',
+        )
+        self.assertEqual(ev_p_l4['tipe'], 'aktif')
+        self.assertEqual(ev_p_l4['floor'], 3)
+
+        ev_p_x1 = parse_event_tower(
+            '💰 *Cashout x1*, 0 lantai aman.\n@Akira: +0 kredit • Saldo: *57.453*',
+            state='WAITING_TOWER_CASHOUT',
+        )
+        self.assertEqual(ev_p_x1['tipe'], 'batal_x1')
+
+        teks_bounty_upal_30 = (
+            '🌿 📗 *A L H A I T H A M* 📗 🌿\n\n'
+            '💰 *Cashout x8*, 1 kotak aman.\n'
+            '@upal (CS UGM): +70 kredit  •  Saldo: *36.990*\n'
+            '🎯 *BOUNTY #30 SELESAI!* Yang pertama berhasil, hadiahnya *+25.000*. Bountynya hangus.\n\n'
+            '_The result was obvious. The rest was procedure._'
+        )
+        pb30 = parse_pengumuman_bounty_selesai(teks_bounty_upal_30)
+        self.assertIsNotNone(pb30)
+        self.assertEqual(pb30['bounty_ids'], [30])
+        self.assertEqual(pb30['hadiah'], 25000)
+        self.assertIn('upal', pb30['pemenang'].lower())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = arsip_db.MemoriDB(os.path.join(tmpdir, 'tag_bounty.db'))
+            mgr = GameAutoManager(db)
+            cid = '120363414576574128@g.us'
+            sunday_dm = '6282100001111@s.whatsapp.net'
+            bot_phone = '628999000111'
+            bot_lid = '111222333'
+            mei_lid = '555666777@lid'
+            upal_lid = '888999000@lid'
+            bounty_34 = {
+                'id': 34,
+                'game_raw': 'Dragon Tower',
+                'game': 'tower',
+                'tower_level': 'master',
+                'tower_target_naik': 3,
+                'min_bet': 10,
+                'hadiah': 77000,
+                'supported': True,
+            }
+            t0 = 12000.0
+
+            # 2. Mulai Auto-Hunt Bounty #34 di grup (master, 3 lantai, bet 10)
+            r_start = mgr.mulai_bounty(
+                cid,
+                bounty_34,
+                chat_name='olduj',
+                opsi={'modal': 57453, 'bot': 'Sunday'},
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0,
+            )
+            self.assertTrue(r_start['ok'])
+            p_t1 = mgr.poll_aksi(sekarang_mono=t0 + 2.0)
+            self.assertEqual(p_t1['actions'][0]['text'], '/tower 10 master')
+            mgr.catat_command_terkirim(cid, 'MSG_TOWER_AKIRA_1')
+
+            # 2a. Pesan & stiker milik pemain lain (@Mei) serta pesan/stiker tanpa tag di grup WAJIB DITOLAK!
+            ev_mei_txt = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_mei_1',
+                sender_name='Sunday',
+                text=teks_dt_start_akira.replace('@Akira', '@Mei (CS UGM)'),
+                mentioned_jids=[mei_lid],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 2.5,
+            )
+            self.assertFalse(ev_mei_txt['handled'])
+
+            ev_mei_stk = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_mei_stk',
+                sender_name='Sunday',
+                text='[STICKER]',
+                quoted_stanza_id='MSG_TOWER_MEI_99',
+                quoted_participant=mei_lid,
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 2.6,
+            )
+            self.assertFalse(ev_mei_stk['handled'])
+
+            ev_untagged_stk = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_rand_stk',
+                sender_name='Sunday',
+                text='[STICKER]',
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 2.7,
+            )
+            self.assertFalse(ev_untagged_stk['handled'])
+
+            # 2b. Pesan yang me-mention ID bot kita (@Akira) -> DITERIMA & langsung antre `/naik` 3 angka!
+            ev_akira_start = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_akira_1',
+                sender_name='Sunday',
+                text=teks_dt_start_akira,
+                mentioned_jids=[f'{bot_lid}@lid'],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 3.0,
+            )
+            self.assertTrue(ev_akira_start['handled'])
+            self.assertTrue(ev_akira_start['decision'].startswith('/naik '))
+            self.assertEqual(len(ev_akira_start['decision'].split()), 4)
+
+            # Kirim `/naik` & catat ID pesannya
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 4.0
+            p_n1 = mgr.poll_aksi(sekarang_mono=t0 + 4.5)
+            self.assertTrue(p_n1['actions'][0]['text'].startswith('/naik '))
+            mgr.catat_command_terkirim(cid, 'MSG_NAIK_AKIRA_1')
+
+            # 2c. Stiker susulan dari `/tower` (me-quote MSG_TOWER_AKIRA_1, BUKAN MSG_NAIK_AKIRA_1!) -> DIABAIKAN (jangan /cashout!)
+            ev_stale_stk = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_akira_stk_old',
+                sender_name='Sunday',
+                text='[STICKER]',
+                quoted_stanza_id='MSG_TOWER_AKIRA_1',
+                quoted_participant=f'{bot_lid}@lid',
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 6.0,
+            )
+            self.assertTrue(ev_stale_stk['handled'])
+            self.assertIsNone(mgr._sesi[cid]['pending_action'])
+
+            # Teks start susulan `Lantai 1: pilih kotak` -> floor=0 -> DIABAIKAN (jangan /cashout!)
+            ev_stale_txt = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_akira_start_late',
+                sender_name='Sunday',
+                text=teks_dt_start_akira,
+                mentioned_jids=[f'{bot_lid}@lid'],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 6.2,
+            )
+            self.assertTrue(ev_stale_txt['handled'])
+            self.assertIsNone(mgr._sesi[cid]['pending_action'])
+
+            # 2d. Cashout x1 (0 lantai aman, +0) -> BUKAN menang & BUKAN bounty selesai! Langsung ulang ronde!
+            mgr._sesi[cid]['state'] = 'WAITING_TOWER_CASHOUT'
+            ev_x1 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_x1',
+                sender_name='Sunday',
+                text='💰 *Cashout x1*, 0 lantai aman.\n@Akira: +0 kredit • Saldo: *57.453*',
+                mentioned_jids=[f'{bot_lid}@lid'],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 10.0,
+            )
+            self.assertTrue(ev_x1['handled'])
+            self.assertTrue(ev_x1['game_session_active'])
+            self.assertEqual(mgr._sesi[cid]['menang'], 0)
+            self.assertEqual(mgr._sesi[cid]['pending_action']['text'], '/tower 10 master')
+
+            # 2e. Cashout biasa TANPA tulisan `BOUNTY #34 SELESAI` -> TIDAK boleh menganggap bounty selesai!
+            mgr._sesi[cid]['state'] = 'WAITING_TOWER_CASHOUT'
+            mgr._sesi[cid]['pending_action'] = None
+            ev_plain_co = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_plain_co',
+                sender_name='Sunday',
+                text='💰 *Cashout x61.44*, 3 lantai aman.\n@Akira: +604 kredit • Saldo: *58.057*',
+                mentioned_jids=[f'{bot_lid}@lid'],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 15.0,
+            )
+            self.assertTrue(ev_plain_co['handled'])
+            self.assertTrue(ev_plain_co['game_session_active'])
+            self.assertEqual(mgr._sesi[cid]['menang'], 1)
+            self.assertEqual(mgr._sesi[cid]['pending_action']['text'], '/tower 10 master')
+
+            # 3. Monitor aktif tulisan BOUNTY SELESAI di grup:
+            # 3a. @upal menyelesaikan BOUNTY #30 (bukan #34) -> DIABAIKAN, sesi #34 tetap jalan!
+            ev_b30 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_b30',
+                sender_name='Sunday',
+                text=teks_bounty_upal_30,
+                mentioned_jids=[upal_lid],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 16.0,
+            )
+            self.assertTrue(ev_b30['game_session_active'])
+
+            # 3b. @upal menyelesaikan BOUNTY #34 di grup (walau sesi kita lagi QUEUED_BET!) -> LANGSUNG BERHENTI!
+            teks_bounty_upal_34 = teks_bounty_upal_30.replace('#30', '#34').replace('+25.000', '+77.000')
+            ev_b34_other = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='sun_b34_other',
+                sender_name='Sunday',
+                text=teks_bounty_upal_34,
+                mentioned_jids=[upal_lid],
+                bot_phone=bot_phone,
+                bot_lid=bot_lid,
+                sekarang_mono=t0 + 17.0,
+            )
+            self.assertTrue(ev_b34_other['handled'])
+            self.assertFalse(ev_b34_other['game_session_active'])
+            self.assertIn('sudah diselesaikan pemain lain', ev_b34_other['owner_dm'])
+            self.assertIn('BOUNTY #34', ev_b34_other['owner_dm'])
+
+            # 4. Monitor lintas-chat via `/game/record`: saat Auto-Hunt #34 berjalan di DM Sunday, grup `olduj` mengumumkan BOUNTY #34 SELESAI!
+            old_db, old_mgr = api_lokal._game_db, api_lokal._game_mgr
+            try:
+                api_lokal.set_game_engine(db, mgr)
+                r_dm_34 = mgr.mulai_bounty(
+                    sunday_dm,
+                    bounty_34,
+                    chat_name='DM Sunday',
+                    opsi={'modal': 50000},
+                    bot_phone=bot_phone,
+                    bot_lid=bot_lid,
+                    sekarang_mono=t0 + 30.0,
+                )
+                self.assertTrue(r_dm_34['ok'])
+                self.assertTrue(mgr.ada_bounty_aktif())
+                res_rec = api_lokal.game_record(
+                    api_lokal.GameRecordBody(
+                        chat_id=cid,
+                        msg_id='grp_b34_done',
+                        sender_jid='sunday@s.whatsapp.net',
+                        sender_name='Sunday',
+                        text=teks_bounty_upal_34,
+                        chat_name='olduj',
+                        mentioned_jids=[upal_lid],
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                    )
+                )
+                self.assertFalse(mgr.ada_bounty_aktif())
+                self.assertIn('owner_dm', res_rec)
+                self.assertIn('BOUNTY #34', res_rec['owner_dm'])
+                self.assertIn('sudah diselesaikan di grup', res_rec['owner_dm'])
+            finally:
+                api_lokal.set_game_engine(old_db, old_mgr)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
