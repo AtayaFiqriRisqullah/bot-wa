@@ -1351,6 +1351,225 @@ def parse_event_mines(teks, *, state='', custom_re_saldo=None):
 
 
 # ---------------------------------------------------------------------------
+# 1c. Dragon Tower (9 Lantai, `/tower <bet> [level]` -> `/naik n1 n2 ...` -> `/cashout`)
+# ---------------------------------------------------------------------------
+_TOWER_LEVELS = {
+    'easy': {'safe': 3, 'boxes': 4, 'label': 'easy'},
+    'medium': {'safe': 2, 'boxes': 3, 'label': 'medium'},
+    'hard': {'safe': 1, 'boxes': 2, 'label': 'hard'},
+    'expert': {'safe': 1, 'boxes': 3, 'label': 'expert'},
+    'master': {'safe': 1, 'boxes': 4, 'label': 'master'},
+}
+_TOWER_ALIAS_LEVEL = {
+    'easy': 'easy',
+    'biasa': 'easy',
+    'ez': 'easy',
+    'mudah': 'easy',
+    'gampang': 'easy',
+    'medium': 'medium',
+    'med': 'medium',
+    'sedang': 'medium',
+    'normal': 'medium',
+    'hard': 'hard',
+    'sulit': 'hard',
+    'expert': 'expert',
+    'exp': 'expert',
+    'susah': 'expert',
+    'pro': 'expert',
+    'master': 'master',
+    'mst': 'master',
+    'dewa': 'master',
+    'gila': 'master',
+}
+_POLA_TOWER_INVALID = re.compile(
+    r'(?:kotak\s+(?:tidak\s+valid|harus\s+1)|pilihan\s+(?:tidak\s+valid|salah)|nomor\s+(?:tidak\s+valid|harus\s+1)|invalid\s+(?:box|tile|floor))',
+    re.IGNORECASE,
+)
+_POLA_TOWER_PROMPT_NAIK = re.compile(
+    r'(?:[/.!#]naik\b|\bketik\s+[/.!#]?naik\b|\bpilih\s+(?:kotak|telur)\b)',
+    re.IGNORECASE,
+)
+_POLA_TOWER_KALAH = re.compile(
+    r'(?:\b(?:tengkorak|skull|hangus|terjatuh|jatuh|gagal|tewas|mati|kalah|busted|bust|lost|lose|game\s+over)\b'
+    r'|\bx0(?:\.0+)?\b|💀|❌|💥|💸)',
+    re.IGNORECASE,
+)
+_POLA_TOWER_MENANG = re.compile(
+    r'(?:\bcash\s*out\b[^\n]{0,30}\b(?:berhasil|sukses|menang|selesai|diambil|ditarik|cair)\b'
+    r'|\b(?:berhasil|sukses)\s+cash\s*out\b'
+    r'|\b(?:puncak|menara\s+(?:selesai|tamat|ditaklukkan))\b'
+    r'|(?:✅|🎉|🏆)\s*[*_]{0,2}(?:cash\s*out|menang|berhasil|puncak|tower\s+selesai|naik)'
+    r'|\btower\s*✅|\bmenang\b)',
+    re.IGNORECASE,
+)
+
+
+def normalisasi_level_tower(level):
+    """Normalisasi alias level Dragon Tower Sunday (`easy`/`medium`/`hard`/`expert`/`master`)."""
+    raw = str(level or 'easy').strip().lower()
+    return _TOWER_ALIAS_LEVEL.get(raw, 'easy')
+
+
+def info_level_tower(level):
+    """Kembalikan konfigurasi {safe, boxes, label} untuk level Dragon Tower Sunday."""
+    return dict(_TOWER_LEVELS[normalisasi_level_tower(level)])
+
+
+def estimasi_mult_tower(level='easy', naik=1):
+    """Hitung pengali teoritis Dragon Tower Sunday (9 lantai, house edge 4%, floor 2 desimal)."""
+    info = info_level_tower(level)
+    k = max(1, min(9, int(naik or 1)))
+    p = (float(info['safe']) / float(info['boxes'])) ** k
+    if p <= 0:
+        return 1.0
+    return max(1.0, math.floor((0.96 / p) * 100.0) / 100.0)
+
+
+def hitung_bet_tower(
+    saldo,
+    min_bet,
+    max_bet,
+    *,
+    level='easy',
+    target_naik=2,
+    modal_awal=None,
+    win_streak=0,
+    lose_streak=0,
+    take_profit=None,
+    stop_loss=None,
+    mode_bet='paroli',
+    bet_pct=5.0,
+):
+    """Hitung nominal taruhan `/tower <bet> [level]` sesuai strategi pilihan (paroli, bold, pct, atau flat)."""
+    mult_est = estimasi_mult_tower(level=level, naik=target_naik)
+    profit_m = max(0.05, mult_est - 1.0)
+    faktor_m = max(1.05, min(2.0, mult_est))
+    if mult_est <= 1.35:
+        siklus_m = 6
+    elif mult_est <= 1.65:
+        siklus_m = 5
+    elif mult_est <= 2.2:
+        siklus_m = 4
+    else:
+        siklus_m = 3
+
+    mn_i = max(1, int(min_bet or 1))
+    if mn_i >= 1000:
+        kel = 50
+    elif mn_i >= 50:
+        kel = 10
+    else:
+        kel = 0
+
+    return hitung_bet_adaptif(
+        saldo,
+        min_bet,
+        max_bet,
+        modal_awal=modal_awal,
+        win_streak=win_streak,
+        lose_streak=lose_streak,
+        take_profit=take_profit,
+        stop_loss=stop_loss,
+        sisakan_double=False,
+        genapkan=False,
+        profit_mult=profit_m,
+        kelipatan_bulat=kel,
+        faktor_streak=faktor_m,
+        siklus_streak=siklus_m,
+        mode_bet=mode_bet,
+        bet_pct=bet_pct,
+    )
+
+
+def parse_event_tower(teks, *, state='', custom_re_saldo=None):
+    """Parse pesan live bot teman untuk Dragon Tower -> dict(tipe: stiker|invalid|kalah|menang|aktif)."""
+    raw = str(teks or '').strip()
+    if not raw:
+        return None
+    if raw == '[STICKER]':
+        return {'tipe': 'stiker'}
+    s = _bersihkan_format_wa(raw).strip()
+    if not s:
+        return None
+    if _POLA_COMMAND_SINGKAT.match(s) and '\n' not in s and len(s) < 80:
+        return None
+
+    if _POLA_TOWER_INVALID.search(s):
+        return {'tipe': 'invalid'}
+
+    saldo = _ekstrak_saldo_dari_teks(raw, custom_re=custom_re_saldo)
+    mult = None
+    m_mul = _POLA_MULT_MINES.search(s)
+    if m_mul:
+        tok_m = (m_mul.group(1) or m_mul.group(2) or '').replace(',', '.')
+        try:
+            mult = float(tok_m)
+        except ValueError:
+            mult = None
+
+    ada_prompt_naik = bool(_POLA_TOWER_PROMPT_NAIK.search(s))
+    delta_kalah = ekstrak_delta_koin(raw, outcome='kalah')
+    delta_menang = ekstrak_delta_koin(raw, outcome='menang')
+
+    # 1. Cek kena tengkorak / kalah (prioritas tertinggi saat bukan pesan prompt lanjut /naik)
+    if not ada_prompt_naik and state != 'WAITING_TOWER_START':
+        is_loss = bool(_POLA_TOWER_KALAH.search(s))
+        if not is_loss and delta_kalah is not None and delta_kalah < 0 and (
+            saldo is not None or re.search(r'\b(?:tower|menara|dragon|lantai|tengkorak|telur|kredit|koin)\b', s, re.IGNORECASE)
+        ):
+            is_loss = True
+        if is_loss:
+            return {
+                'tipe': 'kalah',
+                'saldo': saldo,
+                'delta': delta_kalah if (delta_kalah is not None and delta_kalah < 0) else None,
+                'mult': 0.0,
+            }
+
+    # 2. Cek cashout berhasil / sampai puncak (menang)
+    if state == 'WAITING_TOWER_CASHOUT' and not ada_prompt_naik:
+        if (
+            _POLA_TOWER_MENANG.search(s)
+            or saldo is not None
+            or (delta_menang is not None and delta_menang > 0)
+            or re.search(r'\b(?:cash\s*out|ambil|berhasil|sukses|puncak|kredit|koin)\b|✅|🎉|🏆', s, re.IGNORECASE)
+        ):
+            return {
+                'tipe': 'menang',
+                'saldo': saldo,
+                'delta': delta_menang if (delta_menang is not None and delta_menang > 0) else None,
+                'mult': mult,
+            }
+
+    if not ada_prompt_naik and (
+        _POLA_TOWER_MENANG.search(s)
+        or (state == 'IN_TOWER_ROUND' and saldo is not None and delta_menang is not None and delta_menang > 0)
+    ):
+        return {
+            'tipe': 'menang',
+            'saldo': saldo,
+            'delta': delta_menang if (delta_menang is not None and delta_menang > 0) else None,
+            'mult': mult,
+        }
+
+    # 3. Cek menara aktif / lantai aman
+    if ada_prompt_naik or (
+        state in ('WAITING_TOWER_START', 'IN_TOWER_ROUND', 'QUEUED_TOWER_ACTION')
+        and (
+            mult is not None
+            or re.search(
+                r'(?:\b(?:tower|menara|dragon|lantai|telur|egg|kotak|aman|naik|cash\s*out|level|easy|medium|hard|expert|master)\b|🥚|🐉|🗼|🪜|✨)',
+                s,
+                re.IGNORECASE,
+            )
+        )
+    ):
+        return {'tipe': 'aktif', 'mult': mult, 'saldo': saldo}
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # 2. Roulette Adaptive EV + Bayesian + Markov Engine (Pure Python stdlib)
 # ---------------------------------------------------------------------------
 def _cocok_pilihan_roulette(choice, angka_str, warna):
@@ -1807,6 +2026,11 @@ class GameAutoManager:
         elif s['game'] == 'mines':
             m_est = estimasi_mult_mines(bom=s.get('mines_bom', 3), buka=s.get('mines_target_buka', 3))
             game_lbl += f' ({s.get("mines_bom", 3)} bom • buka {s.get("mines_target_buka", 3)} sekaligus -> cashout ~x{m_est:.2f})'
+        elif s['game'] == 'tower':
+            lvl_t = normalisasi_level_tower(s.get('tower_level', 'easy'))
+            naik_t = max(1, min(9, int(s.get('tower_target_naik') or 2)))
+            m_est = estimasi_mult_tower(level=lvl_t, naik=naik_t)
+            game_lbl = f'DRAGON TOWER ({lvl_t} • naik {naik_t} lantai acak -> cashout ~x{m_est:.2f})'
         label_tujuan = 'Tujuan DM' if s.get('is_dm') else 'Grup'
         baris = [
             f'🎮 *{judul}*',
@@ -1919,6 +2143,8 @@ class GameAutoManager:
         kunci_untung=None,
         mines_bom=None,
         mines_target_buka=None,
+        tower_level='',
+        tower_target_naik=None,
         bot_sender='',
         reply_to_bot=None,
         delay_min=None,
@@ -1938,6 +2164,8 @@ class GameAutoManager:
         cmd_undi='',
         cmd_mines='',
         cmd_buka='',
+        cmd_tower='',
+        cmd_naik='',
         cmd_cashout='',
         cmd_saldo='',
         togel_mode='',
@@ -1970,8 +2198,10 @@ class GameAutoManager:
             g = 'togel'
         elif g in ('mine', 'mines', 'ranjau', 'bom'):
             g = 'mines'
-        if g not in ('roulette', 'blackjack', 'togel', 'mines'):
-            raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), `mines`, atau `togel` (`tebak`).')
+        elif g in ('dt', 'tower', 'dragontower', 'dragon_tower', 'menara'):
+            g = 'tower'
+        if g not in ('roulette', 'blackjack', 'togel', 'mines', 'tower'):
+            raise ValueError('Game harus `roulette` (`rl` / `frenzy`), `blackjack` (`bj`), `mines`, `tower` (`dt`), atau `togel` (`tebak`).')
 
         # Auto-muat profil grup/DM tersimpan & intel cepat dari arsip SQLite (0 ms, tanpa AI)
         pref = {}
@@ -2014,12 +2244,16 @@ class GameAutoManager:
         cmd_undi_eff = str(cmd_undi or '').strip() or str(pref.get('cmd_undi') or '').strip() or pref_info.get('cmd_undi') or 'undi'
         cmd_mines_eff = str(cmd_mines or '').strip() or str(pref.get('cmd_mines') or '').strip() or 'mines'
         cmd_buka_eff = str(cmd_buka or '').strip() or str(pref.get('cmd_buka') or '').strip() or 'buka'
+        cmd_tower_eff = str(cmd_tower or '').strip() or str(pref.get('cmd_tower') or '').strip() or 'tower'
+        cmd_naik_eff = str(cmd_naik or '').strip() or str(pref.get('cmd_naik') or '').strip() or 'naik'
         cmd_cashout_eff = str(cmd_cashout or '').strip() or str(pref.get('cmd_cashout') or '').strip() or 'cashout'
         cmd_saldo_eff = str(cmd_saldo or '').strip() or str(pref.get('cmd_saldo') or '').strip() or pref_info.get('cmd_saldo') or ('saldo' if is_dm else '')
         togel_mode_eff = str(togel_mode or '').strip() or str(pref.get('togel_mode') or '').strip()
         togel_order_eff = str(togel_arg_order or '').strip() or str(pref.get('togel_arg_order') or '').strip()
         mines_bom_eff = max(1, min(24, int(mines_bom if mines_bom is not None else (pref.get('mines_bom') or 3))))
         mines_buka_eff = max(1, min(25 - mines_bom_eff, int(mines_target_buka if mines_target_buka is not None else (pref.get('mines_target_buka') or 3))))
+        tower_level_eff = normalisasi_level_tower(tower_level or pref.get('tower_level') or 'easy')
+        tower_naik_eff = max(1, min(9, int(tower_target_naik if tower_target_naik is not None else (pref.get('tower_target_naik') or 2))))
         reply_eff = bool(pref.get('reply_to_bot', False)) if reply_to_bot is None else bool(reply_to_bot)
         bias_eff = bool(pref.get('hanya_saat_bias', False)) if hanya_saat_bias is None else bool(hanya_saat_bias)
         frenzy_eff = (bool(pref.get('frenzy', False)) if frenzy is None else bool(frenzy)) if g in ('roulette', 'togel') else False
@@ -2123,6 +2357,8 @@ class GameAutoManager:
                 'cmd_undi': cmd_undi_eff,
                 'cmd_mines': cmd_mines_eff,
                 'cmd_buka': cmd_buka_eff,
+                'cmd_tower': cmd_tower_eff,
+                'cmd_naik': cmd_naik_eff,
                 'cmd_cashout': cmd_cashout_eff,
                 'cmd_saldo': cmd_saldo_eff,
                 'togel_mode': togel_mode_eff,
@@ -2136,6 +2372,12 @@ class GameAutoManager:
                 'mines_last_tile': None,
                 'mines_last_batch': [],
                 'mines_last_mult': 1.0,
+                'tower_level': tower_level_eff,
+                'tower_target_naik': tower_naik_eff,
+                'tower_plan': [],
+                'tower_steps': 0,
+                'tower_last_batch': [],
+                'tower_last_mult': 1.0,
                 'regex_roulette': _kompilasi_regex_opsional(pref.get('regex_roulette')),
                 'regex_bj': _kompilasi_regex_opsional(pref.get('regex_bj')),
                 'regex_togel': _kompilasi_regex_opsional(pref.get('regex_togel')),
@@ -2442,6 +2684,57 @@ class GameAutoManager:
             }
             return
 
+        if s['game'] == 'tower':
+            lvl_t = normalisasi_level_tower(s.get('tower_level', 'easy'))
+            info_t = info_level_tower(lvl_t)
+            naik_n = max(1, min(9, int(s.get('tower_target_naik') or 2)))
+            bet_t, alasan_t = hitung_bet_tower(
+                s['saldo'],
+                s['min_bet'],
+                mx_ronde,
+                level=lvl_t,
+                target_naik=naik_n,
+                modal_awal=s['modal_awal'],
+                win_streak=s.get('win_streak', 0),
+                lose_streak=s.get('lose_streak', 0),
+                take_profit=s['take_profit'],
+                stop_loss=s['stop_loss'],
+                mode_bet=s.get('bet_mode', 'paroli'),
+                bet_pct=s.get('bet_pct', 5.0),
+            )
+            if bet_t <= 0:
+                self._hentikan_internal(s, 'Saldo tidak cukup untuk memulai ronde Dragon Tower.', sekarang_mono)
+                return
+            cmd_tower = (
+                f'{s["prefix_cmd"]}{s["cmd_tower"]} {bet_t}'
+                if lvl_t == 'easy'
+                else f'{s["prefix_cmd"]}{s["cmd_tower"]} {bet_t} {lvl_t}'
+            )
+            rencana_naik = [random.randint(1, info_t['boxes']) for _ in range(naik_n)]
+            str_naik = ' '.join(str(x) for x in rencana_naik)
+            s['current_bet'] = int(bet_t)
+            s['current_choice'] = str_naik
+            s['last_action'] = 'tower'
+            s['hand_steps'] = 0
+            s['tower_plan'] = list(rencana_naik)
+            s['tower_steps'] = 0
+            s['tower_last_batch'] = []
+            s['tower_last_mult'] = 1.0
+            ekor_co = '' if naik_n >= 9 else f' -> {s["prefix_cmd"]}{s["cmd_cashout"]}'
+            s['last_decision_note'] = (
+                f'{cmd_tower} (plan {s["prefix_cmd"]}{s["cmd_naik"]} {str_naik}{ekor_co} | {alasan_t})'
+            )
+            s['state'] = 'QUEUED_BET'
+            s['pending_action'] = {
+                'chat_id': s['chat_id'],
+                'text': cmd_tower,
+                'reply_msg_key': None,
+                'execute_after': sekarang_mono + jeda,
+                'next_state': 'WAITING_TOWER_START',
+                'dry_run': s['mode'] == 'dry_run',
+            }
+            return
+
         # Game Blackjack: mulai ronde baru /bj <bet>
         profil = ekstrak_profil_blackjack_arsip(
             self.db,
@@ -2530,6 +2823,10 @@ class GameAutoManager:
                         s['mines_last_tile'] = pa['mines_next_tile']
                     if 'mines_next_batch' in pa:
                         s['mines_last_batch'] = list(pa['mines_next_batch'] or [])
+                    if pa.get('tower_step_on_send') is not None:
+                        s['tower_steps'] = int(pa['tower_step_on_send'])
+                    if 'tower_next_batch' in pa:
+                        s['tower_last_batch'] = list(pa['tower_next_batch'] or [])
                     aksi_kirim = {
                         'chat_id': pa['chat_id'],
                         'text': pa['text'],
@@ -2948,10 +3245,14 @@ class GameAutoManager:
                 'IN_MINES_ROUND',
                 'WAITING_MINES_CASHOUT',
                 'QUEUED_MINES_ACTION',
+                'WAITING_TOWER_START',
+                'IN_TOWER_ROUND',
+                'WAITING_TOWER_CASHOUT',
+                'QUEUED_TOWER_ACTION',
             ):
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
-            if str(text or '').strip() == '[STICKER]' and s['game'] != 'mines':
+            if str(text or '').strip() == '[STICKER]' and s['game'] not in ('mines', 'tower'):
                 return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
             if not self._sender_cocok_bot(
@@ -3891,6 +4192,252 @@ class GameAutoManager:
                         'game_session_active': self.ada_sesi_aktif(),
                     }
 
+            # 7. Proses balasan Dragon Tower (9 lantai: /tower <bet> [level] -> /naik n1 n2 ... acak -> /cashout)
+            if s['game'] == 'tower' and s['state'] in (
+                'WAITING_TOWER_START',
+                'IN_TOWER_ROUND',
+                'WAITING_TOWER_CASHOUT',
+                'QUEUED_TOWER_ACTION',
+            ):
+                pa_t = s.get('pending_action')
+                sedang_antre_stiker_t = bool(s['state'] == 'QUEUED_TOWER_ACTION' and pa_t and pa_t.get('from_sticker'))
+                state_parse_t = (
+                    pa_t.get('origin_state', 'IN_TOWER_ROUND')
+                    if (s['state'] == 'QUEUED_TOWER_ACTION' and pa_t)
+                    else s['state']
+                )
+                ev_t = parse_event_tower(text, state=state_parse_t, custom_re_saldo=s.get('regex_saldo'))
+                if s['state'] == 'QUEUED_TOWER_ACTION' and not sedang_antre_stiker_t:
+                    if ev_t is None or ev_t.get('tipe') not in ('kalah', 'menang'):
+                        return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+                if ev_t is None:
+                    if s['bot_sender'] and not sedang_antre_stiker_t:
+                        s['parse_errors'] += 1
+                        if s['parse_errors'] >= 3:
+                            rekap = self._hentikan_internal(
+                                s,
+                                '3x pesan bot teman untuk Dragon Tower tidak dikenali formatnya (fail-safe).',
+                                kini,
+                            )
+                            s['owner_dm_pending'] = ''
+                            return {
+                                'handled': True,
+                                'owner_dm': rekap,
+                                'active_groups': self.grup_aktif(),
+                                'game_session_active': self.ada_sesi_aktif(),
+                            }
+                    return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+                tipe_t = ev_t['tipe']
+                lvl_t = normalisasi_level_tower(s.get('tower_level', 'easy'))
+                boxes_t = info_level_tower(lvl_t)['boxes']
+                target_naik = max(1, min(9, int(s.get('tower_target_naik') or 2)))
+
+                def _ambil_batch_tower(jumlah):
+                    n_butuh = max(1, min(9, int(jumlah or 1)))
+                    plan_sisa = [int(x) for x in (s.get('tower_plan') or []) if 1 <= int(x) <= boxes_t]
+                    if len(plan_sisa) >= n_butuh:
+                        return plan_sisa[:n_butuh]
+                    return [random.randint(1, boxes_t) for _ in range(n_butuh)]
+
+                # 7a. Kena tengkorak (Kalah) -> segera batalkan antrean stiker bila ada
+                if tipe_t == 'kalah':
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    bet_eff = int(s['current_bet'])
+                    saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+                        s,
+                        text,
+                        outcome='kalah',
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                    )
+                    if saldo_teks is None:
+                        saldo_teks = ev_t.get('saldo')
+                    if delta_teks is None:
+                        delta_teks = ev_t.get('delta')
+                    delta_est = delta_teks if (delta_teks is not None and delta_teks < 0) else -bet_eff
+                    self._perbarui_saldo_ronde(
+                        s,
+                        saldo_teks,
+                        delta_est,
+                        delta_teks=delta_teks if (delta_teks is not None and delta_teks < 0) else None,
+                    )
+                    s['kalah'] += 1
+                    s['win_streak'] = 0
+                    s['lose_streak'] = int(s.get('lose_streak') or 0) + 1
+                    s['ronde_selesai'] += 1
+                    s['tower_plan'] = []
+                    s['tower_steps'] = 0
+                    s['tower_last_batch'] = []
+                    s['updated_at'] = kini
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+                    owner_dm = s['owner_dm_pending']
+                    s['owner_dm_pending'] = ''
+                    return {
+                        'handled': True,
+                        'owner_dm': owner_dm,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 7b. Cashout / sampai puncak (Menang)
+                if tipe_t == 'menang':
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    bet_eff = int(s['current_bet'])
+                    mult_eff = float(
+                        ev_t.get('mult')
+                        or (s.get('tower_last_mult') if float(s.get('tower_last_mult') or 1.0) > 1.0 else 0.0)
+                        or estimasi_mult_tower(
+                            level=lvl_t,
+                            naik=max(1, min(9, int(s.get('tower_steps') or target_naik))),
+                        )
+                    )
+                    saldo_teks, delta_teks = self._ekstrak_saldo_delta_personal(
+                        s,
+                        text,
+                        outcome='menang',
+                        mentioned_jids=mentioned_jids,
+                        bot_phone=bot_phone,
+                        bot_lid=bot_lid,
+                    )
+                    if saldo_teks is None:
+                        saldo_teks = ev_t.get('saldo')
+                    if delta_teks is None:
+                        delta_teks = ev_t.get('delta')
+                    delta_est = (
+                        delta_teks
+                        if (delta_teks is not None and delta_teks > 0)
+                        else max(0, int(math.floor(bet_eff * mult_eff)) - bet_eff)
+                    )
+                    self._perbarui_saldo_ronde(
+                        s,
+                        saldo_teks,
+                        delta_est,
+                        delta_teks=delta_teks if (delta_teks is not None and delta_teks > 0) else None,
+                    )
+                    s['menang'] += 1
+                    s['win_streak'] = int(s.get('win_streak') or 0) + 1
+                    s['lose_streak'] = 0
+                    s['ronde_selesai'] += 1
+                    s['tower_plan'] = []
+                    s['tower_steps'] = 0
+                    s['tower_last_batch'] = []
+                    s['updated_at'] = kini
+                    self._jadwalkan_ronde_berikutnya(s, sekarang_mono=kini)
+                    owner_dm = s['owner_dm_pending']
+                    s['owner_dm_pending'] = ''
+                    return {
+                        'handled': True,
+                        'owner_dm': owner_dm,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 7c. Nomor kotak tidak valid -> acak ulang batch `/naik`
+                if tipe_t == 'invalid' and state_parse_t in ('IN_TOWER_ROUND', 'WAITING_TOWER_START'):
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['pending_action'] = None
+                    sisa_butuh = max(1, target_naik - int(s.get('tower_steps') or 0))
+                    batch_baru = [random.randint(1, boxes_t) for _ in range(sisa_butuh)]
+                    cmd_t = f'{s["prefix_cmd"]}{s["cmd_naik"]} ' + ' '.join(str(x) for x in batch_baru)
+                    s['state'] = 'QUEUED_TOWER_ACTION'
+                    s['last_action'] = 'naik'
+                    s['last_decision_note'] = f'{cmd_t} (acak ulang kotak)'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': cmd_t,
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + 1.2,
+                        'next_state': 'IN_TOWER_ROUND',
+                        'dry_run': False,
+                        'from_sticker': False,
+                        'origin_state': state_parse_t,
+                        'tower_next_batch': list(batch_baru),
+                    }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'decision': cmd_t,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
+                # 7d. Menara aktif / naik lantai aman (teks atau stiker papan)
+                if tipe_t in ('aktif', 'stiker') and state_parse_t in ('WAITING_TOWER_START', 'IN_TOWER_ROUND'):
+                    self._kunci_bot_sender_jika_kosong(s, sender_name)
+                    s['cooldown_hits'] = 0
+                    s['parse_errors'] = 0
+                    s['waiting_since'] = None
+                    if ev_t.get('mult') and float(ev_t['mult']) > 0:
+                        s['tower_last_mult'] = float(ev_t['mult'])
+
+                    if sedang_antre_stiker_t and tipe_t == 'aktif' and pa_t:
+                        pa_t['from_sticker'] = False
+                        pa_t['execute_after'] = min(float(pa_t['execute_after']), kini + self._jeda_acak(s, skala=0.5))
+                        s['updated_at'] = kini
+                        return {
+                            'handled': True,
+                            'decision': pa_t['text'],
+                            'active_groups': self.grup_aktif(),
+                            'game_session_active': self.ada_sesi_aktif(),
+                        }
+                    if sedang_antre_stiker_t and tipe_t == 'stiker':
+                        return {'handled': True, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
+
+                    dari_stiker_t = tipe_t == 'stiker'
+                    if state_parse_t == 'WAITING_TOWER_START':
+                        step_ok = 0
+                    else:
+                        batch_ok = list(s.get('tower_last_batch') or [])
+                        tambahan = len(batch_ok) if batch_ok else target_naik
+                        step_ok = min(target_naik, int(s.get('tower_steps') or 0) + tambahan)
+
+                    jeda_t = 2.8 if dari_stiker_t else self._jeda_acak(s, skala=0.55)
+
+                    if step_ok >= target_naik:
+                        cmd_next = f'{s["prefix_cmd"]}{s["cmd_cashout"]}'
+                        next_st = 'WAITING_TOWER_CASHOUT'
+                        next_batch = []
+                        s['last_action'] = 'cashout'
+                        s['last_decision_note'] = f'{cmd_next} ({step_ok}/{target_naik} lantai aman!)'
+                    else:
+                        sisa_butuh = max(1, target_naik - step_ok)
+                        next_batch = _ambil_batch_tower(sisa_butuh)
+                        cmd_next = f'{s["prefix_cmd"]}{s["cmd_naik"]} ' + ' '.join(str(x) for x in next_batch)
+                        next_st = 'IN_TOWER_ROUND'
+                        s['last_action'] = 'naik'
+                        s['last_decision_note'] = f'{cmd_next} (naik {len(next_batch)} lantai acak • {lvl_t})'
+
+                    s['state'] = 'QUEUED_TOWER_ACTION'
+                    s['pending_action'] = {
+                        'chat_id': s['chat_id'],
+                        'text': cmd_next,
+                        'reply_msg_key': msg_key if s['reply_to_bot'] else None,
+                        'execute_after': kini + jeda_t,
+                        'next_state': next_st,
+                        'dry_run': False,
+                        'from_sticker': dari_stiker_t,
+                        'origin_state': state_parse_t,
+                        'tower_step_on_send': step_ok,
+                        'tower_next_batch': list(next_batch),
+                    }
+                    s['updated_at'] = kini
+                    return {
+                        'handled': True,
+                        'decision': cmd_next,
+                        'active_groups': self.grup_aktif(),
+                        'game_session_active': self.ada_sesi_aktif(),
+                    }
+
             return {'handled': False, 'active_groups': self.grup_aktif(), 'game_session_active': self.ada_sesi_aktif()}
 
 
@@ -3941,6 +4488,8 @@ def _parse_opsi_autoplay(teks, game_hint=''):
         'cmd_undi': (kv.get('undi') or kv.get('undi_cmd') or kv.get('cmd_undi') or '').lstrip('/.!#'),
         'cmd_mines': (kv.get('mines_cmd') or kv.get('cmd_mines') or '').lstrip('/.!#'),
         'cmd_buka': (kv.get('buka_cmd') or kv.get('cmd_buka') or '').lstrip('/.!#'),
+        'cmd_tower': (kv.get('tower_cmd') or kv.get('cmd_tower') or '').lstrip('/.!#'),
+        'cmd_naik': (kv.get('naik_cmd') or kv.get('cmd_naik') or '').lstrip('/.!#'),
         'cmd_cashout': (kv.get('cashout_cmd') or kv.get('cmd_cashout') or '').lstrip('/.!#'),
         'cmd_split': (kv.get('split_cmd') or kv.get('cmd_split') or '').lstrip('/.!#'),
         'cmd_saldo': (kv.get('saldo_cmd') or kv.get('cmd_saldo') or '').lstrip('/.!#'),
@@ -3951,6 +4500,18 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             int(kv['buka']) if kv.get('buka', '').isdigit()
             else (int(kv['kotak']) if kv.get('kotak', '').isdigit()
                   else (int(kv['target_buka']) if kv.get('target_buka', '').isdigit() else None))
+        ),
+        'tower_level': (
+            normalisasi_level_tower(kv.get('level') or kv.get('lvl') or kv.get('kesulitan') or kv.get('tower_level'))
+            if (kv.get('level') or kv.get('lvl') or kv.get('kesulitan') or kv.get('tower_level'))
+            else ''
+        ),
+        'tower_target_naik': (
+            int(kv['naik']) if kv.get('naik', '').isdigit()
+            else (int(kv['lantai']) if kv.get('lantai', '').isdigit()
+                  else (int(kv['floors']) if kv.get('floors', '').isdigit()
+                        else (int(kv['target_naik']) if kv.get('target_naik', '').isdigit()
+                              else (int(kv['tower_naik']) if kv.get('tower_naik', '').isdigit() else None))))
         ),
         'modal': _parse_angka_singkat(kv.get('modal') or kv.get('saldo')) if (kv.get('modal') or kv.get('saldo')) else None,
         'min_bet': _parse_angka_singkat(kv.get('min') or kv.get('bet')) if (kv.get('min') or kv.get('bet')) else None,
@@ -4103,10 +4664,28 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             i += 1
             continue
 
-        # Pasangan kata kunci tanpa '=' (mis. "sl 2rb", "tp 5rb", "modal 10rb", "bet 200", "buka 3", "bom 3", "bot BotTeman")
+        # Token ringkas Dragon Tower: `easy`/`medium`/`hard`/`expert`/`master` & `3naik`/`2lantai`/`4floor`
+        if low in (
+            'easy', 'biasa', 'ez', 'mudah', 'gampang',
+            'medium', 'med', 'sedang',
+            'hard', 'sulit',
+            'expert', 'exp', 'susah', 'pro',
+            'master', 'mst', 'dewa', 'gila',
+        ):
+            opsi['tower_level'] = normalisasi_level_tower(low)
+            i += 1
+            continue
+        m_tn = re.fullmatch(r'([1-9])(?:naik|lantai|floor|floors|fl|tingkat|lt)', low)
+        if m_tn:
+            opsi['tower_target_naik'] = int(m_tn.group(1))
+            i += 1
+            continue
+
+        # Pasangan kata kunci tanpa '=' (mis. "sl 2rb", "tp 5rb", "modal 10rb", "bet 200", "naik 3", "level hard", "bot BotTeman")
         if low in (
             'sl', 'stoploss', 'tp', 'takeprofit', 'modal', 'saldo', 'bet', 'min', 'max', 'ronde',
             'buka', 'kotak', 'bom', 'bomb', 'mines_cmd', 'buka_cmd', 'cashout_cmd',
+            'level', 'lvl', 'kesulitan', 'naik', 'lantai', 'floor', 'floors', 'tower_cmd', 'naik_cmd',
             'bot', 'grup', 'sumber', 'prefix', 'saldo_cmd', 'spin', 'spin_cmd', 'togel_cmd', 'undi', 'undi_cmd', 'mode',
         ) and i + 1 < len(pos):
             nxt = pos[i + 1]
@@ -4140,6 +4719,15 @@ def _parse_opsi_autoplay(teks, game_hint=''):
             elif low in ('bom', 'bomb'):
                 if nxt.isdigit():
                     opsi['mines_bom'] = int(nxt)
+            elif low in ('level', 'lvl', 'kesulitan'):
+                opsi['tower_level'] = normalisasi_level_tower(nxt)
+            elif low in ('naik', 'lantai', 'floor', 'floors'):
+                if nxt.isdigit():
+                    opsi['tower_target_naik'] = max(1, min(9, int(nxt)))
+            elif low == 'tower_cmd':
+                opsi['cmd_tower'] = nxt.lstrip('/.!#')
+            elif low == 'naik_cmd':
+                opsi['cmd_naik'] = nxt.lstrip('/.!#')
             elif low == 'mines_cmd':
                 opsi['cmd_mines'] = nxt.lstrip('/.!#')
             elif low == 'buka_cmd':
@@ -4209,6 +4797,12 @@ def _parse_opsi_autoplay(teks, game_hint=''):
                 opsi['tp'] = v
                 i += 1
                 continue
+
+        # Untuk Dragon Tower (`dt`): angka polos 1..9 pertama otomatis dianggap jumlah lantai naik acak!
+        if game_hint == 'tower' and opsi['tower_target_naik'] is None and re.fullmatch(r'[1-9]', tok):
+            opsi['tower_target_naik'] = int(tok)
+            i += 1
+            continue
 
         # Angka polos (mis. 100, 10rb, 50k)
         v_num = _parse_angka_singkat(tok)
@@ -4287,6 +4881,7 @@ def jalankan_perintah_game_lokal(
                 '• `/gm frenzy` (atau `/gm rl frenzy`) — *Roulette Frenzy ⚡* (langsung kirim `/spin` begitu bot teman membalas!)\n'
                 '• `/gm bj` — *Blackjack* (52-Dek Eksak + Peek + `/double` + `/split` DAS + Kunci Untung)\n'
                 '• `/gm mines` — *Mines 5×5* (langsung `/buka n1 n2 n3` sekaligus -> `/cashout` + bet compounding `1.43^n`; opsional `4kotak`, `3bom`)\n'
+                '• `/gm dt` (atau `/gm tower`) — *Dragon Tower 9 Lantai* (`/naik` acak sekaligus -> `/cashout`; opsional `easy`/`medium`/`hard`/`expert`/`master` & jumlah lantai, mis. `/gm dt hard 3`)\n'
                 '• `/gm togel` / `/gm togel frenzy` — *Togel* (auto-detect Colok 4D x2.8 / 2D / 4D; mode `frenzy` langsung kirim `/undi`!)\n'
                 '• *Pilih Strategi Bet:* `paroli` *(default)* · `bold` *(Bold Play agresif kejar TP)* · `pct` / `pct10` / `10%` *(% saldo)* · `flat` *(tetap)*\n'
                 '• *Mode Private Chat (DM Sunday):* `/gm dm 0812xxx` *(simpan sekali)* lalu `/gm bj dm +10rb -4rb bold` atau `/gm mines dm +7rb -4rb pct10`\n'
@@ -4701,6 +5296,14 @@ def jalankan_perintah_game_lokal(
                 pref['cmd_buka'] = opsi['cmd_buka']
             if opsi['cmd_cashout']:
                 pref['cmd_cashout'] = opsi['cmd_cashout']
+            if opsi['tower_level']:
+                pref['tower_level'] = opsi['tower_level']
+            if opsi['tower_target_naik'] is not None:
+                pref['tower_target_naik'] = opsi['tower_target_naik']
+            if opsi['cmd_tower']:
+                pref['cmd_tower'] = opsi['cmd_tower']
+            if opsi['cmd_naik']:
+                pref['cmd_naik'] = opsi['cmd_naik']
             if opsi['cmd_split']:
                 pref['cmd_split'] = opsi['cmd_split']
             if hasattr(db, 'simpan_pref_game'):
@@ -4931,11 +5534,11 @@ def jalankan_perintah_game_lokal(
         except ValueError as e:
             return {'ok': False, 'teks': f'⚠️ {e}'}
 
-    # 8. Mulai Auto-Play langsung via `/gm rl`, `/gm frenzy`, `/gm bj`, `/gm mines`, `/gm togel`, atau `/gm start ...`
-    if sub in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'bj', 'blackjack', 'mines', 'mine', 'ranjau', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'start', 'mulai', 'auto'):
+    # 8. Mulai Auto-Play langsung via `/gm rl`, `/gm frenzy`, `/gm bj`, `/gm mines`, `/gm dt` (`tower`), `/gm togel`, atau `/gm start ...`
+    if sub in ('rl', 'roulette', 'rolet', 'frenzy', 'rlfrenzy', 'bj', 'blackjack', 'mines', 'mine', 'ranjau', 'dt', 'tower', 'dragontower', 'dragon_tower', 'menara', 'togel', 'tebak', 'tebakangka', 'tg', 'angka', 'start', 'mulai', 'auto'):
         if sub in ('start', 'mulai', 'auto'):
             if not rest:
-                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette), `/gm frenzy` (Roulette Frenzy), `/gm bj` (Blackjack), `/gm mines` (Mines 5×5), atau `/gm togel` (Tebak Angka)!'}
+                return {'ok': False, 'teks': '⚠️ Cukup ketik `/gm rl` (Roulette), `/gm frenzy`, `/gm bj` (Blackjack), `/gm mines` (Mines 5×5), `/gm dt` (Dragon Tower), atau `/gm togel`!'}
             sp = rest.split(None, 1)
             jenis = sp[0].lower()
             arg_play = sp[1].strip() if len(sp) > 1 else ''
@@ -4950,7 +5553,14 @@ def jalankan_perintah_game_lokal(
             except ValueError as e:
                 return {'ok': False, 'teks': f'⚠️ {e}'}
 
-        g_hint = 'togel' if jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka') else ('mines' if jenis in ('mines', 'mine', 'ranjau', 'bom') else 'roulette')
+        if jenis in ('togel', 'tebak', 'tebakangka', 'tg', 'angka'):
+            g_hint = 'togel'
+        elif jenis in ('mines', 'mine', 'ranjau', 'bom'):
+            g_hint = 'mines'
+        elif jenis in ('dt', 'tower', 'dragontower', 'dragon_tower', 'menara'):
+            g_hint = 'tower'
+        else:
+            g_hint = 'roulette'
         opsi = _parse_opsi_autoplay(arg_play, game_hint=g_hint)
         frenzy_flag = True if jenis in ('frenzy', 'rlfrenzy') else opsi['frenzy']
         try:
@@ -5000,6 +5610,8 @@ def jalankan_perintah_game_lokal(
                 kunci_untung=opsi['kunci_untung'],
                 mines_bom=opsi['mines_bom'],
                 mines_target_buka=opsi['mines_target_buka'],
+                tower_level=opsi['tower_level'],
+                tower_target_naik=opsi['tower_target_naik'],
                 bot_sender=opsi['bot'],
                 reply_to_bot=opsi['reply'],
                 delay_min=opsi['delay_min'],
@@ -5014,6 +5626,8 @@ def jalankan_perintah_game_lokal(
                 cmd_undi=opsi['cmd_undi'],
                 cmd_mines=opsi['cmd_mines'],
                 cmd_buka=opsi['cmd_buka'],
+                cmd_tower=opsi['cmd_tower'],
+                cmd_naik=opsi['cmd_naik'],
                 cmd_cashout=opsi['cmd_cashout'],
                 cmd_saldo=opsi['cmd_saldo'],
                 togel_mode=opsi['togel_mode'],

@@ -3524,6 +3524,183 @@ class TestBotWA(unittest.TestCase):
             r_no_dm2 = jalankan_perintah_game_lokal(mgr, db, '/gm bj dm', chat_id=owner_dm, is_group=False)
             self.assertFalse(r_no_dm2['ok'])
 
+    def test_dragon_tower_dt_naik_acak_dan_cashout(self):
+        from game_engine import arsip_db
+        from game_engine.game_agent import (
+            GameAutoManager,
+            estimasi_mult_tower,
+            jalankan_perintah_game_lokal,
+            parse_event_tower,
+        )
+
+        # 1. Verifikasi tabel pengali persis sesuai pesan help Sunday
+        self.assertEqual(estimasi_mult_tower('easy', 1), 1.28)
+        self.assertEqual(estimasi_mult_tower('easy', 9), 12.78)
+        self.assertEqual(estimasi_mult_tower('medium', 1), 1.44)
+        self.assertEqual(estimasi_mult_tower('medium', 9), 36.9)
+        self.assertEqual(estimasi_mult_tower('hard', 1), 1.92)
+        self.assertEqual(estimasi_mult_tower('hard', 9), 491.52)
+        self.assertEqual(estimasi_mult_tower('expert', 1), 2.88)
+        self.assertEqual(estimasi_mult_tower('expert', 9), 18895.68)
+        self.assertEqual(estimasi_mult_tower('master', 1), 3.84)
+        self.assertEqual(estimasi_mult_tower('master', 9), 251658.24)
+
+        # 2. Verifikasi parser event Dragon Tower
+        self.assertEqual(parse_event_tower('[STICKER]', state='WAITING_TOWER_START')['tipe'], 'stiker')
+        self.assertEqual(parse_event_tower('Kotak harus 1 sampai 4!', state='IN_TOWER_ROUND')['tipe'], 'invalid')
+        self.assertEqual(
+            parse_event_tower('🐉 Dragon Tower dibuka! Lantai 1/9\nKetik /naik <kotak>', state='WAITING_TOWER_START')['tipe'],
+            'aktif',
+        )
+        ev_loss = parse_event_tower('💀 *Tengkorak!* Taruhan hangus.\n-1.000 kredit • Saldo: *9.000*', state='IN_TOWER_ROUND')
+        self.assertEqual(ev_loss['tipe'], 'kalah')
+        self.assertEqual(ev_loss['saldo'], 9000)
+        ev_win = parse_event_tower('🎉 *Cashout berhasil!* x1.92\n+920 kredit • Saldo: *10.920*', state='WAITING_TOWER_CASHOUT')
+        self.assertEqual(ev_win['tipe'], 'menang')
+        self.assertEqual(ev_win['saldo'], 10920)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = arsip_db.MemoriDB(os.path.join(tmp, 'test_dt.db'))
+            mgr = GameAutoManager(db)
+            cid = '120363555444333222@g.us'
+            owner_dm = '628111000222@s.whatsapp.net'
+            t0 = 50000.0
+
+            # 3. `/gm dt 3 20rb 500 +10rb -5rb @Sunday` -> easy (4 kotak), naik 3 lantai acak -> /cashout
+            r_ez = jalankan_perintah_game_lokal(mgr, db, '/gm dt 3 20rb 500 +10rb -5rb @Sunday', chat_id=cid, is_group=True)
+            self.assertTrue(r_ez['ok'])
+            self.assertIn('DRAGON TOWER (easy • naik 3 lantai acak', r_ez['teks'])
+            self.assertEqual(mgr._sesi[cid]['tower_level'], 'easy')
+            self.assertEqual(mgr._sesi[cid]['tower_target_naik'], 3)
+
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 1.0
+            p0 = mgr.poll_aksi(sekarang_mono=t0 + 2.0)
+            self.assertEqual(p0['actions'][0]['text'], '/tower 500')
+
+            # Board siap (teks) -> langsung kirim `/naik n1 n2 n3` dengan tiap angka 1..4
+            ev_start = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt1',
+                sender_name='Sunday',
+                text='🐉 *Dragon Tower* (easy)\nLantai 1/9 • Pilih /naik <1-4> atau /cashout',
+                sekarang_mono=t0 + 3.0,
+            )
+            cmd_naik = ev_start['decision']
+            self.assertTrue(cmd_naik.startswith('/naik '))
+            nums = [int(x) for x in cmd_naik.split()[1:]]
+            self.assertEqual(len(nums), 3)
+            self.assertTrue(all(1 <= n <= 4 for n in nums))
+
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 4.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 5.0)['actions'][0]['text'], cmd_naik)
+
+            # Stiker papan datang duluan -> antre `/cashout`, teks menyusul mengkonfirmasi tanpa double-step
+            ev_stk = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_stk',
+                sender_name='Sunday',
+                text='[STICKER]',
+                sekarang_mono=t0 + 6.0,
+            )
+            self.assertEqual(ev_stk['decision'], '/cashout')
+            ev_txt = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_txt',
+                sender_name='Sunday',
+                text='🥚 Telur aman! Lantai 3/9 (x2.27)\nKetik /naik atau /cashout',
+                sekarang_mono=t0 + 6.5,
+            )
+            self.assertEqual(ev_txt['decision'], '/cashout')
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 7.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 8.0)['actions'][0]['text'], '/cashout')
+
+            # Cashout berhasil -> menang ronde 1 & saldo update
+            ev_co = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_co',
+                sender_name='Sunday',
+                text='✅ *Cashout berhasil!* x2.27\n+635 kredit • Saldo: *20.635*',
+                sekarang_mono=t0 + 9.0,
+            )
+            self.assertTrue(ev_co['handled'])
+            self.assertEqual(mgr._sesi[cid]['menang'], 1)
+            self.assertEqual(mgr._sesi[cid]['saldo'], 20635)
+            mgr.hentikan_sesi(cid)
+
+            # 4. `/gm dt hard 2 20rb +10rb -2rb bold @Sunday` -> `/tower 2000 hard`, naik 2 lantai (1..2), uji kena tengkorak batalkan antrean stiker
+            r_hd = jalankan_perintah_game_lokal(mgr, db, '/gm dt hard 2 20rb +10rb -2rb bold @Sunday', chat_id=cid, is_group=True)
+            self.assertTrue(r_hd['ok'])
+            self.assertIn('hard • naik 2 lantai acak', r_hd['teks'])
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 20.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 21.0)['actions'][0]['text'], '/tower 2000 hard')
+
+            ev_hs = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_h1',
+                sender_name='Sunday',
+                text='🐉 Dragon Tower (hard) • /naik 1 atau 2',
+                sekarang_mono=t0 + 22.0,
+            )
+            nums_h = [int(x) for x in ev_hs['decision'].split()[1:]]
+            self.assertEqual(len(nums_h), 2)
+            self.assertTrue(all(1 <= n <= 2 for n in nums_h))
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 23.0
+            mgr.poll_aksi(sekarang_mono=t0 + 24.0)
+
+            # Stiker lalu tengkorak -> langsung kalah & Stop-Loss tercapai (-2.000)
+            mgr.proses_event_grup(chat_id=cid, msg_id='dt_hstk', sender_name='Sunday', text='[STICKER]', sekarang_mono=t0 + 25.0)
+            ev_hl = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_hlost',
+                sender_name='Sunday',
+                text='💀 *Tengkorak!* Kamu kalah.\n-2.000 kredit • Saldo: *18.000*',
+                sekarang_mono=t0 + 25.5,
+            )
+            self.assertFalse(ev_hl['game_session_active'])
+            self.assertIn('Stop-Loss tercapai', ev_hl['owner_dm'])
+
+            # 5. `/gm dt expert 4naik 10rb pct10 @Sunday` -> `/tower 1000 expert`, 4 angka dalam 1..3 + fallback kotak invalid
+            r_ex = jalankan_perintah_game_lokal(mgr, db, '/gm dt expert 4naik 10rb pct10 @Sunday', chat_id=cid, is_group=True)
+            self.assertTrue(r_ex['ok'])
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 40.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 41.0)['actions'][0]['text'], '/tower 1000 expert')
+            mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_e1',
+                sender_name='Sunday',
+                text='🐉 Dragon Tower (expert) • /naik <1-3>',
+                sekarang_mono=t0 + 42.0,
+            )
+            mgr._sesi[cid]['pending_action']['execute_after'] = t0 + 42.1
+            mgr.poll_aksi(sekarang_mono=t0 + 42.2)
+            ev_inv = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_einv',
+                sender_name='Sunday',
+                text='⚠️ Pilihan tidak valid! Kotak harus 1 sampai 3.',
+                sekarang_mono=t0 + 42.5,
+            )
+            self.assertTrue(ev_inv['handled'])
+            nums_e = [int(x) for x in ev_inv['decision'].split()[1:]]
+            self.assertEqual(len(nums_e), 4)
+            self.assertTrue(all(1 <= n <= 3 for n in nums_e))
+            mgr.hentikan_sesi(cid)
+
+            # 6. Mode DM & `/gm set` untuk Dragon Tower
+            r_dm_dt = jalankan_perintah_game_lokal(
+                mgr, db, '/gm dt dm 081299990000 master 1 10rb +5rb -2rb', chat_id=owner_dm, is_group=False
+            )
+            self.assertTrue(r_dm_dt['ok'])
+            self.assertIn('Tujuan DM:', r_dm_dt['teks'])
+            self.assertIn('master • naik 1 lantai acak', r_dm_dt['teks'])
+            mgr.hentikan_sesi('6281299990000@s.whatsapp.net')
+
+            r_set_dt = jalankan_perintah_game_lokal(mgr, db, '/gm set medium 5lantai', chat_id=cid, is_group=True)
+            self.assertTrue(r_set_dt['ok'])
+            pref_dt = db.baca_pref_game(cid)
+            self.assertEqual(pref_dt.get('tower_level'), 'medium')
+            self.assertEqual(pref_dt.get('tower_target_naik'), 5)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
