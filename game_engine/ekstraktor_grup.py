@@ -505,7 +505,8 @@ def deteksi_prefix_game(pesan):
     cnt_undi = Counter()
     cnt_saldo = Counter()
 
-    for m in pesan or ():
+    pesan_list = list(pesan or ())
+    for idx, m in enumerate(pesan_list):
         teks = str(m.get('text') or '').strip()
         if not teks:
             continue
@@ -516,6 +517,8 @@ def deteksi_prefix_game(pesan):
                 cnt_spin['spin'] += 1
             if re.search(r'[/.!#]undi\b', tb, re.IGNORECASE) and re.search(r'togel|diundi', tb, re.IGNORECASE):
                 cnt_undi['undi'] += 1
+            if re.search(r'[/.!#]saldo\b', tb, re.IGNORECASE) and re.search(r'kredit|wallet|cek\s+saldo', tb, re.IGNORECASE):
+                cnt_saldo['saldo'] += 1
             continue
         if len(teks) > 120:
             continue
@@ -533,7 +536,7 @@ def deteksi_prefix_game(pesan):
         elif cmd in ('bj', 'blackjack'):
             cnt_prefix[pref] += 1
             cnt_bj[cmd] += 1
-        elif cmd in ('hit', 'stand', 'double', 'dbl'):
+        elif cmd in ('hit', 'stand', 'double', 'dbl', 'split'):
             cnt_prefix[pref] += 1
         elif cmd in ('togel', 'tg', 'tebak', 'tebakangka', 'guess', 'guessnum', 'guessnumber', 'lotre', 'lottery'):
             cnt_prefix[pref] += 1
@@ -541,10 +544,20 @@ def deteksi_prefix_game(pesan):
         elif cmd in ('undi', 'draw'):
             cnt_prefix[pref] += 1
             cnt_undi[cmd] += 1
-        elif cmd in ('slot', 'slots', 'mine', 'mines', 'plinko'):
+        elif cmd in ('slot', 'slots', 'mine', 'mines', 'buka', 'tower', 'naik', 'cashout', 'bounty', 'plinko'):
             cnt_prefix[pref] += 1
-        elif cmd in ('saldo', 'bal', 'balance', 'uang', 'koin', 'coins', 'dompet', 'wallet', 'profil', 'profile', 'me', 'ceksaldo'):
-            cnt_saldo[cmd] += 1
+        elif cmd == 'saldo':
+            cnt_saldo['saldo'] += 1
+        elif cmd in ('bal', 'balance', 'koin', 'coins', 'dompet', 'wallet', 'ceksaldo'):
+            # Hanya hitung alias non-saldo jika memang dibalas bot dengan info saldo/koin (mencegah typo / perintah tak dikenal)
+            dibalas_saldo = False
+            for m_next in pesan_list[idx + 1:idx + 3]:
+                tx_n = str(m_next.get('text') or '')
+                if re.search(r'(?:saldo|balance|kredit|koin|coin|wallet|💰|🪙)', tx_n, re.IGNORECASE) and re.search(r'\d', tx_n):
+                    dibalas_saldo = True
+                    break
+            if dibalas_saldo:
+                cnt_saldo[cmd] += 1
 
     prefix = cnt_prefix.most_common(1)[0][0] if cnt_prefix else '/'
     cmd_rl = cnt_rl.most_common(1)[0][0] if cnt_rl else 'roulette'
@@ -552,7 +565,11 @@ def deteksi_prefix_game(pesan):
     cmd_bj = cnt_bj.most_common(1)[0][0] if cnt_bj else 'bj'
     cmd_togel = cnt_togel.most_common(1)[0][0] if cnt_togel else 'togel'
     cmd_undi = cnt_undi.most_common(1)[0][0] if cnt_undi else 'undi'
-    cmd_saldo = cnt_saldo.most_common(1)[0][0] if cnt_saldo else ''
+    if cnt_saldo.get('saldo', 0) > 0:
+        top_cmd, top_n = cnt_saldo.most_common(1)[0]
+        cmd_saldo = top_cmd if (top_cmd != 'saldo' and top_n >= cnt_saldo['saldo'] * 3) else 'saldo'
+    else:
+        cmd_saldo = cnt_saldo.most_common(1)[0][0] if cnt_saldo else ''
     return {
         'prefix': prefix,
         'cmd_roulette': cmd_rl,
@@ -849,9 +866,23 @@ def ekstrak_intel_grup(
         nama_member_dikenal.discard(bot_efektif)
         nama_member_dikenal.discard(_bersihkan_badge_nama(bot_efektif))
     prefix_info = deteksi_prefix_game(pesan)
-    for k_pref in ('prefix', 'cmd_roulette', 'cmd_spin', 'cmd_bj', 'cmd_togel', 'cmd_undi', 'cmd_saldo'):
-        if pref.get(k_pref):
-            prefix_info[k_pref] = pref[k_pref]
+    _pref_allow = {
+        'prefix': {'/', '.', '!', '#'},
+        'cmd_roulette': {'roulette', 'rolet', 'rl'},
+        'cmd_spin': {'spin', 'putar'},
+        'cmd_bj': {'bj', 'blackjack'},
+        'cmd_togel': {'togel', 'tg', 'tebak', 'tebakangka', 'lotre', 'lottery'},
+        'cmd_undi': {'undi', 'draw'},
+        'cmd_saldo': {'saldo', 'bal', 'balance', 'koin', 'coins', 'dompet', 'wallet', 'ceksaldo'},
+    }
+    for k_pref, allow_s in _pref_allow.items():
+        val_p = str(pref.get(k_pref) or '').strip()
+        val_c = val_p if k_pref == 'prefix' else val_p.lstrip('/.!#').lower()
+        if not val_c or val_c not in allow_s:
+            continue
+        if k_pref == 'cmd_saldo' and prefix_info.get('cmd_saldo') == 'saldo' and val_c in ('bal', 'balance'):
+            continue
+        prefix_info[k_pref] = val_c
 
     # Peta kanonik huruf-kecil -> nama tampil agar 'Ataya' & 'ataya' atau 'K 🔥' & 'K 📘' selalu menyatu
     peta_kanonik = {}

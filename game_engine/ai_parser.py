@@ -323,21 +323,25 @@ def kalibrasi_profil_grup_ai(pesan_sampel, timeout=14):
     if pref not in ('/', '.', '!', '#'):
         pref = '/'
 
-    def _clean_cmd(k, default):
+    def _clean_cmd(k, default, allowed=None):
         v = re.sub(r'[^a-zA-Z0-9_-]', '', str(d.get(k) or '').strip().lstrip('/.!#').lower())
-        return v or default
+        if not v:
+            return default
+        if allowed is not None and v not in allowed:
+            return default
+        return v
 
     profil = {
         'bot_sender': str(d.get('bot_sender') or '').strip()[:60],
         'prefix': pref,
-        'cmd_roulette': _clean_cmd('cmd_roulette', 'roulette'),
-        'cmd_spin': _clean_cmd('cmd_spin', 'spin'),
-        'cmd_bj': _clean_cmd('cmd_bj', 'bj'),
-        'cmd_hit': _clean_cmd('cmd_hit', 'hit'),
-        'cmd_stand': _clean_cmd('cmd_stand', 'stand'),
-        'cmd_double': _clean_cmd('cmd_double', 'double'),
-        'cmd_togel': _clean_cmd('cmd_togel', ''),
-        'cmd_saldo': _clean_cmd('cmd_saldo', ''),
+        'cmd_roulette': _clean_cmd('cmd_roulette', 'roulette', {'roulette', 'rolet', 'rl'}),
+        'cmd_spin': _clean_cmd('cmd_spin', 'spin', {'spin', 'putar'}),
+        'cmd_bj': _clean_cmd('cmd_bj', 'bj', {'bj', 'blackjack'}),
+        'cmd_hit': _clean_cmd('cmd_hit', 'hit', {'hit'}),
+        'cmd_stand': _clean_cmd('cmd_stand', 'stand', {'stand'}),
+        'cmd_double': _clean_cmd('cmd_double', 'double', {'double', 'dbl'}),
+        'cmd_togel': _clean_cmd('cmd_togel', '', {'togel', 'tg', 'tebak', 'tebakangka', 'lotre', 'lottery'}),
+        'cmd_saldo': _clean_cmd('cmd_saldo', '', {'saldo', 'bal', 'balance', 'koin', 'coins', 'dompet', 'wallet', 'ceksaldo'}),
         'reply_to_bot': bool(d.get('reply_to_bot', False)),
         'regex_roulette': _validasi_regex_opsional(d.get('regex_roulette'), teks_list),
         'regex_bj': _validasi_regex_opsional(d.get('regex_bj'), teks_list),

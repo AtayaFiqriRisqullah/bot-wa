@@ -3701,6 +3701,336 @@ class TestBotWA(unittest.TestCase):
             self.assertEqual(pref_dt.get('tower_level'), 'medium')
             self.assertEqual(pref_dt.get('tower_target_naik'), 5)
 
+    def test_perbaikan_baj_dt_cashout_dan_bounty_hunter(self):
+        """Uji anti-/baj self-healing, perbaikan loop /cashout Dragon Tower & Mines, dan fitur /gm bounty."""
+        from unittest import mock
+        from game_engine import ai_parser, arsip_db
+        from game_engine.ekstraktor_grup import deteksi_prefix_game
+        from game_engine.game_agent import (
+            GameAutoManager,
+            jalankan_perintah_game_lokal,
+            parse_daftar_bounty,
+            parse_event_mines,
+            parse_event_tower,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = arsip_db.MemoriDB(os.path.join(tmpdir, 'bounty_fix.db'))
+            mgr = GameAutoManager(db)
+            cid = '120363998877665544@g.us'
+            owner_dm = '628111000222@s.whatsapp.net'
+            sunday_dm = '6282100001111@s.whatsapp.net'
+
+            # 1. Anti-/baj: racuni DB lama dengan `cmd_saldo: 'baj'`, `cmd_bj: 'baj'`, + `/bal` tak dibalas di arsip
+            db.rekam_pesan_batch(
+                cid,
+                [
+                    {'msg_id': 'u_bal_dead', 'sender_name': 'User', 'text': '/bal', 'ts': '2026-12-24T10:00:00+07:00'},
+                    {'msg_id': 'u_me_dead', 'sender_name': 'User', 'text': '/me', 'ts': '2026-12-24T10:00:01+07:00'},
+                    {'msg_id': 'u_bj_ok', 'sender_name': 'User', 'text': '/bj 100', 'ts': '2026-12-24T10:00:05+07:00'},
+                    {'msg_id': 'u_sal_ok', 'sender_name': 'User', 'text': '/saldo', 'ts': '2026-12-24T10:00:10+07:00'},
+                    {'msg_id': 's_sal_ok', 'sender_name': 'Sunday', 'text': '💰 Saldo kamu: *10.000* kredit', 'ts': '2026-12-24T10:00:11+07:00'},
+                ],
+                chat_name='Grup Sunday',
+            )
+            pref_det = deteksi_prefix_game(db.ambil_pesan_arsip(cid, batas=50, urut='asc'))
+            self.assertEqual(pref_det['cmd_saldo'], 'saldo')
+            self.assertEqual(pref_det['cmd_bj'], 'bj')
+
+            db.simpan_pref_game(
+                cid,
+                {'bot_sender': 'Sunday', 'cmd_saldo': 'baj', 'cmd_bj': 'baj', 'cmd_tower': 'twr_typo', 'prefix': '??'},
+            )
+            t0 = 9000.0
+            r_heal = mgr.mulai_sesi(cid, game='bj', sekarang_mono=t0)
+            self.assertEqual(r_heal['next_command'], '/saldo')
+            self.assertEqual(mgr._sesi[cid]['cmd_bj'], 'bj')
+            self.assertEqual(mgr._sesi[cid]['cmd_saldo'], 'saldo')
+            self.assertEqual(mgr._sesi[cid]['cmd_tower'], 'tower')
+            self.assertEqual(mgr._sesi[cid]['prefix_cmd'], '/')
+            mgr.hentikan_sesi(cid)
+
+            # AI parser juga wajib menolak halusinasi `/baj`
+            with mock.patch.object(ai_parser, 'ai_parser_tersedia', return_value=True), mock.patch.object(
+                ai_parser,
+                'panggil_ai_json',
+                return_value={
+                    'provider': 'mock',
+                    'model': 'test',
+                    'data': {
+                        'bot_sender': 'Sunday',
+                        'prefix': '/',
+                        'cmd_roulette': 'rol_typo',
+                        'cmd_bj': 'baj',
+                        'cmd_saldo': 'baj',
+                        'cmd_spin': 'spin',
+                        'cmd_hit': 'hit',
+                        'cmd_stand': 'stand',
+                        'cmd_double': 'double',
+                    },
+                },
+            ):
+                kal_ai = ai_parser.kalibrasi_profil_grup_ai([{'sender_name': 'Sunday', 'text': '/bj 100', 'ts': '2026-12-24'}])
+                self.assertEqual(kal_ai['cmd_bj'], 'bj')
+                self.assertEqual(kal_ai['cmd_saldo'], '')
+                self.assertEqual(kal_ai['cmd_roulette'], 'roulette')
+
+            # 2. Parser error khusus Dragon Tower & Mines (TIDAK boleh salah jadi `menang` atau `aktif`!)
+            self.assertEqual(
+                parse_event_tower('Kamu belum naik 1 lantai pun! Tidak bisa cashout.', state='WAITING_TOWER_CASHOUT')['tipe'],
+                'belum_naik',
+            )
+            self.assertEqual(
+                parse_event_tower('Naik minimal 1 lantai dulu baru bisa cashout.', state='IN_TOWER_ROUND')['tipe'],
+                'belum_naik',
+            )
+            self.assertEqual(
+                parse_event_tower('Nggak ada game Dragon Tower yang aktif.', state='WAITING_TOWER_CASHOUT')['tipe'],
+                'tidak_aktif',
+            )
+            self.assertEqual(
+                parse_event_tower('Kamu masih ada permainan Dragon Tower aktif! Selesaikan dulu.', state='WAITING_TOWER_START')['tipe'],
+                'masih_aktif',
+            )
+            self.assertEqual(
+                parse_event_mines('Belum buka 1 kotak pun! Nggak bisa cashout.', state='WAITING_MINES_CASHOUT')['tipe'],
+                'belum_buka',
+            )
+            self.assertEqual(
+                parse_event_mines('Tidak ada permainan Mines yang aktif.', state='WAITING_MINES_CASHOUT')['tipe'],
+                'tidak_aktif',
+            )
+
+            # 3. State machine Dragon Tower `master 9`: anti-stiker start telat, anti-lantai 0, partial floor, belum_naik, tidak_aktif, masih_aktif
+            r_dt9 = mgr.mulai_sesi(
+                cid,
+                game='tower',
+                modal_awal=20000,
+                min_bet=10,
+                max_bet=10,
+                stop_loss=5000,
+                take_profit=50000,
+                bet_mode='flat',
+                tower_level='master',
+                tower_target_naik=9,
+                bot_sender='Sunday',
+                sekarang_mono=t0 + 10.0,
+            )
+            self.assertTrue(r_dt9['ok'])
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 12.0)['actions'][0]['text'], '/tower 10 master')
+
+            # Sunday balas "masih ada game aktif" -> langsung kirim `/naik` 9 angka (bukan stop/loop!)
+            ev_ma = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_ma',
+                sender_name='Sunday',
+                text='⚠️ Kamu masih ada game Dragon Tower yang aktif! Selesaikan dulu.',
+                sekarang_mono=t0 + 13.0,
+            )
+            self.assertTrue(ev_ma['decision'].startswith('/naik '))
+            self.assertEqual(len(ev_ma['decision'].split()), 10)
+            p_n1 = mgr.poll_aksi(sekarang_mono=t0 + 15.0)
+            self.assertTrue(p_n1['actions'][0]['text'].startswith('/naik '))
+
+            # Stiker start susulan masuk 0.4s setelah `/naik` -> DIABAIKAN (jangan kirim `/cashout`!)
+            ev_late_stk = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_late_stk',
+                sender_name='Sunday',
+                text='[STICKER]',
+                sekarang_mono=t0 + 15.4,
+            )
+            self.assertTrue(ev_late_stk['handled'])
+            self.assertIsNone(mgr._sesi[cid]['pending_action'])
+
+            # Teks papan Lantai 0/9 x1 susulan -> DIABAIKAN (jangan kirim `/cashout`!)
+            ev_f0 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_f0',
+                sender_name='Sunday',
+                text='🐉 Dragon Tower (master) • Lantai 0/9 • x1',
+                sekarang_mono=t0 + 15.6,
+            )
+            self.assertTrue(ev_f0['handled'])
+            self.assertIsNone(mgr._sesi[cid]['pending_action'])
+
+            # Lantai parsial 3/9 -> kirim `/naik` sisa 6 lantai (BUKAN `/cashout`!)
+            ev_f3 = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_f3',
+                sender_name='Sunday',
+                text='🥚 Aman! Lantai 3/9 (x61.44)\nKetik /naik atau /cashout',
+                sekarang_mono=t0 + 17.0,
+            )
+            self.assertTrue(ev_f3['decision'].startswith('/naik '))
+            self.assertEqual(len(ev_f3['decision'].split()), 7)  # /naik + 6 sisa lantai
+
+            # Simulasikan state WAITING_TOWER_CASHOUT menerima "belum naik 1 lantai" -> reset & kirim `/naik` (bukan menang!)
+            mgr._sesi[cid]['state'] = 'WAITING_TOWER_CASHOUT'
+            mgr._sesi[cid]['pending_action'] = None
+            ev_bn = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_bn',
+                sender_name='Sunday',
+                text='⚠️ Kamu belum naik 1 lantai pun! Tidak bisa cashout.',
+                sekarang_mono=t0 + 20.0,
+            )
+            self.assertTrue(ev_bn['decision'].startswith('/naik '))
+            self.assertEqual(len(ev_bn['decision'].split()), 10)
+            self.assertEqual(mgr._sesi[cid]['menang'], 0)
+
+            # Simulasikan state WAITING_TOWER_CASHOUT menerima "tidak ada permainan aktif" -> tutup sebagai KALAH & mulai `/tower 10 master` baru!
+            mgr._sesi[cid]['state'] = 'WAITING_TOWER_CASHOUT'
+            mgr._sesi[cid]['pending_action'] = None
+            ev_na = mgr.proses_event_grup(
+                chat_id=cid,
+                msg_id='dt_na',
+                sender_name='Sunday',
+                text='⚠️ Nggak ada game Dragon Tower yang aktif.',
+                sekarang_mono=t0 + 25.0,
+            )
+            self.assertTrue(ev_na['handled'])
+            self.assertEqual(mgr._sesi[cid]['kalah'], 1)
+            self.assertEqual(mgr._sesi[cid]['pending_action']['text'], '/tower 10 master')
+            mgr.hentikan_sesi(cid)
+
+            # 4. Bounty Parser & `/gm bounty` Live Reader + Continuous Auto-Hunter (teks persis screenshot Sunday!)
+            teks_bounty_sunday = (
+                '🎯 *BOUNTY YANG LAGI JALAN*\n\n'
+                '*#13* *Dragon Tower*: lolos minimal 9 lantai lalu cashout, tanpa kena tengkorak, level *master*\n'
+                'Bet minimal *10*  •  Hadiah *999.999*\n\n'
+                '*#23* *Dragon Tower*: lolos minimal 9 lantai lalu cashout, tanpa kena tengkorak, level *hard* atau lebih susah\n'
+                'Bet minimal *1.000*  •  Hadiah *199.999*\n\n'
+                '*#31* *Mines*: buka minimal 1 kotak lalu cashout, tanpa kena bom, di papan minimal 24 bom\n'
+                'Bet minimal *10*  •  Hadiah *33.000*\n\n'
+                '_Orang pertama yang berhasil dapat hadiahnya._'
+            )
+            parsed_b = parse_daftar_bounty(teks_bounty_sunday)
+            self.assertEqual(len(parsed_b), 3)
+            self.assertEqual((parsed_b[0]['id'], parsed_b[0]['game'], parsed_b[0]['tower_level'], parsed_b[0]['tower_target_naik'], parsed_b[0]['min_bet'], parsed_b[0]['hadiah']), (13, 'tower', 'master', 9, 10, 999999))
+            self.assertEqual((parsed_b[1]['id'], parsed_b[1]['game'], parsed_b[1]['tower_level'], parsed_b[1]['tower_target_naik'], parsed_b[1]['min_bet'], parsed_b[1]['hadiah']), (23, 'tower', 'hard', 9, 1000, 199999))
+            self.assertEqual((parsed_b[2]['id'], parsed_b[2]['game'], parsed_b[2]['mines_bom'], parsed_b[2]['mines_target_buka'], parsed_b[2]['min_bet'], parsed_b[2]['hadiah']), (31, 'mines', 24, 1, 10, 33000))
+            self.assertEqual(parsed_b[2]['estimasi_ronde'], 25)
+            self.assertEqual(parsed_b[1]['estimasi_ronde'], 512)
+
+            # 4a. `/gm bounty dm 082100001111` -> antre `/bounty` -> Sunday balas -> cache + kirim daftar ke DM Owner!
+            r_cek_b = jalankan_perintah_game_lokal(
+                mgr, db, '/gm bounty dm 082100001111', chat_id=owner_dm, is_group=False
+            )
+            self.assertTrue(r_cek_b['ok'])
+            self.assertEqual(r_cek_b['next_command'], '/bounty')
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 100.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 101.0)['actions'][0]['text'], '/bounty')
+            ev_b_res = mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='sun_bty_1',
+                sender_jid=sunday_dm,
+                sender_name='Sunday',
+                text=teks_bounty_sunday,
+                sekarang_mono=t0 + 102.0,
+            )
+            self.assertTrue(ev_b_res['handled'])
+            self.assertIn('#31 Mines', ev_b_res['owner_dm'])
+            self.assertIn('/gm bounty 31 dm', ev_b_res['owner_dm'])
+            self.assertFalse(ev_b_res['game_session_active'])
+
+            # 4b. `/gm bounty cache dm` tampilkan daftar instan dari cache
+            r_cache = jalankan_perintah_game_lokal(mgr, db, '/gm bounty cache dm', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_cache['ok'])
+            self.assertIn('#13 Dragon Tower', r_cache['teks'])
+
+            # 4c. `/gm bounty 31 dm` -> buru Mines 24 bom buka 1 kotak bet 10 terus-menerus sampai menang!
+            r_hunt31 = jalankan_perintah_game_lokal(mgr, db, '/gm bounty 31 dm', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_hunt31['ok'])
+            self.assertIn('Auto-Hunt Bounty #31 Dimulai', r_hunt31['teks'])
+            self.assertEqual(mgr._sesi[sunday_dm]['mines_bom'], 24)
+            self.assertEqual(mgr._sesi[sunday_dm]['mines_target_buka'], 1)
+            self.assertEqual(mgr._sesi[sunday_dm]['min_bet'], 10)
+            self.assertEqual(mgr._sesi[sunday_dm]['max_ronde'], 1_000_000)
+            # Cek saldo awal `/saldo` -> Sunday balas 5.000 -> lanjut `/mines 10 24`
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 110.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 111.0)['actions'][0]['text'], '/saldo')
+            mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='sun_sal_31',
+                sender_jid=sunday_dm,
+                text='💰 Saldo kamu: *5.000* kredit',
+                sekarang_mono=t0 + 112.0,
+            )
+            self.assertEqual(mgr._sesi[sunday_dm]['pending_action']['text'], '/mines 10 24')
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 113.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 114.0)['actions'][0]['text'], '/mines 10 24')
+            # Ronde 1 kena bom -> tetap lanjut ronde 2!
+            mgr.proses_event_grup(chat_id=sunday_dm, msg_id='m31_s1', sender_jid=sunday_dm, text='[STICKER]', sekarang_mono=t0 + 115.0)
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 116.0
+            act_b1 = mgr.poll_aksi(sekarang_mono=t0 + 117.0)['actions'][0]['text']
+            self.assertTrue(act_b1.startswith('/buka '))
+            self.assertEqual(len(act_b1.split()), 2)
+            ev_m_boom = mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='m31_boom',
+                sender_jid=sunday_dm,
+                text='💥 *BOOM!* Kena bom!\n-10 kredit • Saldo: *4.990*',
+                sekarang_mono=t0 + 118.0,
+            )
+            self.assertTrue(ev_m_boom['game_session_active'])
+            self.assertEqual(mgr._sesi[sunday_dm]['kalah'], 1)
+            self.assertEqual(mgr._sesi[sunday_dm]['pending_action']['text'], '/mines 10 24')
+            # Ronde 2 aman -> cashout -> BOUNTY #31 SELESAI & OTOMATIS BERHENTI!
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 120.0
+            mgr.poll_aksi(sekarang_mono=t0 + 121.0)
+            mgr.proses_event_grup(chat_id=sunday_dm, msg_id='m31_s2', sender_jid=sunday_dm, text='[STICKER]', sekarang_mono=t0 + 122.0)
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 123.0
+            mgr.poll_aksi(sekarang_mono=t0 + 124.0)
+            mgr.proses_event_grup(chat_id=sunday_dm, msg_id='m31_safe', sender_jid=sunday_dm, text='💎 Aman! x24.00\nKetik /buka atau /cashout', sekarang_mono=t0 + 125.0)
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 126.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 127.0)['actions'][0]['text'], '/cashout')
+            ev_m_win = mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='m31_win',
+                sender_jid=sunday_dm,
+                text='✅ *Cashout berhasil!* x24.00\n+230 kredit • Saldo: *38.220*\n🎯 Bounty #31 selesai! Hadiah +33.000',
+                sekarang_mono=t0 + 128.0,
+            )
+            self.assertFalse(ev_m_win['game_session_active'])
+            self.assertIn('BOUNTY #31', ev_m_win['owner_dm'])
+            self.assertIn('BERHASIL DISELESAIKAN', ev_m_win['owner_dm'])
+
+            # 4d. `/gm bounty 23 dm` saat saldo asli 500 (< min_bet 1.000) -> wajib berhenti (JANGAN turunkan bet!)
+            r_hunt23 = jalankan_perintah_game_lokal(mgr, db, '/gm bounty 23 dm', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_hunt23['ok'])
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 140.0
+            mgr.poll_aksi(sekarang_mono=t0 + 141.0)
+            ev_low = mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='sun_sal_low',
+                sender_jid=sunday_dm,
+                text='💰 Saldo kamu: *500* kredit',
+                sekarang_mono=t0 + 142.0,
+            )
+            self.assertFalse(ev_low['game_session_active'])
+            self.assertIn('di bawah min_bet (1,000)', ev_low['owner_dm'])
+
+            # 4e. `/gm bounty 13 dm fresh` -> otomatis kirim `/bounty`, parse #13, lalu langsung mulai DT master 9!
+            r_fresh13 = jalankan_perintah_game_lokal(mgr, db, '/gm bounty 13 dm fresh', chat_id=owner_dm, is_group=False)
+            self.assertTrue(r_fresh13['ok'])
+            self.assertEqual(r_fresh13['next_command'], '/bounty')
+            mgr._sesi[sunday_dm]['pending_action']['execute_after'] = t0 + 150.0
+            self.assertEqual(mgr.poll_aksi(sekarang_mono=t0 + 151.0)['actions'][0]['text'], '/bounty')
+            ev_auto13 = mgr.proses_event_grup(
+                chat_id=sunday_dm,
+                msg_id='sun_bty_2',
+                sender_jid=sunday_dm,
+                text=teks_bounty_sunday,
+                sekarang_mono=t0 + 152.0,
+            )
+            self.assertTrue(ev_auto13['game_session_active'])
+            self.assertIn('Auto-Hunt Bounty #13 Dimulai', ev_auto13['owner_dm'])
+            self.assertEqual(mgr._sesi[sunday_dm]['tower_level'], 'master')
+            self.assertEqual(mgr._sesi[sunday_dm]['tower_target_naik'], 9)
+            self.assertEqual(mgr._sesi[sunday_dm]['min_bet'], 10)
+            mgr.hentikan_sesi(sunday_dm)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
